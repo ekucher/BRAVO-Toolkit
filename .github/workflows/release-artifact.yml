@@ -9,9 +9,23 @@ name: Release artifact
 #     BRAVO-Toolkit-X.Y.Z.zip.sha256
 #     release-manifest.json
 #
-# і прикріплює його до GitHub Release ЛИШЕ після того, як розпакований
-# комплект пройшов обидва integrity-манифести, BRAVO_RUNTIME_GUARD і
-# повний BRAVO_SELF_TEST. Якщо Release для тега ще не існує, створюється
+# і прикріплює його до GitHub Release ЛИШЕ після того, як:
+#   - повний BRAVO_SELF_TEST пройшов на checkout ТОГО САМОГО коміта;
+#   - розпакований комплект (staging) пройшов обидва integrity-манифести
+#     і BRAVO_RUNTIME_GUARD (ci\New-BRAVOReleaseArtifact.ps1);
+#   - коміт архіву (release-manifest.json archiveCommit) дорівнює коміту,
+#     на якому пройшов self-test;
+#   - той самий self-test пройшов і в розпакованому комплекті без .git,
+#     тобто в розкладці, яку отримує оператор;
+#   - задача attach звірила SHA-256 архіву з .sha256 і release-manifest.json,
+#     а тег і коміт — з подією запуску.
+# Чому два прогони (OD-36, issue #556): guard-и
+# Framework/AffectedChangedPath.RealScenariosRunOnCi і
+# Framework/AffectedRunner.RealScenariosRunOnCi на GitHub Actions вимагають
+# .git, тому їх доводить прогін на checkout. Дефекти, які проявляються лише
+# без .git (issue #575), видно тільки в staging; там змінну GITHUB_ACTIONS
+# прибрано для одного процесу, як на сервері установи.
+# Якщо Release для тега ще не існує, створюється
 # DRAFT — публікація Release лишається рішенням людини (RELEASE_POLICY.md:
 # acceptance-вердикт не є авторизацією публікації).
 #
@@ -22,17 +36,28 @@ name: Release artifact
 on:
   push:
     tags: ['v*']
-  # Ручний прогін на будь-якому ref: збирає і валідує артефакт, але НЕ
-  # прикріплює його до Release (крок upload умовний на ref_type == tag).
+  # Ручний прогін (workflow_dispatch) збирає і валідує артефакт на будь-якому
+  # ref. Задача attach умовна на ref_type == tag, тому прогін на гілці нічого
+  # до Release не прикріплює, а прогін, запущений на тезі, прикріплює.
   workflow_dispatch:
 
+# Default: read only. This workflow executes repository code (the builder
+# and two full self-test runs), so the write permission lives only in the
+# separate "attach" job, which runs no repository code.
 permissions:
-  contents: write
+  contents: read
+
+# One run per ref at a time: two runs of the same tag must not replace the
+# assets of one draft release concurrently. Never cancel a running release.
+concurrency:
+  group: release-artifact-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-artifact:
-    name: Build + validate + attach
+    name: Build + validate
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,8 +68,48 @@ jobs:
           # (на тег вішається саме штамп), тому при shallow-checkout його
           # в репозиторії немає і звірку неможливо виконати.
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Збирання артефакту (git archive + інтегріті-перевірки)
+      # OD-36: перший із двох повних self-test — на checkout, де є .git
+      # (другий, у розпакованому комплекті, — нижче).
+      # Крок стоїть ДО збирання: після нього в корені з'явився б
+      # artifacts\release\staging (повна копія комплекту), а частина
+      # проб self-test обходить корінь рекурсивно без виключення artifacts\.
+      # Виклик той самий, що в ci.yml (задача self-test): без -Suite.
+      - name: Повний self-test на checkout того самого коміта
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $head = (git rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') {
+              Write-Host "::error::cannot resolve checkout HEAD to a commit"
+              exit 1
+          }
+          $dirty = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -gt 0) {
+              Write-Host "::error::checkout is not clean before self-test: $($dirty -join '; ')"
+              exit 1
+          }
+          if (Test-Path -LiteralPath 'artifacts') {
+              Write-Host "::error::artifacts already exists in the checkout before self-test"
+              exit 1
+          }
+          ("BRAVO_SELFTEST_HEAD={0}" -f $head) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
+          .\BRAVO_SELF_TEST.ps1 -NoPause
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::BRAVO_SELF_TEST.ps1 (checkout $head) exited with code $LASTEXITCODE"
+              exit 1
+          }
+
+      - name: Лог self-test (артефакт завжди)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-self-test-log
+          path: LOGS/HELPERS/BRAVO_SELF_TEST_*.log
+          if-no-files-found: ignore
+
+      - name: Збирання артефакту (git archive + integrity/guard на staging)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -60,21 +125,50 @@ jobs:
               .\ci\New-BRAVOReleaseArtifact.ps1 -Ref $env:GITHUB_SHA
           }
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          # OD-36: the zip must be the archive of exactly the commit that passed
+          # the full self-test in the previous step.
+          $manifest = Get-Content -LiteralPath 'artifacts\release\release-manifest.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ([string]::IsNullOrWhiteSpace($env:BRAVO_SELFTEST_HEAD) -or [string]$manifest.archiveCommit -ne $env:BRAVO_SELFTEST_HEAD) {
+              Write-Host "::error::archiveCommit '$($manifest.archiveCommit)' is not the self-tested checkout '$($env:BRAVO_SELFTEST_HEAD)'"
+              exit 1
+          }
 
-      - name: Повний self-test з розпакованого артефакту
+      # Second, independent proof: the unpacked kit is what an operator
+      # installs (deploy\Install-BRAVOServer.ps1, step 6 runs this same
+      # self-test there, without .git). Defects that exist only in that
+      # layout (issue #575) are invisible on the checkout above.
+      # GITHUB_ACTIONS is removed for this process only: the three
+      # "...RunOnCi" guards that need .git have already been enforced by
+      # the checkout run, and here the kit must behave as on a server.
+      - name: Full self-test of the unpacked kit (operator layout, no .git)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           Push-Location artifacts\release\staging
           try {
+              if (Test-Path -LiteralPath '.git') {
+                  Write-Host "::error::staging must not contain .git"
+                  exit 1
+              }
+              Remove-Item -Path Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
               .\BRAVO_SELF_TEST.ps1 -NoPause
               if ($LASTEXITCODE -ne 0) {
-                  Write-Host "::error::BRAVO_SELF_TEST.ps1 (artifact staging) exited with code $LASTEXITCODE"
+                  Write-Host "::error::BRAVO_SELF_TEST.ps1 (unpacked kit) exited with code $LASTEXITCODE"
                   exit 1
               }
           } finally {
               Pop-Location
           }
+
+      # The first log upload runs before the kit self-test, so the log of
+      # the second run needs its own step.
+      - name: Лог self-test розпакованого комплекту (артефакт завжди)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-self-test-log-kit
+          path: artifacts/release/staging/LOGS/HELPERS/BRAVO_SELF_TEST_*.log
+          if-no-files-found: ignore
 
       - name: Артефакти workflow (zip + sha256 + manifest)
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -86,11 +180,62 @@ jobs:
             artifacts/release/release-manifest.json
           if-no-files-found: error
 
+  attach:
+    name: Attach to GitHub Release
+    needs: build-artifact
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      # No checkout on purpose: this job holds the write token and must not
+      # execute anything from the repository.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifact
+          path: artifacts/release
+
+      # The write-token job trusts nothing it downloaded until the three files
+      # agree with each other and with the event that started the run.
+      - name: Звірка артефакту з подією (fail closed)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Stop-Verify([string]$Reason) {
+              Write-Host "::error::RELEASE_ARTIFACT_VERIFY: $Reason"
+              exit 1
+          }
+          $tag = [string]$env:GITHUB_REF_NAME
+          $commit = [string]$env:GITHUB_SHA
+          if ([string]::IsNullOrWhiteSpace($tag)) { Stop-Verify "event tag is empty" }
+          if ($commit -notmatch '^[0-9a-f]{40}$') { Stop-Verify "event commit '$commit' is not a SHA" }
+          $zips = @(Get-ChildItem -LiteralPath 'artifacts\release' -Filter '*.zip' -File)
+          $sidecars = @(Get-ChildItem -LiteralPath 'artifacts\release' -Filter '*.zip.sha256' -File)
+          if ($zips.Count -ne 1) { Stop-Verify "expected exactly one zip, found $($zips.Count)" }
+          if ($sidecars.Count -ne 1) { Stop-Verify "expected exactly one .sha256, found $($sidecars.Count)" }
+          $zip = $zips[0]
+          if ($sidecars[0].Name -cne ($zip.Name + '.sha256')) { Stop-Verify "'$($sidecars[0].Name)' does not belong to '$($zip.Name)'" }
+          # .NET on purpose: the self-test Release/ArtifactWorkflowNeverClobbersPublishedAssets
+          # looks for the hash cmdlet by name to prove the published-asset check
+          # below; using that cmdlet here would satisfy it from the wrong step.
+          $sha256 = [Security.Cryptography.SHA256]::Create()
+          $zipHash = [BitConverter]::ToString($sha256.ComputeHash([IO.File]::ReadAllBytes($zip.FullName))).Replace('-', '').ToLowerInvariant()
+          $sidecarText = [IO.File]::ReadAllText($sidecars[0].FullName).TrimEnd()
+          if ($sidecarText -cne ('{0} *{1}' -f $zipHash, $zip.Name)) { Stop-Verify ".sha256 does not match the zip (zip SHA-256 $zipHash)" }
+          $manifest = Get-Content -LiteralPath 'artifacts\release\release-manifest.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ([string]$manifest.artifact.name -cne $zip.Name) { Stop-Verify "manifest artifact.name '$($manifest.artifact.name)' is not '$($zip.Name)'" }
+          if ([string]$manifest.artifact.sha256 -cne $zipHash) { Stop-Verify "manifest artifact.sha256 '$($manifest.artifact.sha256)' is not the zip SHA-256 $zipHash" }
+          if ([string]$manifest.tag -cne $tag) { Stop-Verify "manifest tag '$($manifest.tag)' is not the event tag '$tag'" }
+          if ($tag -cne ('v' + [string]$manifest.packageVersion)) { Stop-Verify "packageVersion '$($manifest.packageVersion)' does not match tag '$tag'" }
+          if ([string]$manifest.archiveCommit -cne $commit) { Stop-Verify "manifest archiveCommit '$($manifest.archiveCommit)' is not the event commit '$commit'" }
+          Write-Host "RELEASE_ARTIFACT_VERIFY: tag $tag, commit $commit, SHA-256 $zipHash - consistent."
+
       - name: Прикріплення до GitHub Release (лише для тега)
-        if: github.ref_type == 'tag'
         shell: powershell
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
@@ -136,8 +281,9 @@ jobs:
                   # --clobber: on any re-run the assets already exist under the
                   # same names and plain upload aborts. Replacing them is safe
                   # because this step is reached only after the artifact passed
-                  # both integrity manifests, BRAVO_RUNTIME_GUARD and the full
-                  # self-test.
+                  # both integrity manifests and BRAVO_RUNTIME_GUARD (staging)
+                  # and the full self-test passed on the checkout of the same
+                  # commit (OD-36).
                   gh release upload $tag --clobber @files
                   if ($LASTEXITCODE -ne 0) { exit 1 }
               } else {

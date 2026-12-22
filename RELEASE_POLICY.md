@@ -458,6 +458,28 @@ squash-merge**: squash знищує ідентичність коміту, на 
 `sourceCommit` — це **батько** коміта-штампа, а тег вішається на штамп,
 тому при shallow-checkout потрібного коміта в репозиторії немає.
 
+Повний `BRAVO_SELF_TEST.ps1` у `release-artifact.yml` виконується двічі
+(OD-36, #556), і обидва прогони обов'язкові:
+
+- на checkout того самого коміта: guard-и
+  `Framework/AffectedChangedPath.RealScenariosRunOnCi` і
+  `Framework/AffectedRunner.RealScenariosRunOnCi` на GitHub Actions вимагають
+  `.git`;
+- у розпакованому staging без `.git`, зі знятою для цього процесу змінною
+  `GITHUB_ACTIONS`: це розкладка, яку отримує оператор, і дефекти на кшталт
+  #575 видно лише в ній.
+
+Перед прикріпленням задача `attach` звіряє SHA-256 архіву з `.sha256` і
+`release-manifest.json`, а тег і `archiveCommit` — з подією запуску; за
+будь-якої розбіжності нічого не прикріплюється. Ще раніше, одразу після
+збирання, workflow звіряє `archiveCommit` із комітом, на якому пройшов
+self-test на checkout. На staging builder, як і раніше, перевіряє обидва
+integrity-маніфести, запускає `BRAVO_RUNTIME_GUARD.ps1`,
+`AGENT_FILES_IN_ARTIFACT` і cutover-гейти. Крок збирання артефакту на ref, HEAD якого не є комітом-штампом
+(наприклад, `workflow_dispatch` на `developer`), падає з `PROVENANCE_STALE`
+(див. вище): повний конвеєр перевіряється лише на ref підготовки релізу з
+комітом-штампом. Ця зміна ще не перевірена прогоном workflow на GitHub.
+
 **Чому три копії правила `buildId == short(sourceCommit)` лишаються.**
 `deploy\BRAVO.Deploy.ReleaseGate.ps1` виконується на сервері установи, де
 немає ані репозиторію, ані `ci\`; self-test мусить лишатись git-незалежним

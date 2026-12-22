@@ -189,7 +189,9 @@ release-manifest.json
 `ci/New-BRAVOReleaseArtifact.ps1`: збірка з конкретного git ref із
 провенанс-гейтом (`sourceCommit` має бути повним hash), `*.zip.sha256`,
 `release-manifest.json` (product/version/sourceCommit/files+hashes),
-повний self-test із розпакованого артефакту перед публікацією; процедура
+повний self-test із розпакованого артефакту (розкладка оператора без `.git`) і,
+з #556, також на checkout того самого коміта (сценарії, яким потрібен `.git`)
+перед публікацією; процедура
 отримання/перевірки описана в `BRAVO_SETUP.md`, розділ «Отримання
 комплекту (release artifact)».
 
