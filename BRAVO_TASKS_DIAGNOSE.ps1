@@ -31,6 +31,12 @@ if (-not (Test-Path -LiteralPath $compatibilityHelpersPath -PathType Leaf)) {
     throw "Не знайдено PowerShell-модуль сумісності: $compatibilityHelpersPath"
 }
 Import-Module -Name $compatibilityHelpersPath -ErrorAction Stop
+# #281 / #154 (B5): read-only діагностика -ConfigPath у зареєстрованих завданнях.
+$schedulerDiagnosticsPath = Join-Path $scriptRoot 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1'
+if (-not (Test-Path -LiteralPath $schedulerDiagnosticsPath -PathType Leaf)) {
+    throw "Не знайдено PowerShell-модуль діагностики Планувальника: $schedulerDiagnosticsPath"
+}
+Import-Module -Name $schedulerDiagnosticsPath -ErrorAction Stop
 # P0 Configuration Foundation (PR C): свідомий намір оператора фіксується
 # ТУТ, на межі справжнього виклику скрипта, ДО підстановки auto-дефолту.
 $configPathWasExplicit = $PSBoundParameters.ContainsKey('ConfigPath') -and
@@ -609,6 +615,100 @@ try {
         "[INFO] MultipleInstances=$($schedulerSettings.MultipleInstances): за політикою IgnoreNew " +
         "новий тригер ПРОПУСКАЄТЬСЯ, якщо попередній екземпляр ще виконується."
     ) -ForegroundColor Gray
+
+    # #281 / #154 (B5): read-only доказ — які завдання BRAVO на цьому хості досі
+    # передають -ConfigPath на legacy BRAVO.config. Нічого не змінює (ні завдань,
+    # ні файлів), не потребує UAC (працює і з -InspectOnly) і НЕ впливає на код
+    # виходу: рішення щодо підтримки -ConfigPath на legacy-файл за власником.
+    Write-Host ""
+    Write-Host "=== LEGACY -ConfigPath У ЗАВДАННЯХ BRAVO (#281 / #154 B5, лише читання) ===" -ForegroundColor Cyan
+    try {
+        $legacyConfigPathScanRoot = $taskService.GetFolder("\")
+        # Правило «що loader приймає як legacy primary» належить loader-у: передаємо його валідатор.
+        $legacyConfigPathValidator = {
+            param($ConfigPath, $ConfigRoot)
+            Test-BravoLegacyConfiguration -ConfigPath $ConfigPath -ConfigRoot $ConfigRoot
+        }
+        $legacyConfigPathReport = Get-BRAVOLegacyConfigPathTaskReport `
+            -TaskFolder $legacyConfigPathScanRoot `
+            -LegacyConfigurationValidator $legacyConfigPathValidator `
+            -TrustedRuntimeRoot $scriptRoot
+        $legacyConfigPathFindings = @($legacyConfigPathReport.Findings)
+        foreach ($legacyConfigPathFinding in $legacyConfigPathFindings) {
+            $legacyConfigPathLine = Format-BRAVOConfigPathFindingLine -Finding $legacyConfigPathFinding
+            $legacyConfigPathColor = switch ([string]$legacyConfigPathLine.Level) {
+                'PASS' { 'Green' }
+                'WARN' { 'Yellow' }
+                default { 'Gray' }
+            }
+            Write-Host $legacyConfigPathLine.Text -ForegroundColor $legacyConfigPathColor
+        }
+        foreach ($legacyConfigPathProblem in @($legacyConfigPathReport.Problems)) {
+            Write-Host "[WARN] LegacyConfigPath: $legacyConfigPathProblem (потрібні права адміністратора для читання цього завдання?)" -ForegroundColor Yellow
+        }
+        $legacyConfigPathTaskCount = @($legacyConfigPathFindings | ForEach-Object { $_.TaskPath } | Select-Object -Unique).Count
+        Write-Host (
+            "[INFO] LegacyConfigPath: переглянуто завдань Планувальника: $($legacyConfigPathReport.TasksScanned); " +
+            "завдань BRAVO: $legacyConfigPathTaskCount; " +
+            "LegacyPrimary=$(@($legacyConfigPathFindings | Where-Object { $_.Status -eq 'LegacyPrimary' }).Count); " +
+            "Local=$(@($legacyConfigPathFindings | Where-Object { $_.Status -eq 'Local' }).Count); " +
+            "Missing=$(@($legacyConfigPathFindings | Where-Object { $_.Status -eq 'Missing' }).Count); " +
+            "Unknown=$(@($legacyConfigPathFindings | Where-Object { $_.Status -eq 'Unknown' }).Count); " +
+            "без -ConfigPath=$(@($legacyConfigPathFindings | Where-Object { $_.Status -eq 'NoConfigPath' }).Count); " +
+            "не прочитано=$(@($legacyConfigPathReport.Problems).Count)"
+        ) -ForegroundColor Gray
+        if ($legacyConfigPathTaskCount -eq 0) {
+            if (@($legacyConfigPathReport.Problems).Count -eq 0) {
+                Write-Host "[INFO] LegacyConfigPath: завдань із Exec-дією BRAVO_*.ps1 на цьому хості не знайдено." -ForegroundColor Gray
+            } else {
+                # Неповне сканування: відсутність знахідок не доводить відсутності завдань BRAVO.
+                Write-Host (
+                    "[WARN] LegacyConfigPath: серед успішно прочитаних визначень завдань із Exec-дією BRAVO_*.ps1 не знайдено, " +
+                    "але не вдалося прочитати елементів Планувальника: $(@($legacyConfigPathReport.Problems).Count) — " +
+                    "це не доказ відсутності таких завдань на цьому хості."
+                ) -ForegroundColor Yellow
+            }
+        }
+    } catch {
+        Write-Host "[WARN] LegacyConfigPath: перевірку не виконано: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
+    # #560: віртуальні файли Cloud Files (On-demand sync) у джерелах
+    # MODEL/BLOG/BRAVOEXCH. Лише читання (атрибути й реєстр, вміст файлів не
+    # відкривається, гідратація не запускається); код виходу не змінює.
+    Write-Host ""
+    Write-Host "=== CLOUD FILES У ДЖЕРЕЛАХ БЕКАПУ (#560, лише читання) ===" -ForegroundColor Cyan
+    try {
+        $cloudFilesSupport = Get-BRAVOCloudFilesSupport
+        if (-not $cloudFilesSupport.Supported) {
+            Write-Host "[INFO] CloudFiles: $($cloudFilesSupport.Reason)" -ForegroundColor Gray
+        } else {
+            $cloudSyncRoots = @(Get-BRAVOCloudFilesSyncRoots)
+            Write-Host "[INFO] CloudFiles: зареєстровано коренів синхронізації: $($cloudSyncRoots.Count)" -ForegroundColor Gray
+            $cloudPolicy = [string]$backupConsistency.CloudPlaceholderPolicy
+            foreach ($cloudDefinition in @($archiveDefinitions | Where-Object { [bool]$_.Enabled -and -not [string]::IsNullOrWhiteSpace([string]$_.Source) })) {
+                $cloudState = Get-BRAVOCloudFilesSourceState -Path ([string]$cloudDefinition.Source) -MaxListed 5 -SyncRoots $cloudSyncRoots
+                foreach ($cloudRoot in @($cloudState.SyncRootsInSource)) {
+                    Write-Host ("[WARN] CloudFiles: {0}: корінь синхронізації {1} ({2}, On-demand={3}) перетинається з джерелом {4}" -f
+                        $cloudDefinition.Type, $cloudRoot.Provider, $cloudRoot.Path, $cloudRoot.OnDemand, $cloudState.Path) -ForegroundColor Yellow
+                }
+                if ($cloudState.PlaceholderCount -gt 0) {
+                    Write-Host ("[WARN] CloudFiles: {0}: {1} віртуальних файлів у {2} (політика {3}); перші: {4}" -f
+                        $cloudDefinition.Type, $cloudState.PlaceholderCount, $cloudState.Path,
+                        $(if ([string]::IsNullOrWhiteSpace($cloudPolicy)) { 'Fail' } else { $cloudPolicy }),
+                        ((@($cloudState.Placeholders) -join '; ') + $(if ($cloudState.Truncated) { '; ...' } else { '' }))) -ForegroundColor Yellow
+                    Write-Host "       Без запущеного клієнта синхронізації 7-Zip від SYSTEM їх не прочитає. Вимкніть On-demand для каталогу або зробіть файли «завжди на цьому пристрої»." -ForegroundColor Yellow
+                } elseif (@($cloudState.SyncRootsInSource).Count -eq 0) {
+                    Write-Host ("[PASS] CloudFiles: {0}: віртуальних файлів і коренів синхронізації в джерелі немає" -f $cloudDefinition.Type) -ForegroundColor Green
+                }
+                if ($cloudState.InaccessibleCount -gt 0) {
+                    Write-Host ("[WARN] CloudFiles: {0}: не перевірено недоступних каталогів: {1}" -f $cloudDefinition.Type, $cloudState.InaccessibleCount) -ForegroundColor Yellow
+                }
+            }
+        }
+    } catch {
+        Write-Host "[WARN] CloudFiles: перевірку не виконано: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
 
     if ($InspectOnly) {
         if ($registrationFailed) {

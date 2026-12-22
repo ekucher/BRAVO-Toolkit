@@ -808,7 +808,7 @@
         }
 
         # --- Delta/SecurityWeakeningOverrideSurfacedNotSuppressed ---
-        # Issue #216 (Agent D, міграційний шлях 5.2 -> 5.3): дельта-інструмент
+        # Issue #216 (потік D, міграційний шлях 5.2 -> 5.3): дельта-інструмент
         # НЕ дублює й НЕ обходить перевірку безпеки — 'DENY'-класифіковане
         # значення (напр. backupConsistency.Mode='Direct', замість канонічного
         # 'VSS') має з'явитись у виводі дельти як звичайний Changed-рядок
@@ -819,7 +819,7 @@
         # Test-BRAVOEffectiveSecurityInvariants (BRAVO_CONFIG_LOADER.ps1,
         # покрито окремо в BRAVO_SELF_TEST.ConfigLoader.ps1, Test 5.4/5.4c і
         # Wave 1B requireAdministrator). Друга копія цієї політики тут була б
-        # забороненою дублікацією (.claude/rules/05-architecture.md); ця
+        # забороненою дублікацією (docs/engineering/architecture.md); ця
         # перевірка лише встановлює, що дельта-інструмент НЕ приховує
         # security-значущу відмінність від оператора під час підготовки
         # candidate-файлу.
@@ -1684,7 +1684,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         -Name "Authorization/RegistryCoversEveryCanonicalLeaf" `
         -Failure "авторизаційний реєстр мусить мати рівно один запис на кожен канонічний лист: відсутні=$($authMissingLeaves.Count) ($([string]::Join(', ', $authMissingLeaves))), осиротілі=$($authOrphanEntries.Count) ($([string]::Join(', ', $authOrphanEntries)))"
 
-    # --- Authorization/Exactly284CanonicalLeaves ---
+    # --- Authorization/Exactly290CanonicalLeaves ---
     # 278 -> 282 (#316, закриття клієнтів BIS перед реставрацією):
     # maintenanceSettings.Restore.ClientClose.{WaitMinutes,ReminderMinutes,
     # PollSeconds,ProcessNames} — чотири нові канонічні листи, усі
@@ -1697,6 +1697,14 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # sftpDirectories.RuntimeLogs (каталог призначення на SFTP, ALLOW_SITE) —
     # два нові канонічні листи з ЯВНИМИ записами у реєстрі; жоден наявний
     # лист класу не змінив (дельта класів нижче — рівно +2 ALLOW_SITE).
+    #
+    # 284 -> 290: #561 (виключення) — componentSettings.Archive.Exclusions.
+    # MODEL/BLOG/BRAVOEXCH і componentSettings.Synchronization.Exclusions.
+    # BAZA_APP/BAZA_WWW, п'ять нових листів (масиви рядків, дефолт @()) з
+    # явними записами ALLOW_WITH_VALIDATOR / ExclusionPatternList; #560
+    # (Cloud Files) — backupConsistency.CloudPlaceholderPolicy (Fail | Warn,
+    # ALLOW_WITH_VALIDATOR Enum:Fail,Warn), один лист. Разом +6
+    # ALLOW_WITH_VALIDATOR.
     #
     # 277 -> 278: maintenanceSettings.Restore.IntegritySmallFileThresholdBytes
     # (поріг «малого» файлу самоперевірки реставрації, ALLOW_SITE) — один
@@ -1716,9 +1724,9 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # Жоден НАЯВНИЙ лист не змінив класу — саме тому дельта класів нижче
     # рівно +3 ALLOW_SITE і +3 ALLOW_WITH_VALIDATOR, а не перерозподіл.
     Test-BRAVOCondition `
-        -Condition ($authLeaves.Count -eq 284) `
-        -Name "Authorization/Exactly284CanonicalLeaves" `
-        -Failure "контракт фіксує рівно 284 канонічних листи (271 Wave 2 + 6 BSYSTEM Operations 5.3.0 + 1 Restore.IntegritySmallFileThresholdBytes + 4 #316 ClientClose + 2 #364 LogSync); фактично отримано $($authLeaves.Count) — контракт і схема розійшлися, потребує повторного узгодження, а не мовчазної зміни очікуваного числа"
+        -Condition ($authLeaves.Count -eq 290) `
+        -Name "Authorization/Exactly290CanonicalLeaves" `
+        -Failure "контракт фіксує рівно 290 канонічних листів (271 Wave 2 + 6 BSYSTEM Operations 5.3.0 + 1 Restore.IntegritySmallFileThresholdBytes + 4 #316 ClientClose + 2 #364 LogSync + 5 #561 Exclusions + 1 #560 CloudPlaceholderPolicy); фактично отримано $($authLeaves.Count) — контракт і схема розійшлися, потребує повторного узгодження, а не мовчазної зміни очікуваного числа"
 
     # --- Authorization/AllClassesRecognized ---
     $authUnrecognizedClasses = @(@($authRegistry.Values) | ForEach-Object { [string]$_.Class } | Where-Object { $authKnownClasses -notcontains $_ } | Select-Object -Unique)
@@ -1766,15 +1774,19 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # #316 (ClientClose): +4 ALLOW_SITE (206->210). TOTAL 278->282.
     # #364 (LogSync): +2 ALLOW_SITE (210->212) — componentSettings.SFTP.
     # RuntimeLogSyncEnabled і sftpDirectories.RuntimeLogs. TOTAL 282->284.
+    # #561 (виключення): +5 ALLOW_WITH_VALIDATOR — списки
+    # componentSettings.Archive/Synchronization.Exclusions.*; #560 (Cloud
+    # Files): +1 ALLOW_WITH_VALIDATOR — backupConsistency.CloudPlaceholderPolicy.
+    # Разом 28->34, TOTAL 284->290.
     Test-BRAVOCondition `
         -Condition (
-            $authAllowSiteCount -eq 212 -and $authAllowValidatorCount -eq 28 -and
+            $authAllowSiteCount -eq 212 -and $authAllowValidatorCount -eq 34 -and
             $authDenyDerivedCount -eq 0 -and $authDenyCredentialCount -eq 0 -and
             $authDenySecurityCount -eq 6 -and $authDenyExecutionCount -eq 21 -and
             $authDenyInternalCount -eq 17
         ) `
         -Name "Authorization/ClassCountsMatchContract" `
-        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(212) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(28) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
+        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(212) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(34) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
 
     # --- Authorization/EveryValidatorIdentifierResolves ---
     # Кожен ALLOW_WITH_VALIDATOR-запис мусить посилатись на валідатор,
@@ -1809,6 +1821,8 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
             $authProbeValue = 'probe-value'
         } elseif ($authValidatorId -eq 'SshHostKeyFingerprint') {
             $authProbeValue = 'ssh-ed25519 255 AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE'
+        } elseif ($authValidatorId -eq 'ExclusionPatternList' -or $authValidatorId -eq 'SyncExclusionPatternList') {
+            $authProbeValue = @('*.tmp', 'desktop.ini')
         }
         try {
             [void](Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId $authValidatorId -Value $authProbeValue -Path ([string]$authEntry.Key))
@@ -2293,7 +2307,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         -Failure "авторизація НЕ повинна нормалізувати/мутувати сире значення на місці; отримано '$($taskPathMutationProbeOverrides['schedulerSettings.TaskPath'])' замість 'BRAVO'"
 
     # =====================================================================
-    # Codex review PR #224 (P2, "Import the task-path normalizer into this
+    # Рев'ю PR #224 (P2, "Import the task-path normalizer into this
     # module scope"): Test-BRAVOConfigurationAuthorizationTaskSchedulerPath
     # раніше перевіряла `Get-Module -Name 'BRAVO.System'` і імпортувала
     # залежність ЛИШЕ якщо модуля не знайдено в процесі — тепер БЕЗУМОВНИЙ
@@ -2379,7 +2393,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         # заборонений `if (-not (Get-Module -Name 'BRAVO.System'))) {...}`
         # guard у КОДІ (не в коментарях-поясненнях фіксу — вони навмисно
         # цитують старий патерн для документації). МУСИТЬ провалитись
-        # проти ОРИГІНАЛЬНОЇ guard-реалізації (до Codex review 5290816507)
+        # проти ОРИГІНАЛЬНОЇ guard-реалізації (до рев'ю 5290816507)
         # і МУСИТЬ проходити на поточній.
         $ssgSchemaPath = Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.Schema.psm1'
         $ssgLines = Get-Content -LiteralPath $ssgSchemaPath -Encoding UTF8
@@ -2482,7 +2496,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     }
 
     # =====================================================================
-    # Codex review PR #224 (P2, "Ignore blank lookup URL entries before
+    # Рев'ю PR #224 (P2, "Ignore blank lookup URL entries before
     # validating"): Test-BRAVOConfigurationAuthorizationUrlArray раніше
     # відхиляла ВЕСЬ масив, якщо хоча б один елемент був порожнім/
     # whitespace-рядком, хоча production-споживач (BRAVO.Notifications.psm1)
@@ -2542,7 +2556,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         -Failure "недопустима схема поруч із порожнім записом мусить лишитись відхиленою — фільтрація порожніх записів НЕ повинна ширше послаблювати перевірку схеми/формату; отримано IsValid=$($urlArrayBlankBadSchemeResult.IsValid)"
 
     # =====================================================================
-    # Codex review PR #224 (P2, "Preserve whitespace tolerance for legacy
+    # Рев'ю PR #224 (P2, "Preserve whitespace tolerance for legacy
     # LogLevel"): LogLevel раніше використовував точний 'Enum:' валідатор,
     # хоча defaultLogLevel уже отримав whitespace-tolerant 'EnumTrimmed:' —
     # значення на кшталт ' ERROR ' раніше приймались (єдиний production-
@@ -3390,6 +3404,55 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         -Failure "реєстр авторизації мусить лишатись leaf-only — bravoSettings.NotificationRouting (Node) не повинен мати власного запису в реєстрі"
     } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Configuration/Authorization.UnknownTerminalLeafUnderKnownNodeStillD3Accepted' } }
 }
+    # --- #561: валідатор шаблонів виключень (ExclusionPatternList) ---
+    # Лише ім'я або відносний шаблон із * і ?. Усе, що могло б стати
+    # аргументом 7-Zip / WinSCP або змінити розбір маски чи list-файлу, —
+    # відмова. Повідомлення не повторює значення (воно з site-конфігу).
+    & {
+        $exclAccepted = @('*.tmp', 'desktop.ini', '~$*', '#recycle', '?eaDir', 'sub\*.bak', 'a/b/c.txt', 'Дані', 'звіт*.docx', 'SynologyDrive', '.SynologyWorkingDirectory')
+        $exclRejected = @('', ' a', 'a ', 'C:\x', 'x:y', '\x', '/x', '..\x', 'a\..\b', 'a\.\b', 'a\', 'a/', 'a\\b', '-x!*', '-p123', '@list', '!x',
+            'a"b', "a'b", 'a`b', 'a%b%', '*.*', 'report.*', 'sub\*.*', '*.', 'a.', 'sub\x.', 'a.\b', 'a|b', 'a;b', 'a,b', 'a<b', 'a>b', 'a[b]', 'a=b', ("a" + [char]9 + "b"), ("a" + [char]0 + "b"), ('x' * 201))
+        $exclWrongAccepted = @($exclAccepted | Where-Object { $null -ne (Test-BRAVOExclusionPattern -Pattern $_) })
+        $exclWrongRejected = @($exclRejected | Where-Object { $null -eq (Test-BRAVOExclusionPattern -Pattern $_) } | ForEach-Object { '[' + ($_ -replace '[\x00-\x1F]', '?') + ']' })
+        $exclNonString = Test-BRAVOExclusionPattern -Pattern 123
+        Test-BRAVOCondition `
+            -Condition ($exclWrongAccepted.Count -eq 0 -and $exclWrongRejected.Count -eq 0 -and $null -ne $exclNonString) `
+            -Name 'Authorization/ExclusionPatternValidatorRejectsForbiddenForms' `
+            -Failure ("Test-BRAVOExclusionPattern: дозволено лише ім'я або відносний шаблон із * і ? (юнікод — так); абсолютні шляхи, .., порожні сегменти, кінцевий роздільник, керівні символи, пробіли на краях, лапки, | ; , < > [ ] : =, префікси - @ ! і нерядкові значення — відмова (#561). Хибно відхилено: [$($exclWrongAccepted -join ', ')]; хибно прийнято: $($exclWrongRejected -join ', ')")
+
+        # EXCL-02 (#561, рев'ю бота PR #564): WinSCP-маска не прив'язується до кореня синхронізації, тож для
+        # Synchronization.Exclusions дозволено лише імена (без роздільника); шлях — fail closed.
+        $exclSyncRejected = @('sub\x', 'a/b', 'BAZA/file', '*\x.tmp', '*.', 'a.', '..\x', 'a;b')
+        $exclSyncAccepted = @('*.tmp', 'desktop.ini', 'cache', '?eaDir', 'Дані')
+        $exclSyncWrongAccepted = @($exclSyncRejected | Where-Object { $null -eq (Test-BRAVOSyncExclusionPattern -Pattern $_) })
+        $exclSyncWrongRejected = @($exclSyncAccepted | Where-Object { $null -ne (Test-BRAVOSyncExclusionPattern -Pattern $_) })
+        Test-BRAVOCondition `
+            -Condition ($exclSyncWrongAccepted.Count -eq 0 -and $exclSyncWrongRejected.Count -eq 0 -and $null -ne (Test-BRAVOSyncExclusionPattern -Pattern 5)) `
+            -Name 'Authorization/SyncExclusionPatternRejectsPathsAndTrailingDot' `
+            -Failure ("Test-BRAVOSyncExclusionPattern: для WinSCP лише імена без роздільника, сегмент на '.' відхиляється (EXCL-02). Хибно прийнято: [$($exclSyncWrongAccepted -join ', ')]; хибно відхилено: [$($exclSyncWrongRejected -join ', ')]")
+        $exclSyncList = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'SyncExclusionPatternList' -Value @('*.tmp', 'BAZA/file') -Path 'componentSettings.Synchronization.Exclusions.BAZA_APP'
+        $exclSyncListOk = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'SyncExclusionPatternList' -Value @('*.tmp', 'cache') -Path 'componentSettings.Synchronization.Exclusions.BAZA_APP'
+        $exclSyncAuthRegistry = Get-BRAVOConfigurationSchemaAuthorizationClass
+        $exclSyncRegistry = @(@('componentSettings.Synchronization.Exclusions.BAZA_APP', 'componentSettings.Synchronization.Exclusions.BAZA_WWW') | Where-Object { [string]$exclSyncAuthRegistry[$_].Validator -ne 'SyncExclusionPatternList' })
+        Test-BRAVOCondition `
+            -Condition ((-not $exclSyncList.IsValid) -and $exclSyncListOk.IsValid -and $exclSyncRegistry.Count -eq 0) `
+            -Name 'Authorization/SyncExclusionListValidatorWiredToSynchronizationKeys' `
+            -Failure "SyncExclusionPatternList: шлях у списку відхиляється, імена приймаються, обидва ключі Synchronization.Exclusions використовують цей валідатор (EXCL-02)"
+
+        $exclListOk = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'ExclusionPatternList' -Value @('*.tmp', 'desktop.ini') -Path 'componentSettings.Archive.Exclusions.MODEL'
+        $exclListEmpty = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'ExclusionPatternList' -Value @() -Path 'componentSettings.Archive.Exclusions.MODEL'
+        $exclListArgument = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'ExclusionPatternList' -Value @('*.tmp', '-pSECRETVALUE') -Path 'componentSettings.Archive.Exclusions.BLOG'
+        $exclListScalar = Test-BRAVOConfigurationAuthorizationValidatorValue -ValidatorId 'ExclusionPatternList' -Value '*.tmp' -Path 'componentSettings.Synchronization.Exclusions.BAZA_APP'
+        Test-BRAVOCondition `
+            -Condition (
+                $exclListOk.IsValid -and $exclListEmpty.IsValid -and
+                -not $exclListArgument.IsValid -and [string]$exclListArgument.Message -like '*BLOG`[1`]*' -and
+                [string]$exclListArgument.Message -notlike '*SECRETVALUE*' -and
+                -not $exclListScalar.IsValid
+            ) `
+            -Name 'Authorization/ExclusionPatternListValidatorDispatch' `
+            -Failure ("валідатор ExclusionPatternList: масив допустимих шаблонів і порожній масив — так; елемент-аргумент — відмова з індексом без повторення значення; скаляр замість масиву — відмова (#561). ok=$($exclListOk.IsValid) empty=$($exclListEmpty.IsValid) arg='$($exclListArgument.Message)' scalar=$($exclListScalar.IsValid)")
+    }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Configuration/Authorization' } }
 if (Enter-BRAVOSelfTestSection -Name 'Configuration/ConfigVersion') { try {
 

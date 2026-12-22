@@ -1,11 +1,11 @@
 ﻿Set-StrictMode -Version 2.0
 
-# Codex review PR #224 (P2, "Import the task-path normalizer into this
+# Рев'ю PR #224 (P2, "Import the task-path normalizer into this
 # module scope") + Config v2 pilot artifact regression, п'ятий раунд:
 # BRAVO.System — ЄДИНА optional-залежність цього файлу, потрібна ЛИШЕ
 # Test-BRAVOConfigurationAuthorizationTaskSchedulerPath (нижче). Перша
 # спроба фіксу зробила цей імпорт БЕЗУМОВНИМ на module-load-time (тут,
-# у preamble) — виправляло Codex-знахідку (Get-Module-presence guard
+# у preamble) — виправляло знахідку рев'ю (Get-Module-presence guard
 # ненадійний під PS 5.1 module session-state семантикою), але ввело
 # РЕГРЕСІЮ: deploy\New-BRAVOConfigV2PilotArtifact.ps1 НАВМИСНО не
 # бандлить modules\BRAVO.System\ (документований архітектурний
@@ -22,7 +22,7 @@
 # перевірки видимості. Це зберігає ОБИДВА інваріанти одночасно: Schema
 # завантажується без BRAVO.System, коли TaskPath не зачіпається (pilot-
 # артефакт), і TaskPath-валідатор надійно бачить ConvertTo-BRAVOTaskPath
-# незалежно від Get-Module-видимості деінде в процесі (Codex-фікс).
+# незалежно від Get-Module-видимості деінде в процесі (фікс за рев'ю).
 
 # BRAVO.Configuration.Schema — формальна схема Configuration v2 (#154, B2).
 #
@@ -113,6 +113,13 @@ $script:BRAVOConfigurationSchemaUndeterminedLeaf = @{
     # Дефолт @() (канонічно порожній перелік виключених дисків) не несе
     # жодного елемента, з якого можна вивести рід.
     'maintenanceSettings.Limits.ExcludedDrives' = @{ Kind = 'Array'; ElementKind = 'String' }
+
+    # #561: списки виключень з архівації й SFTP-синхронізації BAZA — дефолт @().
+    'componentSettings.Archive.Exclusions.MODEL'             = @{ Kind = 'Array'; ElementKind = 'String' }
+    'componentSettings.Archive.Exclusions.BLOG'              = @{ Kind = 'Array'; ElementKind = 'String' }
+    'componentSettings.Archive.Exclusions.BRAVOEXCH'         = @{ Kind = 'Array'; ElementKind = 'String' }
+    'componentSettings.Synchronization.Exclusions.BAZA_APP'  = @{ Kind = 'Array'; ElementKind = 'String' }
+    'componentSettings.Synchronization.Exclusions.BAZA_WWW'  = @{ Kind = 'Array'; ElementKind = 'String' }
 }
 
 function Get-BRAVOConfigurationSchemaValueKind {
@@ -189,7 +196,7 @@ function Get-BRAVOConfigurationSchemaValueCaption {
 function Add-BRAVOConfigurationSchemaLeaf {
     # Рекурсивний будівник схеми. Мутує передану hashtable $Schema —
     # повертати граф через pipeline не можна: PowerShell 5.1 розгорнув би
-    # проміжні колекції (.claude/rules/powershell.md).
+    # проміжні колекції (docs/engineering/powershell.md).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()]$Node,
@@ -490,7 +497,7 @@ function Test-BRAVOConfigurationOverrideSchema {
 #
 # ЧОМУ ОКРЕМИЙ ШАР, А НЕ РОЗШИРЕННЯ ТИПОВОЇ ПЕРЕВІРКИ. Правильний ТИП
 # значення (String/Number/...) нічого не каже про те, чи ЦЕЙ шлях
-# узагалі дозволено перевизначати з site-шару — 05-architecture.md
+# узагалі дозволено перевизначати з site-шару — docs/engineering/architecture.md
 # вимагає одного канонічного власника на відповідальність, тому
 # авторизація живе тут (поруч зі схемою форми), а не дублюється в
 # BRAVO_CONFIG_LOADER.ps1 чи Configurator-і.
@@ -575,6 +582,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'archiveTimestampFormat' = @{ Class = 'DENY_INTERNAL_METADATA' }
     'backupConsistency.Mode' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:VSS,Direct' }
     'backupConsistency.SnapshotContext' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:ClientAccessible' }
+    'backupConsistency.CloudPlaceholderPolicy' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:Fail,Warn' }
     'backupMonitoring.CandidateLimit' = @{ Class = 'ALLOW_SITE' }
     'backupMonitoring.CheckManagedServices' = @{ Class = 'ALLOW_SITE' }
     'backupMonitoring.Enabled' = @{ Class = 'ALLOW_SITE' }
@@ -655,6 +663,9 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'bravoSettings.NotificationRouting.WARNING' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:general,alerts' }
     'componentSettings.Archive.BLOG' = @{ Class = 'ALLOW_SITE' }
     'componentSettings.Archive.BRAVOEXCH' = @{ Class = 'ALLOW_SITE' }
+    'componentSettings.Archive.Exclusions.MODEL' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'ExclusionPatternList' }
+    'componentSettings.Archive.Exclusions.BLOG' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'ExclusionPatternList' }
+    'componentSettings.Archive.Exclusions.BRAVOEXCH' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'ExclusionPatternList' }
     'componentSettings.Archive.MODEL' = @{ Class = 'ALLOW_SITE' }
     'componentSettings.SFTP.ArchiveLogUploadEnabled' = @{ Class = 'ALLOW_SITE' }
     'componentSettings.SFTP.ArchiveUpload' = @{ Class = 'ALLOW_SITE' }
@@ -667,6 +678,8 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'componentSettings.Synchronization.BAZA_APP_SFTP' = @{ Class = 'ALLOW_SITE' }
     'componentSettings.Synchronization.BAZA_WWW_LOCAL' = @{ Class = 'ALLOW_SITE' }
     'componentSettings.Synchronization.BAZA_WWW_SFTP' = @{ Class = 'ALLOW_SITE' }
+    'componentSettings.Synchronization.Exclusions.BAZA_APP' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'SyncExclusionPatternList' }
+    'componentSettings.Synchronization.Exclusions.BAZA_WWW' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'SyncExclusionPatternList' }
     'consoleSettings.BackgroundColor' = @{ Class = 'ALLOW_SITE' }
     'consoleSettings.ClearOnStart' = @{ Class = 'ALLOW_SITE' }
     'consoleSettings.ConsoleLevel' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'EnumTrimmed:TRACE,DEBUG,INFO,SUCCESS,WARNING,ERROR,FATAL' }
@@ -745,7 +758,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'logFileEncoding' = @{ Class = 'DENY_INTERNAL_METADATA' }
     'logFileFilter' = @{ Class = 'DENY_INTERNAL_METADATA' }
     'logFileNameTemplate' = @{ Class = 'DENY_INTERNAL_METADATA' }
-    # Codex review PR #224 (P2, "Preserve whitespace tolerance for legacy
+    # Рев'ю PR #224 (P2, "Preserve whitespace tolerance for legacy
     # LogLevel"): EnumTrimmed (не Enum) — той самий whitespace-tolerance
     # паритет, що defaultLogLevel уже отримав (PR #224 review, четвертий
     # раунд). Репо-wide пошук показує, що ЄДИНЕ production-читання
@@ -1133,7 +1146,7 @@ function Test-BRAVOConfigurationAuthorizationIntegerRange {
             Message = "${Path}: очікується ціле число без лапок (діапазон $Minimum..$Maximum), отримано $($Value.GetType().Name)."
         }
     }
-    # Codex review PR #224 (P2, "Preserve precision when checking integer
+    # Рев'ю PR #224 (P2, "Preserve precision when checking integer
     # ranges"): fractional-перевірка МУСИТЬ відбуватись у ТОМУ Ж домені,
     # що й сам $Value, коли це [decimal] — double має лише ~15-17
     # значущих десяткових цифр, тож звуження ВИСОКОточного decimal
@@ -1260,13 +1273,109 @@ function Test-BRAVOConfigurationAuthorizationOptionalUrl {
     return [pscustomobject]@{ IsValid = $true; Message = $null }
 }
 
+function Test-BRAVOExclusionPattern {
+    # #561: один елемент списку виключень (архівація 7-Zip, SFTP-синхронізація
+    # BAZA). Дозволено лише ім'я або відносний шаблон із '*' і '?'; роздільник
+    # сегментів — '\' або '/'. Повертає $null для допустимого значення або
+    # причину відмови (БЕЗ самого значення: воно з site-конфігу й не
+    # повторюється в журналі). Правило одне для валідатора конфігурації й для
+    # повторної перевірки в runtime перед передачею в 7-Zip / WinSCP.
+    #
+    # Відхиляються форми, що можуть стати аргументом інструмента чи змінити
+    # його розбір: абсолютний шлях (\x, /x, X:...), '..', порожній сегмент,
+    # кінцевий роздільник, керівні символи, пробіл на краях, лапки й `,
+    # префікси '-', '@', '!' (ключі 7-Zip, list-файл, заперечення), а також
+    # метасимволи масок WinSCP і списків ('|', ';', ',', '<', '>', '[', ']',
+    # ':', '=', а також '%' — підстановка змінних у скриптах WinSCP) — кома,
+    # крім того, роздільник списку в Configurator.
+    [CmdletBinding()]
+    param([AllowNull()]$Pattern)
+
+    if ($Pattern -isnot [string]) { return 'елемент має бути рядком' }
+    if ($Pattern.Length -eq 0) { return 'порожній елемент' }
+    if ($Pattern.Length -gt 200) { return 'елемент довший за 200 символів' }
+    if ($Pattern -ne $Pattern.Trim()) { return 'пробіл на початку чи в кінці елемента' }
+    foreach ($character in $Pattern.ToCharArray()) {
+        $code = [int]$character
+        if ($code -lt 0x20 -or $code -eq 0x7F) { return 'керівний символ' }
+    }
+    # '%' — підстановка змінних у скриптах WinSCP (рев'ю worker-а #561).
+    if ($Pattern.IndexOfAny([char[]]@('"', "'", '`', '|', ';', ',', '<', '>', '[', ']', ':', '=', '%')) -ge 0) {
+        return 'заборонений символ (лапки, ` | ; , < > [ ] : = %)'
+    }
+    if ($Pattern[0] -eq '-' -or $Pattern[0] -eq '@' -or $Pattern[0] -eq '!') {
+        return "елемент не може починатися з '-', '@' чи '!' (схоже на аргумент інструмента)"
+    }
+    if ($Pattern[0] -eq '\' -or $Pattern[0] -eq '/') { return 'абсолютний шлях' }
+    if ($Pattern.EndsWith('\') -or $Pattern.EndsWith('/')) { return 'кінцевий роздільник шляху' }
+    foreach ($segment in ($Pattern -split '[\\/]')) {
+        if ($segment.Length -eq 0) { return 'порожній сегмент шляху' }
+        if ($segment -eq '..' -or $segment -eq '.') { return "сегмент '.' чи '..'" }
+        if ($segment -ne $segment.Trim()) { return 'пробіл на краю сегмента' }
+        # '*.*' / 'name.*': WinSCP і 7-Zip трактують таку маску як «будь-який
+        # файл», зокрема без розширення, а -like — лише імена з крапкою. Щоб
+        # знімок BAZA і віддалене порівняння не розходилися (рев'ю бота PR #564),
+        # таку форму відхиляємо: пишіть '*' або 'name*'.
+        if ($segment.EndsWith('.*')) { return "сегмент на '.*' інструменти трактують по-різному — використайте '*' або 'ім''я*'" }
+        # EXCL-02: '*.' / 'name.': WinSCP і 7-Zip читають кінцеву крапку як «без
+        # розширення», а -like — як ім'я, що закінчується крапкою. Відхиляємо
+        # будь-який сегмент на '.'; безрозширенний файл — окремий шаблон без крапки.
+        if ($segment.EndsWith('.')) { return "сегмент на '.' інструменти трактують по-різному (без розширення чи ім'я з крапкою) — приберіть кінцеву крапку" }
+    }
+    return $null
+}
+
+function Test-BRAVOSyncExclusionPattern {
+    # EXCL-02: шаблон виключення для WinSCP (SFTP-синхронізація BAZA). Те, що
+    # дозволяє Test-BRAVOExclusionPattern, плюс ЗАБОРОНА роздільника шляху: маска
+    # WinSCP зі шляхом порівнюється з ПОВНИМ шляхом і не прив'язується до кореня
+    # синхронізації (``BAZA/file`` для кореня C:\Data\BAZA виключила б
+    # C:\Data\BAZA\file, а локальний збіг по шляху відносно кореня — ні). Тож
+    # для WinSCP лише імена (будь-який рівень); шлях — відмова (fail closed).
+    [CmdletBinding()]
+    param([AllowNull()]$Pattern)
+
+    $problem = Test-BRAVOExclusionPattern -Pattern $Pattern
+    if ($null -ne $problem) { return $problem }
+    if ($Pattern.IndexOf('\') -ge 0 -or $Pattern.IndexOf('/') -ge 0) {
+        return 'шлях із роздільником для SFTP-синхронізації не підтримується (маска WinSCP не прив''язується до кореня) — вкажіть лише ім''я'
+    }
+    return $null
+}
+
+function Test-BRAVOConfigurationAuthorizationExclusionPatternList {
+    # #561: масив шаблонів виключень; кожен елемент — Test-BRAVOExclusionPattern.
+    # Порожній масив — допустимий (дефолт: поведінка не змінюється). Перше
+    # порушення — з точним індексом, без повторення значення.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()]$Value,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [switch]$NamesOnly
+    )
+
+    if ($null -eq $Value -or $Value -isnot [System.Collections.IEnumerable] -or $Value -is [string]) {
+        return [pscustomobject]@{ IsValid = $false; Message = "${Path}: очікується масив шаблонів виключень (@('*.tmp', 'desktop.ini'))." }
+    }
+    $index = 0
+    foreach ($item in $Value) {
+        $problem = if ($NamesOnly) { Test-BRAVOSyncExclusionPattern -Pattern $item } else { Test-BRAVOExclusionPattern -Pattern $item }
+        if ($null -ne $problem) {
+            return [pscustomobject]@{ IsValid = $false; Message = ('{0}[{1}]: {2}. Дозволено лише ім''я або відносний шаблон із * і ?.' -f $Path, $index, $problem) }
+        }
+        $index++
+    }
+    return [pscustomobject]@{ IsValid = $true; Message = '' }
+}
+
 function Test-BRAVOConfigurationAuthorizationUrlArray {
     # Кожен елемент — абсолютний URL з дозволеною схемою (http/https).
     # Масив як ціле не перевіряється по-елементно за схожими родами —
     # елемент, що не є рядком, чи невалідний URL відхиляє весь масив
     # (перше порушення — точний індекс у повідомленні).
     #
-    # Codex review PR #224 (P2, "Ignore blank lookup URL entries before
+    # Рев'ю PR #224 (P2, "Ignore blank lookup URL entries before
     # validating"): порожній/whitespace-елемент — семантично ВІДСУТНІЙ
     # lookup-запис, не помилка. Єдиний production-споживач
     # (BRAVO.Notifications.psm1, Get-BRAVOHostInformationConfiguration)
@@ -1352,7 +1461,7 @@ function Test-BRAVOConfigurationAuthorizationTaskSchedulerPath {
         return [pscustomobject]@{ IsValid = $false; Message = "${Path}: значення мусить бути рядком (шлях Task Scheduler)." }
     }
 
-    # Codex review PR #224 (P2, "Import the task-path normalizer into this
+    # Рев'ю PR #224 (P2, "Import the task-path normalizer into this
     # module scope") + Config v2 pilot artifact regression, п'ятий раунд
     # (див. коментар біля Set-StrictMode на початку файлу): залежність
     # BRAVO.System — ЛІНИВА, імпортується САМЕ ТУТ, безпосередньо перед
@@ -1564,6 +1673,8 @@ function Test-BRAVOConfigurationAuthorizationValidatorValue {
         'TaskSchedulerPath'  { return Test-BRAVOConfigurationAuthorizationTaskSchedulerPath -Value $Value -Path $Path }
         'NonEmptyString'     { return Test-BRAVOConfigurationAuthorizationNonEmptyString -Value $Value -Path $Path }
         'SshHostKeyFingerprint' { return Test-BRAVOConfigurationAuthorizationSshHostKeyFingerprint -Value $Value -Path $Path }
+        'ExclusionPatternList' { return Test-BRAVOConfigurationAuthorizationExclusionPatternList -Value $Value -Path $Path }
+        'SyncExclusionPatternList' { return Test-BRAVOConfigurationAuthorizationExclusionPatternList -Value $Value -Path $Path -NamesOnly }
         default {
             throw "Схема авторизації конфігурації: невідомий ідентифікатор валідатора '$ValidatorId' для '$Path' — це дефект реєстру схеми, не значення оператора."
         }
@@ -1959,6 +2070,8 @@ function Get-BRAVOConfigurationSchemaVersionDeclarationLine {
 
 Export-ModuleMember -Function @(
     'Get-BRAVOConfigurationSchema',
+    'Test-BRAVOExclusionPattern',
+    'Test-BRAVOSyncExclusionPattern',
     'Test-BRAVOConfigurationOverrideSchema',
     'Get-BRAVOConfigurationSchemaVersionContract',
     'Resolve-BRAVOConfigurationSchemaVersion',
