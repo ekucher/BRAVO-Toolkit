@@ -2607,6 +2607,22 @@ function Invoke-BRAVODataRestoreWinSCPScript {
                 # Kill процесу, що вже завершився сам, кидає InvalidOperation —
                 # результат той самий (процес мертвий), логувати нічого.
             }
+            # Lock BRAVO_WINSCP звільняється лише після ПІДТВЕРДЖЕНОГО завершення
+            # WinSCP — той самий інваріант, що в Archive і Health (#290).
+            $winSCPExited = $false
+            try {
+                $winSCPExited = [bool]$process.HasExited
+            } catch {
+                $winSCPExited = $false
+            }
+            if (-not $winSCPExited) {
+                # Тримаємо capture (з lock-потоком) у script scope, щоб ні GC, ні
+                # finally нижче не звільнили lock, поки WinSCP ще працює.
+                $script:dataRestoreWinSCPLockHeldForLiveProcess = $outputCapture
+                $outputCapture = $null
+                Write-DataRestoreLog -Message "Перевищено таймаут SFTP-операції, але WinSCP не завершився; BRAVO_WINSCP lock не звільняється" -Level 'ERROR'
+                throw "перевищено таймаут SFTP-операції ($TimeoutSeconds сек.); WinSCP не завершився"
+            }
             if ($null -ne $outputCapture) {
                 [void](Complete-BRAVOProcessOutputCapture -Capture $outputCapture)
                 $outputCapture = $null
