@@ -5045,7 +5045,7 @@ function New-SlackAlertMessage {
     # (окремий :package:-рядок з тим самим переліком був третім дублем).
     $resultLines.Add(":pushpin: Проблемних компонентів: $($problemComponentNames.Count) · перевірок: $($Issues.Count)")
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
-        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — $($archiveEvent.SummaryText)")
+        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }
 
     if ($serviceIssues.Count -gt 0) {
@@ -5299,7 +5299,7 @@ function New-SlackSuccessMessage {
     }
 
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
-        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — $($archiveEvent.SummaryText)")
+        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }
 
     foreach ($archiveEvent in @($BazaAutoArchiveEvents | Where-Object { $IncludeBazaAutoArchiveDetails })) {

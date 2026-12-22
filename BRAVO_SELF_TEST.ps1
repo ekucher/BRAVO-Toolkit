@@ -16295,7 +16295,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     }
     Test-BRAVOCondition `
         -Condition (
-            $bazaArchiveReports['Archived'] -like 'WARNING|BRAVO BACKUP — СПРАВНО, Є ПОПЕРЕДЖЕННЯ|перевірити зміну|*:warning: BAZA_APP — Автоматично заархівовано: 1 файл.*/BAZA_APP: a.txt*' -and
+            $bazaArchiveReports['Archived'] -like 'WARNING|BRAVO BACKUP — СПРАВНО, Є ПОПЕРЕДЖЕННЯ|перевірити зміну|*:warning: BAZA_APP — змінено вже передані файли. Автоматично заархівовано: 1 файл.*/BAZA_APP: a.txt*' -and
             $bazaArchiveReports['ArchivedAndEmptySource'] -like 'WARNING|*|перевірити порожній каталог*; перевірити зміну|*BLOG*BAZA_APP*'
         ) `
         -Name 'Health/BazaAutoArchiveShownInSuccessReport' `
