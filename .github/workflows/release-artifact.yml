@@ -15,12 +15,14 @@ name: Release artifact
 #     і BRAVO_RUNTIME_GUARD (ci\New-BRAVOReleaseArtifact.ps1);
 #   - коміт архіву (release-manifest.json archiveCommit) дорівнює коміту,
 #     на якому пройшов self-test.
-# Self-test НЕ запускається в staging (рішення OD-36, issue #556): staging -
-# розпакований git archive без .git, а guard-и
+#   - той самий self-test пройшов і в розпакованому комплекті без .git,
+#     тобто в розкладці, яку отримує оператор.
+# Чому два прогони (OD-36, issue #556): guard-и
 # Framework/AffectedChangedPath.RealScenariosRunOnCi і
 # Framework/AffectedRunner.RealScenariosRunOnCi на GitHub Actions вимагають
-# .git у корені. Checkout того самого коміта має те саме дерево, що й zip
-# (git archive того ж коміта, без export-ignore), плюс .git.
+# .git, тому їх доводить прогін на checkout. Дефекти, які проявляються лише
+# без .git (issue #575), видно тільки в staging; там змінну GITHUB_ACTIONS
+# прибрано для одного процесу, як на сервері установи.
 # Якщо Release для тега ще не існує, створюється
 # DRAFT — публікація Release лишається рішенням людини (RELEASE_POLICY.md:
 # acceptance-вердикт не є авторизацією публікації).
@@ -43,6 +45,7 @@ jobs:
   build-artifact:
     name: Build + validate + attach
     runs-on: windows-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,6 +117,33 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:BRAVO_SELFTEST_HEAD) -or [string]$manifest.archiveCommit -ne $env:BRAVO_SELFTEST_HEAD) {
               Write-Host "::error::archiveCommit '$($manifest.archiveCommit)' is not the self-tested checkout '$($env:BRAVO_SELFTEST_HEAD)'"
               exit 1
+          }
+
+      # Second, independent proof: the unpacked kit is what an operator
+      # installs (deploy\Install-BRAVOServer.ps1, step 6 runs this same
+      # self-test there, without .git). Defects that exist only in that
+      # layout (issue #575) are invisible on the checkout above.
+      # GITHUB_ACTIONS is removed for this process only: the three
+      # "...RunOnCi" guards that need .git have already been enforced by
+      # the checkout run, and here the kit must behave as on a server.
+      - name: Full self-test of the unpacked kit (operator layout, no .git)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location artifacts\release\staging
+          try {
+              if (Test-Path -LiteralPath '.git') {
+                  Write-Host "::error::staging must not contain .git"
+                  exit 1
+              }
+              Remove-Item -Path Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
+              .\BRAVO_SELF_TEST.ps1 -NoPause
+              if ($LASTEXITCODE -ne 0) {
+                  Write-Host "::error::BRAVO_SELF_TEST.ps1 (unpacked kit) exited with code $LASTEXITCODE"
+                  exit 1
+              }
+          } finally {
+              Pop-Location
           }
 
       - name: Артефакти workflow (zip + sha256 + manifest)

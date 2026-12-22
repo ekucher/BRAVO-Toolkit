@@ -2,6 +2,7 @@
 
 ## Не випущено (developer)
 
+- **CI: релізний workflow запускає повний self-test у двох розкладках (#556).** На checkout перевіряються сценарії з `.git`, у розпакованому комплекті — те, що отримує оператор: дефекти на кшталт #575 видно лише там.
 - **CI: `release-artifact.yml` запускає повний `BRAVO_SELF_TEST.ps1` на checkout того самого коміта, а не в
   `artifacts\release\staging` (OD-36, #556).** Staging — розпакований `git archive` без `.git`, а guard-и
   `Framework/AffectedChangedPath.RealScenariosRunOnCi` і `Framework/AffectedRunner.RealScenariosRunOnCi` на
