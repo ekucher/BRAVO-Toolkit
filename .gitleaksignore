@@ -172,3 +172,8 @@ b8a3b6d0a2ccc1417b6c151395827225206159b8:.claude/hooks/tests/Test-Redact.ps1:gen
 8cb1f4625156364adc641a8487e4b7d443b9124b:selftest/BRAVO_SELF_TEST.MaintenanceOwnLog.ps1:generic-api-key:295
 8cb1f4625156364adc641a8487e4b7d443b9124b:selftest/BRAVO_SELF_TEST.MaintenanceOwnLog.ps1:generic-api-key:445
 8cb1f4625156364adc641a8487e4b7d443b9124b:selftest/BRAVO_SELF_TEST.MaintenanceOwnLog.ps1:generic-api-key:574
+
+# PR #535 (гілка feature/installer-v1): вигадані токени в тесті редакції
+# секретів. У цій гілці коміту немає, але CI сканує всі гілки репозиторію.
+8470d92044faf6f39d1573133dfb0cfb2f2076bd:selftest/BRAVO_SELF_TEST.UpdateDiagnostics.ps1:generic-api-key:46
+8470d92044faf6f39d1573133dfb0cfb2f2076bd:selftest/BRAVO_SELF_TEST.UpdateDiagnostics.ps1:generic-api-key:91
