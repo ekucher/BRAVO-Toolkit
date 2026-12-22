@@ -458,8 +458,9 @@ function Invoke-BRAVOPilotPreflight {
     function private:Get-FreeSpaceGb([string]$Path) {
         try {
             $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Path).ProviderPath)
-            $drive = Get-PSDrive -Name $root.TrimEnd('\', ':').Substring(0, 1) -ErrorAction Stop
-            return [math]::Round($drive.Free / 1GB, 2)
+            # DriveInfo: Get-PSDrive без даних про місце дає Free = $null, тобто 0 GB.
+            $driveInfo = New-Object System.IO.DriveInfo($root.TrimEnd('\', ':').Substring(0, 1))
+            return [math]::Round($driveInfo.AvailableFreeSpace / 1GB, 2)
         } catch { return -1 }
     }
     $installFreeGb = if ($installRootExists) { Get-FreeSpaceGb -Path $InstallRoot } else { -1 }
