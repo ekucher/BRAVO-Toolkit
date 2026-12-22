@@ -6,8 +6,9 @@
 
 ## Призначення й межі документа
 
-CI цього репозиторію виконується на Ubuntu-раннерах і **не покриває**
-Windows-специфічну поведінку: VSS/`diskshadow.exe`, Task Scheduler,
+CI цього репозиторію виконує self-test лише на `windows-latest` (одна ОС —
+Windows Server 2025, інші версії Windows не перевіряються) і **не покриває**
+системну поведінку реального хоста: VSS/`diskshadow.exe`, Task Scheduler,
 Credential Manager, service lifecycle, boot-послідовність. Цей документ —
 виконувана матриця real-server acceptance для 5.3 (Config V2 cutover,
 issue #216) і для нової фічі BSYSTEM Operations (PR #225,
@@ -38,9 +39,9 @@ Windows 10/11 — завжди `Supported`, незалежно від білда
 з відомим застереженням README про `diskshadow.exe` (окрема, незалежна
 від tier проблема — стосується лише багатотомних джерел архіву).
 
-Розбіжностей між README, ROADMAP.md і фактичним кодом `BRAVO.Compatibility`
-**не знайдено** — документація узгоджена з реалізацією. Правок
-документації в цій хвилі не було.
+Уточнення: код відносить до `LegacyBestEffort` також Windows Server 2012
+(6.2), Windows 8/8.1 і PowerShell 4.0, а до `Unsupported` — PowerShell 5.0.
+README.md і SECURITY.md приведено у відповідність до цієї класифікації.
 
 ## Що реально доступно в цьому середовищі
 
