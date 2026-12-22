@@ -26,8 +26,8 @@
 | Рівень | Системи |
 |---|---|
 | **Supported** | Windows Server 2019+, Windows 10/11, Windows PowerShell 5.1+ |
-| **Legacy best-effort** | Windows Server 2012 R2, Windows Server 2016, Windows 8/8.1 (без гарантій) |
-| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.x і старіше |
+| **Legacy best-effort** | Windows Server 2012, Windows Server 2012 R2, Windows Server 2016, Windows 8/8.1 або PowerShell 4.0 (без гарантій) |
+| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.x і старіше, PowerShell 5.0 (оновіть до WMF 5.1) |
 
 На `Unsupported` production-запуск блокується (код завершення `30`) без
 явного `BRAVO_ALLOW_UNSUPPORTED_OS=1`. Деталі — розділ 1 README.md.

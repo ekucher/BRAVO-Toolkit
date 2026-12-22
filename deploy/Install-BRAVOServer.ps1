@@ -571,7 +571,10 @@ if (-not $isElevated) {
 }
 Write-Ok 'запущено з піднятими правами'
 
-if ($PSVersionTable.PSVersion.Major -lt 5) {
+# Саме 5.1, а не Major 5: PowerShell 5.0 runtime класифікує як Unsupported
+# (Get-BRAVOOSSupportTier), тож інсталяція пройшла б, а кожне завдання
+# завершувалось би кодом 30.
+if ([version]$PSVersionTable.PSVersion -lt [version]'5.1') {
     throw ('Потрібен Windows PowerShell 5.1 (знайдено ' + $PSVersionTable.PSVersion.ToString() + ').')
 }
 Write-Ok ('PowerShell ' + $PSVersionTable.PSVersion.ToString())

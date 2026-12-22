@@ -48,7 +48,8 @@ runbook за кожним кодом завершення, із розділом
 
 ## 1. Системні вимоги
 
-- 64-бітна Windows для повного сценарію обслуговування;
+- 64-бітна Windows (вбудований `7za.exe` — лише x64, тому на 32-бітній
+  Windows не працюють ні архівація, ні обслуговування);
 - локальні права адміністратора для встановлення завдань і керування службами;
 - доступний VSS на локальних томах із `MODEL`, `BLOG` і `BRAVOEXCH` (див.
   застереження щодо `diskshadow.exe` нижче, якщо ці компоненти на різних
@@ -62,8 +63,8 @@ runbook за кожним кодом завершення, із розділом
 | Рівень | Системи |
 |---|---|
 | **Supported** | Windows Server 2019+, Windows 10/11, Windows PowerShell 5.1 |
-| **Legacy best-effort** | Windows Server 2012 R2, Windows Server 2016 (без гарантій) |
-| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.0 |
+| **Legacy best-effort** | Windows Server 2012, Windows Server 2012 R2, Windows Server 2016, Windows 8/8.1 або PowerShell 4.0 (без гарантій) |
+| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.x і старіше, PowerShell 5.0 (оновіть до WMF 5.1) |
 
 > **Застереження (Windows 10/11, підтверджено 2026-09-01):** `diskshadow.exe`
 > — компонент, гарантовано доступний на Windows Server, але на клієнтських

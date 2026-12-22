@@ -196,6 +196,17 @@ if (-not (Test-Path -LiteralPath $script:StagingHelperPath -PathType Leaf)) {
 
 Write-Step '0. Передумови'
 
+# Expand-Archive (крок 3) з'явився у PowerShell 5.0. Без цієї перевірки сервер
+# рівня Legacy best-effort із PowerShell 4.0 проходив би весь preflight і падав
+# аж на розпакуванні з невиразним "Expand-Archive не розпізнано".
+# Саме 5.1, а не Major 5 (та сама умова, що в Install-BRAVOServer.ps1):
+# PowerShell 5.0 runtime класифікує як Unsupported (Get-BRAVOOSSupportTier),
+# тож після оновлення кожне завдання завершувалось би кодом 30.
+if ([version]$PSVersionTable.PSVersion -lt [version]'5.1') {
+    throw ('Для оновлення потрібен Windows PowerShell 5.1 (знайдено ' +
+        $PSVersionTable.PSVersion.ToString() + '). Встановіть WMF 5.1 і повторіть запуск.')
+}
+
 $isElevated = ([Security.Principal.WindowsPrincipal] `
     [Security.Principal.WindowsIdentity]::GetCurrent()
 ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
