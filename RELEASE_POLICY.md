@@ -1009,19 +1009,22 @@ branch protection зіставляє required checks за ІМЕНЕМ, і пі�
 заново. Запис «застосовано» з'являється тут лише після live-перевірки
 через GitHub API або UI — з датою й методом.
 
-Перевірений live-стан (перевірено через GitHub REST API 2026-10-01,
-`developer` = `610e93f`, `master` = `f8fa5aa`; мусить бути перечитано
-перед рішенням):
+Перевірений live-стан (перевірено через GitHub REST API 2026-12-22,
+`GET /branches/{b}/protection`, `developer` = `1c9a514`, `master` =
+`27fd69c`; мусить бути перечитано перед рішенням):
 
 | Налаштування | `master` | `developer` |
 | --- | --- | --- |
-| protection (`GET /branches/{b}` → `protected`) | **так** | **ні** (`protected: false`, `enforcement_level: off`) |
+| protection (`GET /branches/{b}` → `protected`) | **так** | **так** |
 | rulesets гілки (`GET /rules/branches/{b}`) | немає (`[]`) | немає (`[]`) |
-| required status checks | 6, перелік нижче | немає (`contexts: []`) |
+| required status checks | 6, перелік нижче | ті самі 6 |
 | `Config parity (BRAVO_CONFIG_LOADER)` серед required | ні | ні |
-| `strict`, `enforce_admins`, вимога PR, заборона force push і видалення | **не перевірено**: `GET /branches/master/protection` → HTTP 403 (токен перевірки не має `administration=read`) | відсутні — protection немає |
+| `strict` | `true` | `true` |
+| `enforce_admins` | `true` | `true` |
+| вимога PR | так, 0 обов'язкових схвалень | так, 0 обов'язкових схвалень |
+| force push, видалення гілки | заборонено | заборонено |
 
-Required checks `master` за live-відповіддю
+Required checks обох гілок за live-відповіддю
 (`protection.required_status_checks`, `enforcement_level: everyone`) —
 рівно шість, і вони збігаються з каноном вище: `Parser / BOM / JSON`,
 `PSScriptAnalyzer`, `BRAVO_SELF_TEST.ps1`, `Secret scanning (gitleaks)`,
@@ -1032,20 +1035,13 @@ Required checks `master` за live-відповіддю
 push-прогони несуть суфікс ` (push)` і required checks не задовольняють —
 так задумано.
 
-Попередня редакція цього абзацу (перевірка 2026-08-26) стверджувала,
-що protection увімкнено для **обох** гілок, з PR-only і
-`enforce_admins`. Для `developer` це не відповідає live-стану:
-перевірки 2026-09-27 і 2026-09-30 не знайшли ні класичного правила, ні
-ruleset (чи існував захист 2026-08-26 і був згодом знятий, з репозиторію
-встановити не можна — важливий поточний стан). Отже зараз
-**ніщо технічно не блокує merge у `developer` з червоним CI** — зелений
-CI там тримається лише дисципліною. Для `master` ті самі `strict` і
-`enforce_admins` цим токеном не перевірювані (HTTP 403), тож їх не
-записано ані як увімкнені, ані як вимкнені. Створення захисту
-`developer` — дія власника, §13.4.
+Перевірки 2026-09-27, 2026-09-30 і 2026-10-01 захисту `developer` не
+знаходили; 2026-12-22 він увімкнений. Отже merge у `developer` з червоною
+або відсутньою required-перевіркою тепер заблоковано технічно, зокрема для
+адміністраторів. Що лишилось розбіжним із бажаною політикою — §13.4.
 
 > **`Config parity (BRAVO_CONFIG_LOADER)` ще НЕ required** — ні на
-> `master`, ні на `developer` (live 2026-09-30). Перевірку навмисно НЕ
+> `master`, ні на `developer` (live 2026-12-22). Перевірку навмисно НЕ
 > додано до канонічного переліку вище: перелік фіксує те, що **мусить
 > бути налаштоване вже зараз**, і запис про невімкнену перевірку
 > відтворив би рівно дефект #149. Передумову промоції виконано: check
@@ -1060,9 +1056,9 @@ CI там тримається лише дисципліною. Для `master` 
 > live-перевірки; тоді ім'я додається до переліку вище, а цей абзац
 > замінюється записом у live-стані з датою.
 
-> **`BRAVO_DATA_RESTORE_MATRIX_TEST.ps1`** (issue #149): на `master`
-> required (live 2026-09-30); на `developer` не required, бо там немає
-> protection узагалі. Задача виконується на кожному PR і має стабільне
+> **`BRAVO_DATA_RESTORE_MATRIX_TEST.ps1`** (issue #149): required на
+> `master` і на `developer` (live 2026-12-22). Задача виконується на кожному
+> PR і має стабільне
 > ім'я (тригер `pull_request: {}` без умов, креденціал генерується в
 > самій задачі, тож зовнішніх секретів вона не потребує).
 
@@ -1073,12 +1069,21 @@ CI там тримається лише дисципліною. Для `master` 
 «Parser / BOM / JSON»), тож порушення політики блокує merge
 технічно, а не лише процедурно.
 
-### 13.4. OWNER ACTION REQUIRED: захист `developer`
+### 13.4. Захист `developer`: застосовано, лишились дві розбіжності
 
-Статус: **не застосовано** (live 2026-09-30, §13.3). Токеном без
-дозволу Administration цього зробити не можна
-(`GET`/`PUT .../branches/{b}/protection` → HTTP 403), тож дію виконує
-власник — у GitHub UI або через `gh` під власним обліковим записом.
+Статус: **захист увімкнено** (live 2026-12-22, §13.3). Від цільових
+налаштувань нижче він відрізняється двома пунктами:
+
+- `strict` увімкнено (ціль — `false`). Це суворіше за ціль;
+- `Config parity (BRAVO_CONFIG_LOADER)` не входить до required checks.
+
+Чи приводити їх у відповідність — рішення власника. **Не застосовуйте кроки
+GitHub UI і команду `PUT` нижче повторно:** вони описують створення захисту з
+нуля, `PUT` замінює його повністю, і з `strict: false` чинний захист став би
+слабшим. Вони потрібні лише тоді, коли live-перевірка покаже, що захист знято.
+Щоб додати тільки `Config parity`, досить `PATCH` переліку перевірок без поля
+`strict`, як для `master` наприкінці цього підрозділу, з гілкою `developer` у
+шляху. Змінювати захист може лише токен із дозволом Administration.
 
 Цільові налаштування `developer` (бажана політика):
 
@@ -1091,7 +1096,7 @@ CI там тримається лише дисципліною. Для `master` 
 | force push | заборонено | §13.2 |
 | видалення гілки | заборонено | §13.2 |
 
-Кроки в GitHub UI (класичне правило):
+Кроки в GitHub UI (класичне правило; лише якщо захисту немає):
 
 1. Settings → Branches → Branch protection rules → Add rule
    (або Add classic branch protection rule).
@@ -1110,8 +1115,8 @@ CI там тримається лише дисципліною. Для `master` 
 6. Allow force pushes і Allow deletions лишити вимкненими.
 7. Create / Save changes.
 
-Еквівалент через `gh` (`PUT` **замінює** protection повністю — перед
-застосуванням перечитати live-стан, бо хтось міг уже створити правило):
+Еквівалент через `gh` (лише якщо захисту немає: `PUT` **замінює** protection
+повністю, тому перед застосуванням перечитати live-стан):
 
 ```text
 gh api -X PUT repos/<owner>/BRAVO-Toolkit/branches/developer/protection \
@@ -1163,10 +1168,10 @@ curl -sS https://api.github.com/repos/<owner>/BRAVO-Toolkit/branches/developer
 таблиця live-стану в §13.3 (з датою) і абзац про `Config parity`.
 
 **Необов'язкове рішення власника: `Config parity` на `master`.** Не
-застосовано й не є частиною обов'язкової дії вище. Якщо власник вирішить
+застосовано й не є частиною цільових налаштувань вище. Якщо власник вирішить
 додати перевірку й на `master`, змінювати треба **лише** перелік
-required checks, не чіпаючи налаштувань, яких токен без admin-прав не бачить (`strict`,
-`enforce_admins`, вимога PR). Спершу зберегти поточний стан
+required checks, не чіпаючи решти налаштувань (`strict`, `enforce_admins`,
+вимога PR). Спершу зберегти поточний стан
 (`gh api repos/<owner>/BRAVO-Toolkit/branches/master/protection`), потім:
 
 ```text
@@ -1321,7 +1326,7 @@ workflow, що запускається безумовно.
 `ConfigParity/RelevantPathDecision*` перевіряють саме логіку рішення на
 синтетичних наборах.
 
-**Це ще не required check** (live 2026-09-30: ні на `master`, ні на
+**Це ще не required check** (live 2026-12-22: ні на `master`, ні на
 `developer`, §13.3). Наявність задачі в CI не робить її блокуючою —
 перелік required checks задається в налаштуваннях GitHub. Workflow
 **придатний** до промоції, і обидва потрібні докази на реальних PR уже
@@ -1677,7 +1682,7 @@ sourceCommit `12e6370`) + non-runtime доповнення: acceptance-evidence
 у гейті промоції master, регресії, branch protection `developer`,
 синхронізація release-документації) — runtime functional diff проти
 прийнятого rc.13 порожній. Запис історичний і поточного стану не описує:
-live-перевірка 2026-09-30 захисту `developer` не знайшла (§13.3).
+актуальний захист `developer` — §13.3.
 
 Хронологія RC-циклу 5.2.0 (2026-08-24/25):
 
