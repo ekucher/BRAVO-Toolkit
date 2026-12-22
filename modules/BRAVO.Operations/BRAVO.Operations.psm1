@@ -1592,8 +1592,21 @@ function Get-BRAVOOperationsOutboxItems {
         return $items.ToArray()
     }
     foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        # Помилка ЧИТАННЯ (файл тримає інший процес чи антивірус, немає прав,
+        # його щойно прибрав паралельний дренаж) — не пошкодження: подія не
+        # видаляється й не рахується втраченою, її прочитає наступний дренаж.
+        $itemText = $null
         try {
-            $parsed = ([IO.File]::ReadAllText($file.FullName, (New-Object Text.UTF8Encoding($false))) | ConvertFrom-Json -ErrorAction Stop)
+            $itemText = [IO.File]::ReadAllText($file.FullName, (New-Object Text.UTF8Encoding($false)))
+        } catch {
+            if ([IO.File]::Exists($file.FullName)) {
+                Write-BRAVOOperationsLog -Level 'WARNING' `
+                    -Message "Outbox-файл Operations $($file.Name) зараз не читається ($($_.Exception.Message)) — лишається в outbox до наступного дренажу"
+            }
+            continue
+        }
+        try {
+            $parsed = ($itemText | ConvertFrom-Json -ErrorAction Stop)
             $parsed | Add-Member -MemberType NoteProperty -Name '__Path' -Value $file.FullName -Force
             [void]$items.Add($parsed)
         } catch {
@@ -1756,6 +1769,19 @@ function Clear-BRAVOOperationsInvalidCredential {
     }
 }
 
+function Test-BRAVOOperationsEventRejectedStatus {
+    # Єдиний предикат «бекенд відхилив саме ЦЮ подію» для негайної відправки
+    # й дренажу. 403/404/405/407 описують адресу, проксі чи доступ, а не
+    # вміст події: одна помилка ApiBaseUrl чи розгортання проксі інакше
+    # переносила б у dead-letter усю чергу (до 200 подій за дренаж, без
+    # автоматичного повернення). 408/429 — transient (див. виклики).
+    param([AllowNull()]$StatusCode)
+
+    if ($null -eq $StatusCode) { return $false }
+    return ($StatusCode -ge 400 -and $StatusCode -lt 500 -and
+        @(403, 404, 405, 407, 408, 429) -notcontains [int]$StatusCode)
+}
+
 function Send-BRAVOOperationsEnvelope {
     # Спільна логіка "спробувати негайно; на transient збій -> outbox; на
     # 401 -> інвалідизація credential; на іншу 4xx -> dead-letter" для
@@ -1806,7 +1832,7 @@ function Send-BRAVOOperationsEnvelope {
         # події. Ретрай із ТИМ САМИМ eventId ідемпотентний на стороні API
         # (UNIQUE(server_id, event_id)), тож 408 виключено з
         # dead-letter-предикату так само, як 429.
-        if ($null -ne $statusCode -and $statusCode -ge 400 -and $statusCode -lt 500 -and $statusCode -ne 429 -and $statusCode -ne 408) {
+        if (Test-BRAVOOperationsEventRejectedStatus -StatusCode $statusCode) {
             # Справжня помилка валідації (напр. 400) — не транзиєнтна,
             # ретрай нічого не змінить. Dead-letter, не тісний retry-цикл.
             $item = [pscustomobject]@{
@@ -2011,7 +2037,7 @@ function Invoke-BRAVOOperationsOutboxDrain {
                 # (review thread 8: "apply the same correction to the
                 # equivalent drain predicate") — інакше предикати дренажу
                 # й негайної відправки розійшлися б у семантиці.
-                if ($null -ne $statusCode -and $statusCode -ge 400 -and $statusCode -lt 500 -and $statusCode -ne 429 -and $statusCode -ne 408) {
+                if (Test-BRAVOOperationsEventRejectedStatus -StatusCode $statusCode) {
                     [void](Move-BRAVOOperationsOutboxItemToDeadLetter -Item $item -Reason "HTTP $statusCode при дренажі: $($_.Exception.Message)")
                     continue
                 }

@@ -443,6 +443,66 @@
         -Name 'Operations/RequestTimeout408RetriesInsteadOfDeadLetter' `
         -Failure "HTTP 408 має піти в звичайний retry-Outbox\ (знайдено $($outboxAfter408.Count), очікувалось 1), а НЕ в DeadLetter\ (знайдено $($deadLetterAfter408.Count), очікувалось 0)"
 
+    # 403/404/405/407 при дренажі описують адресу, проксі чи доступ, а не
+    # вміст події: черга має лишитися в outbox, а дренаж -- зупинитися після
+    # першої спроби, як при 503. 400 лишається відхиленням події (dead-letter).
+    foreach ($endpointStatus in @(403, 404, 405, 407)) {
+        $endpointErrorDir = Join-Path $opsSelfTestRoot "EndpointError$endpointStatus"
+        Set-BRAVOOpsSelfTestStateDirectory -Directory $endpointErrorDir
+        $global:BRAVOOpsSelfTestHttpQueue.Clear()
+        $global:BRAVOOpsSelfTestHttpCalls.Clear()
+        foreach ($endpointSeedIndex in 1..3) {
+            Enqueue-BRAVOOpsSelfTestHttpError -StatusCode $endpointStatus
+            & $opsSelfTestModule {
+                param($n)
+                Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId "endpoint-$n" `
+                    -OccurredAtUtc ((Get-Date).ToUniversalTime().ToString('o')) -SchemaVersion 1 `
+                    -ApiPath '/api/v1/events' `
+                    -RequestBody @{ category = 'backup'; severity = 'CRITICAL'; payload = @{ message = "seed$n" } } `
+                    -AttemptCount 0
+            } $endpointSeedIndex
+        }
+        $endpointOutcome = Invoke-BRAVOOperationsOutboxDrain -ApiBaseUrl $opsSettings.ApiBaseUrl -ApiKey 'test-api-key' `
+            -CredentialTargets $opsCredentialTargets -TimeoutSeconds 5
+        $endpointOutbox = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        $endpointDeadLetter = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox\DeadLetter') -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        Test-BRAVOCondition -Condition (
+            [string]$endpointOutcome -eq 'transient' -and
+            $endpointOutbox.Count -eq 3 -and $endpointDeadLetter.Count -eq 0 -and
+            $global:BRAVOOpsSelfTestHttpCalls.Count -eq 1
+        ) -Name "Operations/EndpointError${endpointStatus}KeepsQueueInOutbox" `
+          -Failure "HTTP $endpointStatus -- помилка адреси/проксі/доступу: черга лишається в outbox, дренаж зупиняється після першої спроби; outcome=$endpointOutcome outbox=$($endpointOutbox.Count) deadLetter=$($endpointDeadLetter.Count) http=$($global:BRAVOOpsSelfTestHttpCalls.Count)"
+    }
+
+    # Файл outbox, який зараз не читається (тримає інший процес), -- не
+    # пошкоджений: він лишається, лічильник втрат не росте, решта читається.
+    $lockedReadDir = Join-Path $opsSelfTestRoot 'LockedRead'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $lockedReadDir
+    foreach ($lockedSeedIndex in 1..2) {
+        & $opsSelfTestModule {
+            param($n)
+            Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId "locked-$n" `
+                -OccurredAtUtc ((Get-Date).ToUniversalTime().ToString('o')) -SchemaVersion 1 `
+                -ApiPath '/api/v1/events' `
+                -RequestBody @{ category = 'backup'; severity = 'SUCCESS'; payload = @{ message = "seed$n" } } `
+                -AttemptCount 0
+        } $lockedSeedIndex
+    }
+    $lockedReadPath = Join-Path $lockedReadDir 'Outbox\locked-1.json'
+    $lockedReadHandle = [IO.File]::Open($lockedReadPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $lockedReadItems = @(& $opsSelfTestModule { Get-BRAVOOperationsOutboxItems })
+    } finally {
+        $lockedReadHandle.Dispose()
+    }
+    $lockedReadLoss = Get-BRAVOOperationsOutboxLossSummary
+    Test-BRAVOCondition -Condition (
+        $lockedReadItems.Count -eq 1 -and
+        [IO.File]::Exists($lockedReadPath) -and
+        $lockedReadLoss.LostEventCount -eq 0
+    ) -Name 'Operations/UnreadableOutboxFileIsKeptAndNotCountedAsLost' `
+      -Failure "outbox-файл, зайнятий іншим процесом, не має видалятися чи рахуватися втраченим; прочитано=$($lockedReadItems.Count) існує=$([IO.File]::Exists($lockedReadPath)) втрачено=$($lockedReadLoss.LostEventCount)"
+
     # =====================================================================
     # ДРЕНАЖ: зупинка після ПЕРШОГО transient збою.
     #
