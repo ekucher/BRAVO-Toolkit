@@ -10,6 +10,28 @@
   (switch, без перепризначень). Це не control-flow/dataflow-аналіз; рефакторинг цієї форми навмисно провалює
   гейт (fail closed). Матриця `docs/design/BRAVO_LEGACY_READER_GATE_THREAT_MATRIX.md` тепер має 153 рядки
   (раніше 122). Поведінка runtime не змінюється; прогалини 1, 4, 6, 7 лишаються відомими лімітами.
+- **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
+- **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
+  site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не
+  змінюється): `componentSettings.Archive.Exclusions.MODEL` / `.BLOG` / `.BRAVOEXCH` і
+  `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW`. Елемент — лише ім'я або відносний шаблон із `*`
+  і `?`; відхиляються абсолютні шляхи, `..`, порожні сегменти, кінцевий роздільник, керівні символи, пробіли на краях,
+  лапки й `` ` ``, `| ; , < > [ ] : = %`, префікси `-`, `@`, `!` (для `@eaDir` — `?eaDir`) і сегменти на `.*` (`*.*`,
+  `name.*`: WinSCP і 7-Zip трактують їх як «будь-який файл», зокрема без розширення — пишіть `*` або `name*`); повідомлення не повторює
+  значення. Ті самі правила повторно перевіряються в runtime (`Test-BRAVOExclusionPattern`) перед передачею в
+  інструмент — fail closed. 7-Zip отримує виключення лише через list-файл (`-scsUTF-8 "-xr@<файл>"`, UTF-8 без BOM,
+  поруч із тимчасовим архівом у `.work`, прибирається після 7-Zip): шаблон без роздільника — ім'я файла чи каталогу на
+  будь-якому рівні. Порожній список — рядок аргументів 7-Zip байт-у-байт попередній. Журнал показує застосовані
+  виключення й кількість збігів у джерелі (файли/каталоги). SFTP-синхронізація BAZA: legacy `synchronize` отримує
+  окремий токен `-filemask="|..."`, лише коли список непорожній (`sftpSynchronizationOptions` не змінюється);
+  `CompareDirectories` до/після й у Health — `TransferOptions.FileMask`; incremental-режим фільтрує виключене на рівні
+  знімка, плану й повного аудиту (не завантажується, не видаляється, не рахується «несинхронізованим» чи «новим після
+  cutoff»); перевірка сумісності імен і `RequireNonEmptyBAZASource` ігнорують виключене. Списки BAZA резолвить один
+  спільний `Get-BRAVOBazaSettingsEffective`. Нові функції: `Test-BRAVOExclusionPattern`
+  (`BRAVO.Configuration.Schema`), `Test-BRAVOExclusionMatch`, `Get-BRAVOExclusionMatchCount`,
+  `ConvertTo-BRAVOWinSCPExclusionMask` (`BRAVO.Compatibility`). Контракт авторизації 284→289 листів
+  (`ALLOW_WITH_VALIDATOR` 28→33). Self-test: `Authorization/ExclusionPattern*`, `Archive/Exclusion*`, `BazaSync/Exclusion*`.
+  Поза обсягом: `BRAVO_BAZA_RECONCILE.ps1` (звіт мутацій і реконсиляція) списків виключень не враховує.
 - **Feat: виявлення віртуальних файлів Windows Cloud Files у джерелах бекапу й класифікація збоїв 7-Zip (#560,
   CF-01, фаза 1).** Клієнти синхронізації на Cloud Files API (Synology Drive, OneDrive, Google Drive, Dropbox) у
   режимі On-demand лишають у джерелі віртуальні файли («лише онлайн»: `RECALL_ON_DATA_ACCESS` 0x400000 /
@@ -125,6 +147,30 @@
   (облік конкретних хешованих шляхів, свіжі generation без жодного SHA512, сценарії пошкоджених та
   недостатньо verified generation, пошкоджена COMPLETE між порогами під час активного SHA512, збій читання
   всередині `Get-BRAVOFileHash`, перевірка логів).
+
+- **Perf: `Get-BRAVOFileHash` читає файл буфером 1 MiB замість `Get-FileHash` (#498).**
+  `Get-BRAVOFileHash` (`modules/BRAVO.Compatibility`) більше не делегує Windows PowerShell 5.1 `Get-FileHash`,
+  який читає по 4 KB. Хеш рахується через `FileStream` з буфером 1 MiB і `FileOptions.SequentialScan`, тому
+  кількість викликів ReadFile на файл під час перевірки SHA512 N найновіших generation у retention зменшується
+  приблизно в 256 разів. Зміна стосується всіх викликачів (створення архіву, retention, Maintenance, Health,
+  перевірки інструментів DataRestore). Контракт не змінено: ті самі значення хешу; семантика `-LiteralPath` через
+  `Resolve-Path` (ProviderPath); будь-який збій (відсутній, заблокований або нечитабельний файл) завершується
+  terminating-винятком навіть без зовнішнього try/catch (до виправлення помилка конструктора `FileStream` без
+  зовнішнього try дала б тихий порожній результат, 855e3998); для каталогу результату немає і помилки теж немає
+  (як у `Get-FileHash`); `FileShare.Read`; фабрика хешера в тому ж порядку, що й у `Get-FileHash`
+  (`<Alg>CryptoServiceProvider` першим, сумісність із FIPS); результат `Algorithm`/`Hash` (верхній
+  регістр)/`Path`. Рішення retention і гарантії безпеки #335 без змін, нових ключів конфігурації немає,
+  контракт журналу не змінено (поле `FileHashProvider` у стартовому записі лишається як є). Не перевірено:
+  фактичне зменшення дискових IOPS чи часу на store, подібному до production (кеш Windows з read-ahead уже
+  об'єднує послідовні читання; стенда немає), тому прискорення в разах не заявляється. Не входить (лишається
+  відкритим у #498): кешування результатів перевірки в manifest і перенесення retention після SFTP-вивантаження.
+  Self-test: `Compatibility/FileHashMatchesOracleAllAlgorithms`, `FileHashKnownAnswerSha512`,
+  `FileHashLiteralBracketPath`, `FileHashMissingFileThrows`, `FileHashDirectoryReturnsNothing`,
+  `FileHashExclusiveLockThrows`, `FileHashConcurrentReaderSucceeds`, `FileHashReleasesHandle`,
+  `FileHashResultShape`, `FileHashStaticContract`, `FileHashFailureIsTerminatingWithoutOuterTry`,
+  `FileHashFipsAlgorithmSelection`, `FileHashFipsFilterAppliedToAllLoops`. Oracle-порівняння і перевірка форми
+  результату пропускають MD5 на хості лише з FIPS (один спільний відфільтрований список алгоритмів), тому self-test
+  там не переривається.
 
 - **Fix: retention backup generation fail-closed для недоступного каталогу компонента і чужого імені за записаним
   шляхом.** `Resolve-BRAVORetentionGenerationManifest` мав дві прогалини (присутні й у 5.2.6):
