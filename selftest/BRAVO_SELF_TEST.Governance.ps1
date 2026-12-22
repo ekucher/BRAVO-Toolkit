@@ -2523,10 +2523,17 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         $docLinkKnownPath = @($gitListing | ForEach-Object { [string]$_ })
     }
     else {
+        # #575: runtime-каталоги кореня з .gitignore — не дерево комплекту.
+        # LOGS\HELPERS створює сам self-test (Start-BRAVOHelperLog) ще до цієї
+        # перевірки; без виключення LOGS ставав «каталогом репозиторію», і
+        # згадка runtime-шляху `LOGS\exchangAPI` у README давала хибний FAIL
+        # у кожному розгорнутому комплекті без .git. Так само — каталоги
+        # призначення бекапів. git ls-files цих каталогів теж не повертає,
+        # тож обидві гілки перевіряють те саме дерево.
         $rootFull = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\', '/')
         $docLinkKnownPath = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force |
             ForEach-Object { $_.FullName.Substring($rootFull.Length + 1).Replace('\', '/') } |
-            Where-Object { $_ -notmatch '^\.git(/|$)' })
+            Where-Object { $_ -notmatch '^(\.git|LOGS|MODEL|BLOG|BRAVOEXCH|BAZA|BAZA_WWW|artifacts)(/|$)' })
     }
     # -match без урахування регістру: GUIDE.MD — теж Markdown.
     $docLinkMarkdownPath = @($docLinkKnownPath | Where-Object { $_ -match '\.md$' })
