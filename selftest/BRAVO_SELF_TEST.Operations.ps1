@@ -1191,6 +1191,26 @@
         }
     }
 
+    # #574: довжина тимчасового імені атомарного запису не залежить від
+    # довжини цільового імені -- інакше на хості без LongPathsEnabled запис
+    # падає на MAX_PATH раніше, ніж сама ціль (тести (a)-(e) нижче).
+    $atomicSiblingPaths = @(& $opsSelfTestModule {
+        param($Directory)
+        foreach ($siblingExtension in @('tmp', 'bak')) {
+            Get-BRAVOOperationsAtomicSiblingPath -Directory $Directory -Extension $siblingExtension
+        }
+    } $opsSelfTestRoot)
+    $atomicWriterText = [string](& $opsSelfTestModule { ${function:Write-BRAVOOperationsAtomicJsonFile} })
+    Test-BRAVOCondition -Condition (
+        $atomicSiblingPaths.Count -eq 2 -and
+        @($atomicSiblingPaths | Where-Object {
+            (Split-Path -Path $_ -Leaf).Length -le 37 -and (Split-Path -Path $_ -Leaf) -notlike '*.json'
+        }).Count -eq 2 -and
+        ([regex]::Matches($atomicWriterText, 'Get-BRAVOOperationsAtomicSiblingPath')).Count -eq 2 -and
+        $atomicWriterText -notmatch 'Split-Path -Path \$Path -Leaf'
+    ) -Name 'Operations/AtomicWriteTemporaryNameIndependentOfTargetLength' `
+      -Failure "#574: тимчасове ім'я атомарного запису має бути коротким (до 37 символів) і не містити імені цілі; отримано: $($atomicSiblingPaths -join ', ')"
+
     # (a) Той самий outbox-файл без EventId двічі (ручне повернення).
     $dlRepeatDir = Join-Path $opsSelfTestRoot 'DeadLetterRepeatName'
     Set-BRAVOOpsSelfTestStateDirectory -Directory $dlRepeatDir

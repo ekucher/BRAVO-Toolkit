@@ -154,6 +154,17 @@ function Get-BRAVOOperationsOutboxRedrainStatePath {
     return (Join-Path (Get-BRAVOOperationsStateDirectory) 'BRAVO_OPERATIONS_OUTBOX_REDRAIN.json')
 }
 
+function Get-BRAVOOperationsAtomicSiblingPath {
+    # Унікальне коротке ім'я (37 символів) у каталозі цілі: `.<guid>.<ext>`.
+    # Не `*.json`, тож ні дренаж, ні ретенція dead-letter його не бачать.
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][ValidateSet('tmp', 'bak')][string]$Extension
+    )
+
+    return (Join-Path $Directory ('.{0}.{1}' -f [guid]::NewGuid().ToString('N'), $Extension))
+}
+
 function Write-BRAVOOperationsAtomicJsonFile {
     # Спільний write-to-temp-then-Replace/Move патерн — той самий, що
     # Get-BRAVOOperationsServerId нижче використовував локально; винесено
@@ -174,8 +185,12 @@ function Write-BRAVOOperationsAtomicJsonFile {
         [void](New-Item -ItemType Directory -Path $directory -Force)
     }
 
-    $temporaryPath = Join-Path $directory ('.{0}_{1}.tmp' -f (Split-Path -Path $Path -Leaf), [guid]::NewGuid().ToString('N'))
-    $backupPath = Join-Path $directory ('.{0}_{1}.bak' -f (Split-Path -Path $Path -Leaf), [guid]::NewGuid().ToString('N'))
+    # #574: тимчасове ім'я НЕ містить імені цільового файлу. Раніше воно було
+    # на 38 символів довшим за ціль, тож на хості без LongPathsEnabled запис
+    # падав на MAX_PATH, хоча сама ціль у межу вміщалася: перший dead-letter
+    # записувався, а наступний (ім'я з GUID-суфіксом) лишався в outbox.
+    $temporaryPath = Get-BRAVOOperationsAtomicSiblingPath -Directory $directory -Extension 'tmp'
+    $backupPath = Get-BRAVOOperationsAtomicSiblingPath -Directory $directory -Extension 'bak'
     $wasReplaced = $false
     try {
         $json = $Object | ConvertTo-Json -Depth 8
