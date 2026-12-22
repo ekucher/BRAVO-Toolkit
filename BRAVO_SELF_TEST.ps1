@@ -7406,7 +7406,7 @@ function Get-HostInformation { return $null }
 function New-BRAVOOperatorNotificationMessage { return 'message' }
 function Send-BRAVONotification {
     Write-Warning 'SELFTEST-TRUNCATED'
-    throw 'SELFTEST-DELIVERY https://discord.com/api/webhooks/123456/SelfTestHookToken password=SelfTestPassword'
+    throw ('SELFTEST-DELIVERY https://discord' + '.com/api/webhooks/123456/SelfTestHookToken password=SelfTestPassword')
 }
 '@
         [IO.File]::WriteAllText(
