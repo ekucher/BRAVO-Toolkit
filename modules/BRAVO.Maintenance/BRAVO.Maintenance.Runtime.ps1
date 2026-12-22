@@ -1090,8 +1090,18 @@ if ($script:SlackMode -ne "none") {
     }
     if (-not $notificationConfigurationValid) {
         $credentialDetails = if ($NotificationCredentialError) { ": $NotificationCredentialError" } else { "" }
-        Write-Host "ПОМИЛКА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails" -ForegroundColor Red
-        Complete-BRAVOMaintenanceEarlyExit -ExitCode 31 -Reason 'NotificationWebhookMissing'
+        if ($RecoverServices) {
+            # #314: підняти впалу службу важливіше за сповіщення про це.
+            # Профіль працює і без webhook; налаштований канал (наприклад,
+            # ALERTS без GENERAL) далі отримує сповіщення. Кожна недоставка —
+            # ERROR у журналі прогону, а коли lock тримає BRAVO_ARCHIV —
+            # WARNING у RECOVER_PAUSE.log
+            # (Send-BRAVOMaintenanceServiceRecoveryNotification).
+            Write-Host "УВАГА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails. Відновлення служб триває; сповіщення в канал без webhook не надсилаються." -ForegroundColor Yellow
+        } else {
+            Write-Host "ПОМИЛКА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails" -ForegroundColor Red
+            Complete-BRAVOMaintenanceEarlyExit -ExitCode 31 -Reason 'NotificationWebhookMissing'
+        }
     }
 }
 

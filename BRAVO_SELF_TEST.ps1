@@ -8320,6 +8320,37 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                 -Failure "обчислення ефективного `$script:SlackMode має передувати першому webhook-preflight-блоку в тексті скрипта -- інакше -EnableAllSlack/-DisableAllSlack знову стане no-op для NotificationMode=none/errors_only"
         }
 
+        # Відсутній webhook зупиняє звичайний прогін (31), але не профіль
+        # -RecoverServices: справжній preflight-блок виконується зі стабом
+        # виходу, який лише рахує виклики.
+        $webhookPreflightAst = [System.Management.Automation.Language.Parser]::ParseInput($maintenanceRuntimeSourceForSeverity, [ref]$null, [ref]$null)
+        $webhookExitBlock = $webhookPreflightAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -match '^\$script:SlackMode -ne "none"$' -and
+            $node.Extent.Text.Contains('NotificationWebhookMissing')
+        }, $true)
+        $webhookExitCapture = & (New-Module -ScriptBlock {}) {
+            param([string]$BlockText)
+            $script:webhookExitCalls = New-Object 'System.Collections.Generic.List[string]'
+            function Complete-BRAVOMaintenanceEarlyExit { param($ExitCode, $Reason) $script:webhookExitCalls.Add("${ExitCode}:$Reason") }
+            function Write-Host { param($Object, $ForegroundColor) $null = $Object; $null = $ForegroundColor }
+            $script:SlackMode = 'all'
+            $script:NotificationWebhookUrls = @{}
+            $NotificationProviderDisplayName = 'Discord'
+            $NotificationCredentialError = $null
+            $null = $NotificationProviderDisplayName; $null = $NotificationCredentialError
+            foreach ($RecoverServices in @($false, $true)) {
+                $webhookExitCallsBefore = $script:webhookExitCalls.Count
+                . ([scriptblock]::Create($BlockText))
+                "$RecoverServices=$($script:webhookExitCalls.Count - $webhookExitCallsBefore)"
+            }
+        } $webhookExitBlock.Extent.Text
+        Test-BRAVOCondition `
+            -Condition ((@($webhookExitCapture) -join ',') -eq 'False=1,True=0') `
+            -Name "Maintenance/MissingWebhookDoesNotBlockServiceRecovery" `
+            -Failure "відсутній webhook має зупиняти звичайний Maintenance (31), але не профіль -RecoverServices; отримано: $(@($webhookExitCapture) -join ',')"
+
         # Поведінковий тест: РЕАЛЬНИЙ текст присвоєння виконується
         # ізольовано (окремий New-Module) для 3 комбінацій прапорців.
         $overrideScenarios = @(

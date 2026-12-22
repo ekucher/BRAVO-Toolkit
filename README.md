@@ -802,6 +802,7 @@ Manager зупиняють запуск. Placeholder формально валі
 | `BRAVO_ARCHIV` | параметри установи (некоректні або Credential Manager недоступний) | запуск зупиняється | `1` (поза контрактом `BRAVO.ExitCodes`) |
 | `BRAVO_MAINTENANCE` | пароль архівів | запуск зупиняється до будь-яких дій | `31` |
 | `BRAVO_MAINTENANCE` | webhook потрібного каналу (режим сповіщень не `none`) | запуск зупиняється | `31` |
+| `BRAVO_MAINTENANCE -RecoverServices` | webhook потрібного каналу | служби відновлюються; сповіщення не надходять лише в канал без webhook; недоставка — `ERROR` у журналі прогону або, якщо lock тримає `BRAVO_ARCHIV`, `WARNING` у `BRAVO_MAINTENANCE_<дата>_RECOVER_PAUSE.log` | — |
 | `BRAVO_MAINTENANCE` | SFTP-логін/пароль | SFTP-частина trace-архівації й вивантаження власного журналу пропускається з `WARNING` | — |
 | `BRAVO_HEALTH` | webhook потрібного каналу (режим сповіщень не `none`) | перевірки не виконуються | `30` |
 | `BRAVO_HEALTH` | SFTP- або SMB-логін/пароль | відповідна перевірка фіксується як проблема | `70` |
