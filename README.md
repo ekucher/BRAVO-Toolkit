@@ -807,6 +807,7 @@ Manager зупиняють запуск. Placeholder формально валі
 | `BRAVO_HEALTH` | SFTP- або SMB-логін/пароль | відповідна перевірка фіксується як проблема | `70` |
 | `BRAVO_DATA_RESTORE` | пароль архівів; SFTP-логін/пароль для `-Source SFTP` | відновлення не починається | `31` |
 | `BRAVO_RESTORE_TEST` | пароль архівів | drill не виконується | `90` |
+| `BRAVO_RESTORE_TEST` | webhook потрібного каналу | сповіщення не надсилається, причина — у консолі та журналі `LOGS\HELPERS` (з `-AsJson` — лише в журналі); результат drill не змінюється | — |
 | `BRAVO_BAZA_RECONCILE` | SFTP-логін/пароль | перегляд мутацій (`-ListOnly` або запуск без `-Accept`/`-AcceptAll`) облікових даних не читає й завершується `0`; не виконується лише прийняття мутацій (`-Accept`/`-AcceptAll`) | `31` (лише в режимі прийняття) |
 | `BRAVO_NOTIFICATION_TEST` | webhook | тест не пройдено | `31` |
 | BSYSTEM Operations (усі runtime) | API-ключ і bootstrap-секрет | `WARNING` у журналі; події буферизуються в локальному outbox (`%ProgramData%\BRAVO\State\Outbox`) до enrollment, але не більше 500: найстаріші витісняються в `Outbox\DeadLetter` (зберігаються 200 найновіших), звідки після enrollment автоматично не доставляються | — |

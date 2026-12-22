@@ -7320,6 +7320,153 @@ Import-Module -Name (Join-Path $Dir 'Host.psm1') -ErrorAction Stop
         ) `
         -Name 'RestoreDrill/UsesCanonicalNotificationPipeline' `
         -Failure 'BRAVO_RESTORE_TEST.ps1 мусить надсилати WARN/FAIL через канонічний конвеєр BRAVO.Notifications (Send-BRAVONotification: route за severity -> route-специфічний credential -> payload-guard -> chunks), без legacy targets і без прямого transport-виклику'
+    # Збій доставки сповіщення не є результатом перевірки: справжній блок
+    # сповіщення з BRAVO_RESTORE_TEST.ps1 виконується з канонічною відправкою,
+    # що кидає виняток; перелік результатів drill мусить лишитися незмінним.
+    $restoreDrillAst = [System.Management.Automation.Language.Parser]::ParseInput($restoreTestScriptText, [ref]$null, [ref]$null)
+    $restoreDrillNotificationBlock = $restoreDrillAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -eq '-not $SkipNotification'
+    }, $true)
+    $restoreDrillDeliveryProbe = & {
+        param([string]$BlockText)
+        $script:restoreDrillResults = New-Object 'System.Collections.Generic.List[object]'
+        $script:restoreDrillResults.Add([pscustomobject]@{ Status = 'PASS'; Component = 'MODEL'; Detail = 'ok' })
+        $script:selectedRestoreGenerationId = 'SELFTEST'
+        $script:restoreDrillSendAttempts = 0
+        $SkipNotification = $false
+        $AsJson = $false
+        $NotifyOnSuccess = $true
+        $bravoSettings = @{ NotificationMode = 'all'; NotificationProvider = 'discord'; InstitutionName = 'X'; InstitutionCode = '00000000' }
+        $credentialSettings = @{ Targets = @{} }
+        function Get-HostInformation { return $null }
+        function Write-BRAVORestoreDrillWarning { param($Message, [switch]$AsJson) $null = $Message; $null = $AsJson }
+        function New-BRAVOOperatorNotificationMessage { return 'message' }
+        function Send-BRAVONotification { $script:restoreDrillSendAttempts++; throw 'webhook недоступний' }
+        function Add-RestoreDrillResult { param($Status, $Component) $script:restoreDrillResults.Add([pscustomobject]@{ Status = $Status; Component = $Component; Detail = '' }) }
+        $null = $SkipNotification; $null = $AsJson; $null = $NotifyOnSuccess; $null = $bravoSettings; $null = $credentialSettings
+        . ([scriptblock]::Create($BlockText)) 3>$null
+        [pscustomobject]@{
+            Attempts = $script:restoreDrillSendAttempts
+            Statuses = (@($script:restoreDrillResults | ForEach-Object { [string]$_.Status }) -join ',')
+        }
+    } $restoreDrillNotificationBlock.Extent.Text
+    Test-BRAVOCondition `
+        -Condition ($restoreDrillDeliveryProbe.Attempts -eq 1 -and $restoreDrillDeliveryProbe.Statuses -eq 'PASS') `
+        -Name 'RestoreDrill/NotificationFailureDoesNotChangeResult' `
+        -Failure "збій доставки сповіщення не повинен додавати результат перевірки (код 10 і хибне «немає верифікованого backup»); спроб=$($restoreDrillDeliveryProbe.Attempts), статуси=$($restoreDrillDeliveryProbe.Statuses)"
+    # Той самий збій у справжньому дочірньому powershell.exe -File: туди
+    # потік попереджень іде у stdout. Виконується справжній кінець скрипта
+    # (від запису status-файла до коду завершення) з реальними модулями
+    # журналу, кодів і консолі; заглушені лише стан і відправка (без мережі).
+    $restoreDrillWarningFunction = $restoreDrillAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Write-BRAVORestoreDrillWarning'
+    }, $true)
+    $restoreDrillTailStatements = @($restoreDrillNotificationBlock.Parent.Statements)
+    $restoreDrillTailStart = -1
+    for ($restoreDrillTailIndex = 0; $restoreDrillTailIndex -lt $restoreDrillTailStatements.Count; $restoreDrillTailIndex++) {
+        if ($restoreDrillTailStatements[$restoreDrillTailIndex].Extent.Text.Contains('Write-BRAVOOperationStatus')) {
+            $restoreDrillTailStart = $restoreDrillTailIndex
+            break
+        }
+    }
+    $restoreDrillTailText = (@($restoreDrillTailStatements | Select-Object -Skip $restoreDrillTailStart | ForEach-Object { $_.Extent.Text }) -join "`r`n")
+    $restoreDrillChildRoot = Join-Path ([IO.Path]::GetTempPath()) ('bravo_drill_json_' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($restoreDrillChildRoot)
+    try {
+        $restoreDrillChildPath = Join-Path $restoreDrillChildRoot 'drill.ps1'
+        $restoreDrillChildHead = @'
+param([Parameter(Mandatory = $true)][string]$RepositoryRoot, [switch]$AsJson)
+$ErrorActionPreference = 'Stop'
+foreach ($moduleName in @('BRAVO.HelperLogging', 'BRAVO.Logging', 'BRAVO.ExitCodes', 'BRAVO.Console')) {
+    Import-Module -Name (Join-Path $RepositoryRoot "modules\$moduleName\$moduleName.psd1") -ErrorAction Stop
+}
+$null = Start-BRAVOHelperLog -ScriptPath $PSCommandPath -QuietConsole:$AsJson
+$script:restoreDrillResults = New-Object System.Collections.ArrayList
+[void]$script:restoreDrillResults.Add([pscustomobject]@{ Status = 'PASS'; Component = 'MODEL'; Detail = 'ok' })
+$script:selectedRestoreGenerationId = 'SELFTEST'
+$script:restoreDrillRunStartedAt = Get-Date
+$global:stateRoot = $PSScriptRoot
+$global:ScriptVersion = '0'
+$global:ScriptBuildId = '0'
+$SkipNotification = $false
+$NotifyOnSuccess = $true
+$ResultPath = ''
+$drillWarnCount = 0
+$drillFailCount = 0
+$drillExitCodeForState = 0
+$componentsToCheck = @('MODEL')
+$bravoSettings = @{ NotificationMode = 'all'; NotificationProvider = 'discord'; InstitutionName = 'X'; InstitutionCode = '00000000' }
+$credentialSettings = @{ Targets = @{} }
+function Get-BRAVORestoreVerifyStatePath { throw 'SELFTEST-STATUS' }
+function Get-HostInformation { return $null }
+function New-BRAVOOperatorNotificationMessage { return 'message' }
+function Send-BRAVONotification {
+    Write-Warning 'SELFTEST-TRUNCATED'
+    throw ('SELFTEST-DELIVERY https://discord' + '.com/api/webhooks/123456/SelfTestHookToken password=SelfTestPassword')
+}
+'@
+        [IO.File]::WriteAllText(
+            $restoreDrillChildPath,
+            ($restoreDrillChildHead + "`r`n" + $(if ($null -ne $restoreDrillWarningFunction) { $restoreDrillWarningFunction.Extent.Text }) + "`r`n" + $restoreDrillTailText),
+            (New-Object Text.UTF8Encoding($true)))
+        $restoreDrillChildHost = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $restoreDrillChildRuns = @{}
+        foreach ($restoreDrillChildMode in @('Json', 'Console')) {
+            $restoreDrillChildArguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $restoreDrillChildPath, '-RepositoryRoot', $root)
+            if ($restoreDrillChildMode -eq 'Json') { $restoreDrillChildArguments += '-AsJson' }
+            $restoreDrillChildStdout = (@(& $restoreDrillChildHost @restoreDrillChildArguments) -join "`n")
+            $restoreDrillChildExitCode = $LASTEXITCODE
+            $restoreDrillChildLogDirectory = Join-Path $restoreDrillChildRoot 'LOGS\HELPERS'
+            $restoreDrillChildLogLines = @()
+            foreach ($restoreDrillChildLog in @(Get-ChildItem -LiteralPath $restoreDrillChildLogDirectory -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
+                $restoreDrillChildLogLines += [IO.File]::ReadAllLines($restoreDrillChildLog.FullName, [Text.Encoding]::UTF8)
+                Remove-Item -LiteralPath $restoreDrillChildLog.FullName -Force
+            }
+            $restoreDrillChildJson = $null
+            try { $restoreDrillChildJson = $restoreDrillChildStdout | ConvertFrom-Json -ErrorAction Stop } catch { $restoreDrillChildJson = $null }
+            # Рядок «PS>TerminatingError()» пише сам PowerShell із сирого тексту
+            # винятку заглушки; маскування перевіряється на рядку скрипта.
+            $restoreDrillChildRuns[$restoreDrillChildMode] = [pscustomobject]@{
+                ExitCode = $restoreDrillChildExitCode
+                Stdout = $restoreDrillChildStdout
+                JsonStatus = $(if ($null -ne $restoreDrillChildJson) { [string]$restoreDrillChildJson.Status } else { '' })
+                DeliveryLines = @($restoreDrillChildLogLines | Where-Object { $_ -match 'SELFTEST-DELIVERY' -and $_ -match 'restore drill' })
+                OtherWarnings = @(@('SELFTEST-STATUS', 'SELFTEST-TRUNCATED') | Where-Object { ($restoreDrillChildLogLines -join "`n") -match ('WARNING: .*' + $_) })
+            }
+        }
+        $restoreDrillJsonRun = $restoreDrillChildRuns['Json']
+        $restoreDrillJsonLogText = $restoreDrillJsonRun.DeliveryLines -join "`n"
+        Test-BRAVOCondition `
+            -Condition (
+                $restoreDrillJsonRun.ExitCode -eq 0 -and
+                $restoreDrillJsonRun.JsonStatus -eq 'PASS' -and
+                $restoreDrillJsonRun.DeliveryLines.Count -eq 1 -and
+                $restoreDrillJsonRun.OtherWarnings.Count -eq 2 -and
+                -not $restoreDrillJsonLogText.Contains('SelfTestHookToken') -and
+                -not $restoreDrillJsonLogText.Contains('SelfTestPassword')
+            ) `
+            -Name 'RestoreDrill/DeliveryFailureKeepsJsonStdoutClean' `
+            -Failure "з -AsJson stdout мусить бути чистим JSON, а збій доставки — замаскованим рядком у LOGS\HELPERS із кодом 0; код=$($restoreDrillJsonRun.ExitCode), рядків про доставку в журналі=$($restoreDrillJsonRun.DeliveryLines.Count), інших попереджень=$($restoreDrillJsonRun.OtherWarnings.Count), stdout=$($restoreDrillJsonRun.Stdout)"
+        $restoreDrillConsoleRun = $restoreDrillChildRuns['Console']
+        # Консоль переносить довгі рядки — перенос не має розірвати маркер.
+        $restoreDrillConsoleText = $restoreDrillConsoleRun.Stdout.Replace("`n", '')
+        Test-BRAVOCondition `
+            -Condition (
+                $restoreDrillConsoleRun.ExitCode -eq 0 -and
+                $restoreDrillConsoleText.Contains('SELFTEST-DELIVERY') -and
+                $restoreDrillConsoleRun.DeliveryLines.Count -ge 1 -and
+                -not $restoreDrillConsoleText.Contains('SelfTestHookToken') -and
+                -not $restoreDrillConsoleText.Contains('SelfTestPassword')
+            ) `
+            -Name 'RestoreDrill/DeliveryFailureIsVisibleInConsole' `
+            -Failure "без -AsJson збій доставки мусить бути замаскованим попередженням у консолі й у LOGS\HELPERS із кодом 0; код=$($restoreDrillConsoleRun.ExitCode), рядків у журналі=$($restoreDrillConsoleRun.DeliveryLines.Count)"
+    } finally {
+        Remove-Item -LiteralPath $restoreDrillChildRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # (2) Credential Setup: групи Slack/Discord розгортаються рівно в
     # канальні General+Alerts дескриптори; legacy літерали відсутні в
     # активному коді Setup.
