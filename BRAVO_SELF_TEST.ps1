@@ -1316,10 +1316,12 @@ function New-BRAVOSelfTestFakeBazaSession {
 
 # #366: фейк-сесія зі СТРОГОЮ моделлю масок WinSCP .NET поверх
 # New-BRAVOSelfTestFakeBazaSession. Реальна WinSCP трактує останній
-# сегмент локального джерела PutFiles, шляху RemoveFiles і джерела
-# MoveFile (скриптові put/rm/mv) як файлову маску: `*`, `?`, `[...]`.
-# FileExists/GetFileInfo приймають буквальний шлях. Без екранування
-# `Trace[1].mdz` збігається з `Trace1.mdz` — саме це тут і моделюється.
+# сегмент REMOTE-шляху RemoveFiles і джерела MoveFile (скриптові rm/mv) як
+# файлову маску: `*`, `?`, `[...]`. FileExists/GetFileInfo приймають
+# буквальний шлях. Без екранування `Trace[1].mdz` збігається з `Trace1.mdz`.
+# У ЛОКАЛЬНОМУ шляху PutFiles (put) шаблони — лише `*` і `?`, а `[`/`]`
+# буквальні: екранований `Trace[[]1].mdz` — неіснуючий файл і збій передачі.
+# Модель звірено з WinSCP 6.5.6 (Tools) на локальному FTP-сервері.
 # Звичайна фейк-сесія лишається буквальною: наявні перевірки не змінюються.
 function New-BRAVOSelfTestWinSCPMaskSession {
     $session = New-BRAVOSelfTestFakeBazaSession
@@ -1367,11 +1369,12 @@ function New-BRAVOSelfTestWinSCPMaskSession {
         $this.State.PutFilesCallCount++
         [void]$this.State.PutFilesCalledFor.Add([string]$remotePath)
         [void]$this.State.PutFilesLocalArgs.Add([string]$localPath)
-        $mask = & $this.State.ResolveMask ([string]$localPath)
-        $matchedFiles = @(Get-ChildItem -LiteralPath $mask.Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { -not $_.PSIsContainer -and $_.Name -match $mask.Pattern })
+        $localLeaf = [IO.Path]::GetFileName([string]$localPath)
+        $localPattern = '^' + [regex]::Escape($localLeaf).Replace('\*', '.*').Replace('\?', '.') + '$'
+        $matchedFiles = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName([string]$localPath)) -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -and $_.Name -match $localPattern })
         if ($matchedFiles.Count -ne 1) {
-            $errObj = [pscustomobject]@{ Error = [pscustomobject]@{ Message = "маска '$localPath' збіглася з $($matchedFiles.Count) файлами" } }
+            $errObj = [pscustomobject]@{ Error = [pscustomobject]@{ Message = "локальний шлях '$localPath' збігся з $($matchedFiles.Count) файлами" } }
             return [pscustomobject]@{ IsSuccess = $false; Transfers = @($errObj) }
         }
         $this.State.RemoteSizes[[string]$remotePath] = [int64]$matchedFiles[0].Length

@@ -320,9 +320,10 @@ function Get-BRAVODirectories {
             [string]$taSendSession.State.LastResumeSupportState -eq 'On'
         ) -Name 'TraceArchive/SftpPublishGoesThroughVerifiedTempName' -Failure "успішна публікація: передача у .new (Resume=On), verify, звільнення старої версії, rename, фінальний розмір 300/140; факт: $($taSendResult.Error)"
 
-        # --- #366: імена з `[`/`]` — WinSCP трактує джерело put/rm/mv як
-        # маску. Без екранування `Trace[1].mdz` збігається з `Trace1.mdz`:
-        # передався б сусідній файл, а remove/rename зачепили б не той шлях.
+        # --- #366: імена з `[`/`]` — WinSCP трактує remote-шлях rm/mv як
+        # маску. Без екранування `Trace[1].mdz` збігається з `Trace1.mdz`, і
+        # remove/rename зачепили б не той шлях. Локальний шлях put — буквальний:
+        # екранований він вказував би на неіснуючий файл.
         # Строга фейк-сесія моделює маски так, як їх читає WinSCP. ---
         $taMaskLocalDir = Join-Path $traceArchiveTestRoot "send_mask"
         [void](New-Item -ItemType Directory -Path $taMaskLocalDir -Force)
@@ -341,10 +342,10 @@ function Get-BRAVODirectories {
             $taMaskResult.Success -eq $true -and
             [int64]$taMaskSession.State.RemoteSizes['/trace/Trace[1].mdz'] -eq 300 -and
             [int64]$taMaskSession.State.RemoteSizes['/trace/Trace1.mdz'] -eq 77 -and
-            (@($taMaskSession.State.PutFilesLocalArgs) -contains (Join-Path $taMaskLocalDir 'Trace[[]1].mdz')) -and
+            (@($taMaskSession.State.PutFilesLocalArgs) -contains $taMaskArchive) -and
             (@($taMaskSession.State.RemoveFilesCalls) -contains '/trace/Trace[[]1].mdz') -and
             (@($taMaskSession.State.MoveFileCalls) -contains '/trace/Trace[[]1].mdz.new -> /trace/Trace[1].mdz')
-        ) -Name 'TraceArchive/SftpPublishEscapesWinSCPFileMasks' -Failure "ім'я з [ ] має передаватись у WinSCP екранованим (PutFiles-джерело, RemoveFiles, MoveFile-джерело), сусідній Trace1.mdz недоторканий; факт: error=$($taMaskResult.Error) final=$($taMaskSession.State.RemoteSizes['/trace/Trace[1].mdz']) decoy=$($taMaskSession.State.RemoteSizes['/trace/Trace1.mdz']) put=$(@($taMaskSession.State.PutFilesLocalArgs) -join ',') rm=$(@($taMaskSession.State.RemoveFilesCalls) -join ',') mv=$(@($taMaskSession.State.MoveFileCalls) -join ',')"
+        ) -Name 'TraceArchive/SftpPublishEscapesWinSCPFileMasks' -Failure "ім'я з [ ] має йти у RemoveFiles і джерело MoveFile екранованим, а в PutFiles — буквальним локальним шляхом, сусідній Trace1.mdz недоторканий; факт: error=$($taMaskResult.Error) final=$($taMaskSession.State.RemoteSizes['/trace/Trace[1].mdz']) decoy=$($taMaskSession.State.RemoteSizes['/trace/Trace1.mdz']) put=$(@($taMaskSession.State.PutFilesLocalArgs) -join ',') rm=$(@($taMaskSession.State.RemoveFilesCalls) -join ',') mv=$(@($taMaskSession.State.MoveFileCalls) -join ',')"
 
         # --- РЕГРЕСІЯ (реальний HOST-11): remote-каталог /trace/ не існував,
         # session.PutFiles його НЕ створює, і кожен прогін падав із

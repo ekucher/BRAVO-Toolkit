@@ -366,6 +366,11 @@ function Get-BRAVOBazaLocalSnapshot {
 
     $snapshotUtc = (Get-Date).ToUniversalTime()
     $entries = @{}
+    # Приховані/системні файли не передаються, але й не зникають безслідно:
+    # лічильник і кілька прикладів ідуть у журнал викликача. Виключені (#561)
+    # сюди не входять: про них журнал уже повідомляє окремо.
+    $hiddenSystemSkipped = 0
+    $hiddenSystemExamples = New-Object System.Collections.Generic.List[string]
     $exclusionPatterns = @(@($Exclusions) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
     $exclusionCache = @{}
     # Пряме присвоєння, не вираз if: колекція лишається одним об'єктом.
@@ -376,11 +381,11 @@ function Get-BRAVOBazaLocalSnapshot {
         $reparsePointDirectoryCount = 0
     }
     if (-not [IO.Directory]::Exists($LocalDirectory)) {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
     }
     $exclusionProblem = Get-BRAVOBazaExclusionProblem -Exclusions $exclusionPatterns
     if ($null -ne $exclusionProblem) {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; Success = $false; Error = $exclusionProblem }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $false; Error = $exclusionProblem }
     }
     try {
         $rootInfo = New-Object IO.DirectoryInfo($LocalDirectory)
@@ -399,13 +404,17 @@ function Get-BRAVOBazaLocalSnapshot {
             $items = $rootInfo.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)
         }
         foreach ($item in $items) {
-            if (-not $IncludeHiddenSystem -and
-                ([int]$item.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) -ne 0) {
-                continue
-            }
             $relativePath = $item.FullName.Substring($normalizedRoot.Length).TrimStart('\', '/')
             if ($exclusionPatterns.Count -gt 0 -and
                 (Test-BRAVOBazaPathExcluded -RelativePath $relativePath -Patterns $exclusionPatterns -Cache $exclusionCache)) {
+                continue
+            }
+            if (-not $IncludeHiddenSystem -and
+                ([int]$item.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) -ne 0) {
+                if ($item -is [IO.FileInfo]) {
+                    $hiddenSystemSkipped++
+                    if ($hiddenSystemExamples.Count -lt 3) { $hiddenSystemExamples.Add($relativePath) }
+                }
                 continue
             }
             if ($item -is [IO.DirectoryInfo]) {
@@ -422,9 +431,9 @@ function Get-BRAVOBazaLocalSnapshot {
                 FullPath = $item.FullName
             }
         }
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; Success = $true; Error = $null }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $true; Error = $null }
     } catch {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; Success = $false; Error = $_.Exception.Message }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Directories = $directories; ReparsePointDirectoryCount = $reparsePointDirectoryCount; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $false; Error = $_.Exception.Message }
     }
 }
 
@@ -870,9 +879,10 @@ function Invoke-BRAVOBazaFileUpload {
         # "довших імен": обрив передачі великого BAZA-файлу без resume
         # коштує дорожче, ніж 9 байт запасу в імені.
         $transferOptions.ResumeSupport.State = [WinSCP.TransferResumeSupportState]::On
-        # Локальне джерело PutFiles — маска WinSCP (#366): BAZA-ім'я з
-        # `[`/`]` без екранування збіглося б із сусіднім файлом.
-        $transferResult = $Session.PutFiles((ConvertTo-BRAVOWinSCPFileMask -Path $Entry.FullPath), $remoteFullPath, $false, $transferOptions)
+        # Локальний шлях PutFiles не екранується: WinSCP читає в ньому як
+        # маску лише `*` і `?`, а `[`/`]` — буквально (див.
+        # ConvertTo-BRAVOWinSCPFileMask); `[[]` — це вже ім'я іншого файлу.
+        $transferResult = $Session.PutFiles($Entry.FullPath, $remoteFullPath, $false, $transferOptions)
         if (-not $transferResult.IsSuccess) {
             $failureMessages = @(
                 $transferResult.Transfers | Where-Object { $null -ne $_.Error } |
@@ -938,6 +948,10 @@ function New-BRAVOBazaSyncResult {
         # (це не транзієнтна помилка передачі, перезапуск сам по собі
         # нічого не виправить, доки оператор не скоротить ім'я).
         IncompatibleFiles = @()
+        # Приховані/системні файли, яких двигун не передає (лише видимість:
+        # на Status не впливають).
+        HiddenSystemSkipped = 0
+        HiddenSystemExamples = @()
         # P1 (hardening round 3): захист від перезапису наявних remote-файлів.
         # RecoveredRemote — кандидати, чий remote-шлях уже існував із ТИМ
         # САМИМ розміром (типово: crash-вікно "PutFiles встиг, Save-State ні")
@@ -1493,6 +1507,8 @@ function Invoke-BRAVOBazaSynchronization {
     $result = New-BRAVOBazaSyncResult -Component $Component -CycleId $cycleId -StartedUtc $startedUtc -CutoffUtc $cutoffUtc
     $result.Bootstrap = $bootstrapPerformed
     $result.DiscoveredWithinCutoff = $snapshot.Entries.Count
+    $result.HiddenSystemSkipped = $snapshot.HiddenSystemSkipped
+    $result.HiddenSystemExamples = $snapshot.HiddenSystemExamples
     $result.CutoffSnapshotRelativePaths = @($snapshot.Entries.Keys)
     $result.AlreadyVerified = $plan.TrustedSkip.Count
     $result.MutationViolations = $plan.MutationViolations
@@ -1792,7 +1808,9 @@ function Invoke-BRAVOBazaSynchronization {
         if ($result.Status -in @('COMPLETE', 'MUTATION_AUTO_ARCHIVED')) {
             $result.Status = 'INCOMPLETE'
         }
-        $result.Error = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        # Текст REMOTE_CONFLICT/AUDIT_DRIFT/INCOMPATIBLE_NAME (шляхи й розміри) не губиться.
+        $stateSaveError = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $result.Error = if ([string]::IsNullOrWhiteSpace([string]$result.Error)) { $stateSaveError } else { "$($result.Error); $stateSaveError" }
     }
 
     # P1-3/SKIPPED_CONCURRENT hardening: LastSuccessfulSyncUtc З ЦЬОГО
