@@ -4713,11 +4713,12 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         $legacyOtherArguments = $legacyRun + ' -ConfigPath "D:\SITE\SERVER1.config" -NoPause'
         $legacyOldKitArguments = $legacyRootArguments.Replace($legacyKit, 'C:\OLDKIT')
         $assessLegacyTasks = {
-            param([object[]]$KitTasks, [object[]]$OutsideTasks, [switch]$BrokenFolder)
-            $folder = & $newLegacyFolder '\' $OutsideTasks @(
+            param([object[]]$KitTasks, [object[]]$OutsideTasks, [switch]$BrokenFolder, [object[]]$ExtraFolders, [string]$TaskPath = '\BRAVO\', [string]$InstallerTaskPath)
+            $folder = & $newLegacyFolder '\' $OutsideTasks (@(
                 (& $newLegacyFolder '\BRAVO' $KitTasks @() -Broken:$BrokenFolder),
-                (& $newLegacyFolder '\Microsoft' @() @() -Broken))
-            $report = Get-BRAVODeployTaskConfigPathReport -StagedRoot $root -RuntimeRoot $legacyKit -TaskPath '\BRAVO\' -RootFolder $folder
+                (& $newLegacyFolder '\Microsoft' @() @() -Broken)) + @($ExtraFolders))
+            $report = Get-BRAVODeployTaskConfigPathReport -StagedRoot $root -RuntimeRoot $legacyKit -TaskPath $TaskPath `
+                -InstallerTaskPath $InstallerTaskPath -RootFolder $folder
             Get-BRAVODeployTaskConfigPathDecision -Items $report.Items -Problems $report.Problems -RuntimeRoot $legacyKit
         }
         $legacyRootTask = & $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyRootArguments)
@@ -4823,6 +4824,45 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
             -Condition ($legacyBareWrong.Count -eq 0 -and $legacyBareRoot.Allowed -and $legacyBareRoot.TasksUseLegacyConfig) `
             -Name "Deploy/LegacyConfigTaskTiedToKitByTarget" `
             -Failure "завдання іншого комплекту не мусить зупиняти оновлення, непов'язане — лише попереджати, а дія в каталог цього комплекту — враховуватися; хибно: $($legacyBareWrong -join ' || ') | $($legacyBareRoot.Message)"
+
+        # Стороння нечитабельна папка чи завдання не зупиняє, але й не ховає
+        # решти: читабельне завдання на цей комплект в іншій папці враховується.
+        $legacyBrokenVendor = & $newLegacyFolder '\VendorX' @() @() -Broken
+        $legacyBrokenTask = [pscustomobject]@{ Path = '\VendorTask'; Xml = '<Task' }
+        $legacyVendorOnly = & $assessLegacyTasks @($legacyRootTask) @($legacyBrokenTask) -ExtraFolders @($legacyBrokenVendor)
+        $legacyVendorThenOwn = & $assessLegacyTasks @($legacyRootTask) @($legacyBrokenTask) -ExtraFolders @($legacyBrokenVendor,
+            (& $newLegacyFolder '\SITE' @((& $newLegacyTask '\SITE\Archive' @($legacyOtherArguments))) @()))
+        $legacyBrokenOwn = & $assessLegacyTasks @() @([pscustomobject]@{ Path = '\OwnBroken'; Xml = '<Task' + $legacyKit })
+        $legacyDeadParent = & $newLegacyFolder '\PARENT' @() @()
+        Add-Member -InputObject $legacyDeadParent -MemberType ScriptMethod -Name GetFolders -Value { param($flags) throw 'access denied' } -Force
+        $legacyHiddenKit = & $assessLegacyTasks @() @() -ExtraFolders @($legacyDeadParent) -InstallerTaskPath '\PARENT\KIT\'
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyVendorOnly.Allowed -and $legacyVendorOnly.Severity -eq 'Warning' -and $legacyVendorOnly.TasksUseLegacyConfig -and
+                $legacyVendorOnly.Message.Contains('\VendorX') -and $legacyVendorOnly.Message.Contains('\VendorTask') -and
+                -not $legacyVendorThenOwn.Allowed -and $legacyVendorThenOwn.Message.Contains('\SITE\Archive') -and
+                -not $legacyBrokenOwn.Allowed -and -not $legacyHiddenKit.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigForeignReadErrorsOnlyWarn" `
+            -Failure "нечитабельна стороння папка чи завдання мусять лише попереджати й не обривати перелік, а недоступна папка комплекту — зупиняти; отримано: $($legacyVendorOnly.Message) | $($legacyVendorThenOwn.Message) | $($legacyBrokenOwn.Message) | $($legacyHiddenKit.Message)"
+
+        # Інсталятор створює канонічні імена в папці нового комплекту. Старе
+        # завдання з іншим іменем чи папкою лишилося б поруч зі старим файлом.
+        $legacyCustomName = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\SITE_ARCHIV' @($legacyRootArguments))) @()
+        $legacyCustomNameFixed = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\SITE_ARCHIV' @($legacyRun))) @()
+        $legacySiteFolder = & $newLegacyFolder '\SITE' @((& $newLegacyTask '\SITE\BRAVO_ARCHIV' @($legacyRootArguments))) @()
+        $legacyCustomPath = & $assessLegacyTasks @() @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\'
+        $legacyCustomPathMoved = & $assessLegacyTasks @() @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\' -InstallerTaskPath '\SITE'
+        $legacyKitInNewFolder = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyOldKitArguments))) @() -TaskPath '\SITE\'
+        $legacyKitSeparated = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyOldKitArguments))) @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\' -InstallerTaskPath '\SITE\'
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyCustomName.Allowed -and $legacyCustomName.Message.Contains('\BRAVO\SITE_ARCHIV') -and $legacyCustomNameFixed.Allowed -and
+                -not $legacyCustomPath.Allowed -and $legacyCustomPath.Message.Contains('\SITE\BRAVO_ARCHIV') -and $legacyCustomPathMoved.Allowed -and
+                -not $legacyKitInNewFolder.Allowed -and $legacyKitInNewFolder.Message.Contains('C:\OLDKIT') -and $legacyKitSeparated.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigLeftoverTaskIsRefused" `
+            -Failure "завдання цього комплекту зі старим -ConfigPath, якого інсталятор не перезапише, і чужий комплект у новій папці мусять зупиняти, а виконана порада — знімати зупинку; отримано: $($legacyCustomName.Message) | $($legacyCustomNameFixed.Message) | $($legacyCustomPath.Message) | $($legacyCustomPathMoved.Message) | $($legacyKitInNewFolder.Message) | $($legacyKitSeparated.Message)"
 
         # --- Справжній інструмент комплекту на фікстурі ---------------------
         $invokeLegacyTool = {
@@ -4946,15 +4986,19 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
                 $legacyLocalWrong += "$($legacyLocalCase.Name): $($legacyLocalDecision.Message)"
             }
         }
+        $legacyLocalTaskPath = @(@("@{ 'schedulerSettings.TaskPath' = '\SITE\' }", "@{ 'schedulerSettings' = @{ TaskPath = '\SITE\' } }") | ForEach-Object {
+            $legacyLocalRun = & $invokeLegacyTool (& $newLegacySite ('LOCALPATH' + $_.Length) $null $_) @('-ValidateLocalConfigOnly')
+            (Get-BRAVODeployLocalConfigDecision -ReportText $legacyLocalRun.Text -ReportError '') | ForEach-Object { "$($_.Allowed)$($_.TaskPath)" }
+        }) -join ','
         $legacyLocalAborted = Get-BRAVODeployLocalConfigDecision -ReportText '' -ReportError 'код 1'
         Test-BRAVOCondition `
             -Condition (
-                $legacyLocalWrong.Count -eq 0 -and
+                $legacyLocalWrong.Count -eq 0 -and $legacyLocalTaskPath -eq 'True\SITE\,True\SITE\' -and
                 -not $legacyLocalAborted.Allowed -and $legacyLocalAborted.Message.Contains('код 1') -and
                 -not (Get-Command -Name Get-BRAVODeployLocalConfigDecision).Parameters.ContainsKey('AcceptConfigDefaults')
             ) `
             -Name "Deploy/LegacyConfigInvalidLocalConfigIsRefused" `
-            -Failure "BRAVO.local.config, який новий комплект відхилить, мусить зупиняти оновлення з назвою причини без значень і без обходу -AcceptConfigDefaults; хибно: $($legacyLocalWrong -join ' || ')"
+            -Failure "BRAVO.local.config, який новий комплект відхилить, мусить зупиняти оновлення з назвою причини без значень і без обходу -AcceptConfigDefaults; хибно: $($legacyLocalWrong -join ' || ') TaskPath=$legacyLocalTaskPath"
     } finally {
         Remove-Item -LiteralPath $legacyFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -5003,21 +5047,22 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         -Name "Deploy/LegacyConfigDefaultsNeedExplicitOverride" `
         -Failure "з -AcceptConfigDefaults оновлення триває, але мусить назвати ключі, які перейдуть на дефолти"
 
-    # Порядок: цілісність комплекту -> завдання -> BRAVO.local.config ->
+    # Порядок: цілісність комплекту -> BRAVO.local.config -> завдання ->
     # порівняння -> одна спільна зупинка -> backup. Код комплекту до звірки
     # не виконується, а до спільної зупинки жодна перевірка не кидає виняток.
     $legacyGateOrder = @(
         'Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $staged',
-        'Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged',
+        '$installerTaskPath = $localConfigDecision.TaskPath',
+        '$configDecisions += $localConfigDecision',
+        '-InstallerTaskPath $installerTaskPath',
         '$configDecisions += $taskConfigDecision',
-        '$configDecisions += Get-BRAVODeployLocalConfigDecision',
         '$configDecisions += $configDecision',
         'if (-not $decision.Allowed) { Write-Bad $decision.Message }',
         'if ($configStopCount -gt 0) {',
         "Write-Step '4. Backup"
     ) | ForEach-Object { $updateText.IndexOf($_) }
-    $legacyGateAt = $legacyGateOrder[5]
-    $legacyGateText = $updateText.Substring([Math]::Max(0, $legacyGateOrder[1]), [Math]::Max(0, $legacyGateOrder[5] - $legacyGateOrder[1]))
+    $legacyGateAt = $legacyGateOrder[6]
+    $legacyGateText = $updateText.Substring([Math]::Max(0, $legacyGateOrder[1]), [Math]::Max(0, $legacyGateOrder[6] - $legacyGateOrder[1]))
     Test-BRAVOCondition `
         -Condition (
             $legacyGateAt -gt 0 -and $legacyGateOrder[0] -gt 0 -and

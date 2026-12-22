@@ -577,13 +577,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
     # -AcceptConfigDefaults стосується тільки третьої.
     $configDecisions = @()
 
-    # 1) Файли конфігурації, з якими насправді працюють завдання.
-    $taskConfigReport = Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged -RuntimeRoot $RuntimeRoot -TaskPath $taskPath
-    $taskConfigDecision = Get-BRAVODeployTaskConfigPathDecision -Items $taskConfigReport.Items `
-        -Problems $taskConfigReport.Problems -RuntimeRoot $RuntimeRoot
-    $configDecisions += $taskConfigDecision
-
-    # 2) BRAVO.local.config сервера за правилами нового комплекту.
+    # 1) BRAVO.local.config сервера за правилами нового комплекту.
     # Дочірній процес: завантажувач змінює глобальний стан. Його stderr може
     # містити рядок із файлу конфігурації, тому не друкується.
     $siteDeltaTool = Join-Path $staged 'deploy\Get-BRAVOConfigSiteDelta.ps1'
@@ -595,11 +589,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
         & powershell.exe -NoProfile -NonInteractive -File $siteDeltaTool -RuntimeRoot $staged `
             -ConfigRoot $serverConfigRoot @ToolArguments 2>$null
     }
+    $installerTaskPath = ''
     if (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'BRAVO.local.config') -PathType Leaf) {
         $localConfigReport = (& $invokeSiteDeltaTool @('-ValidateLocalConfigOnly')) -join "`n"
         $localConfigError = $(if ($LASTEXITCODE -ne 0) { Get-BRAVODeployConfigDeltaFailureText -ExitCode $LASTEXITCODE } else { '' })
-        $configDecisions += Get-BRAVODeployLocalConfigDecision -ReportText $localConfigReport -ReportError $localConfigError
+        $localConfigDecision = Get-BRAVODeployLocalConfigDecision -ReportText $localConfigReport -ReportError $localConfigError
+        $installerTaskPath = $localConfigDecision.TaskPath
+        $configDecisions += $localConfigDecision
     }
+
+    # 2) Файли конфігурації, з якими насправді працюють завдання.
+    $taskConfigReport = Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged -RuntimeRoot $RuntimeRoot -TaskPath $taskPath `
+        -InstallerTaskPath $installerTaskPath
+    $taskConfigDecision = Get-BRAVODeployTaskConfigPathDecision -Items $taskConfigReport.Items `
+        -Problems $taskConfigReport.Problems -RuntimeRoot $RuntimeRoot
+    $configDecisions += $taskConfigDecision
 
     # 3) Неперенесені налаштування BRAVO.config, якщо він ще діє.
     if (Test-BRAVODeployLegacyConfigCheckRequired `

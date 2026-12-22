@@ -203,6 +203,15 @@ function Get-BRAVOLocalConfigProblem {
     }
     if (-not $state.Present -or $state.Overrides.Count -eq 0) { return }
 
+    # Не порушення: папка, куди інсталятор запише завдання за цим файлом.
+    $leaves = @{}
+    foreach ($overridePath in @($state.Overrides.Keys)) {
+        Add-BRAVOSiteDeltaLeafValue -Path ([string]$overridePath) -Value $state.Overrides[$overridePath] -Target $leaves
+    }
+    if ($leaves['schedulerSettings.TaskPath'] -is [string]) {
+        'BRAVO_LOCAL_CONFIG_TASKPATH=' + ($leaves['schedulerSettings.TaskPath'] -replace '[\r\n]', '')
+    }
+
     $defaults = Get-BRAVODefaultConfiguration
     $schema = Get-BRAVOConfigurationSchema -ReferenceConfiguration $defaults
     foreach ($violation in @((Test-BRAVOConfigurationOverrideSchema -DotPathOverrides $state.Overrides -Schema $schema).Violations)) {
@@ -220,10 +229,6 @@ function Get-BRAVOLocalConfigProblem {
         }
     }
     if ($env:BRAVO_ALLOW_WEAKENED_SECURITY -ne '1' -and $env:BRAVO_RUNTIME_INTEGRITY_MODE -ne 'Warn') {
-        $leaves = @{}
-        foreach ($overridePath in @($state.Overrides.Keys)) {
-            Add-BRAVOSiteDeltaLeafValue -Path ([string]$overridePath) -Value $state.Overrides[$overridePath] -Target $leaves
-        }
         foreach ($leafPath in @($leaves.Keys)) {
             # requireAdministrator уже відхилено вище як заборонений ключ.
             if ($leafPath -ne 'requireAdministrator' -and
