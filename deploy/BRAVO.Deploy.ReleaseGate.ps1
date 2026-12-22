@@ -242,3 +242,123 @@ function Get-BRAVODeployProvenanceVerdict {
                     [string]::Join(', ', $checks.ToArray()))
     }
 }
+
+# --- Гейт перенесення BRAVO.config (5.2.x -> 5.3) ---------------------------
+#
+# У 5.2.x кожне завдання Планувальника передає -ConfigPath на BRAVO.config.
+# Оновлення перереєстровує завдання без нього, і з цього моменту діють
+# вбудовані дефолти + BRAVO.local.config. Не перенесені налаштування сервера
+# зникали б мовчки: завантажувач лише попереджає про проігнорований файл.
+
+# Заводські значення BRAVO.config 5.2.6, які в 5.3 інші. Вони є в кожному
+# незміненому файлі 5.2.6, тож не доводять site-рішення й не зупиняють оновлення.
+$script:BRAVODeployLegacyFactoryLiteral = @{
+    'hostInformationSettings.PublicIPLookupEnabled' = '$false'
+    'lunchArchiveCleanupPath'                       = "'E:\Archiv'"
+    'maintenanceSettings.Limits.ExcludedDrives'     = "@('F:\')"
+    'maintenanceSettings.Restore.Time'              = "'03:00'"
+    'smbSettings.RootPath'                          = "'\\NAS-SERVER\BRAVO_BACKUP'"
+}
+
+function Test-BRAVODeployLegacyConfigCheckRequired {
+    # Перевірка потрібна, коли встановлений комплект (до 5.3) ще живе за
+    # BRAVO.config, а новий цього файлу не постачає. Нерозпізнана версія —
+    # не доказ, що сервер уже перейшов: перевіряємо.
+    param(
+        [AllowNull()][AllowEmptyString()][string]$CurrentPackageVersion,
+        [Parameter(Mandatory = $true)][bool]$LegacyConfigPresent,
+        [Parameter(Mandatory = $true)][bool]$ArtifactShipsLegacyConfig
+    )
+    if (-not $LegacyConfigPresent -or $ArtifactShipsLegacyConfig) { return $false }
+    $versionMatch = [regex]::Match([string]$CurrentPackageVersion, '^(\d{1,6})\.(\d{1,6})(\.|$)')
+    if (-not $versionMatch.Success) { return $true }
+    $major = [int]$versionMatch.Groups[1].Value
+    $minor = [int]$versionMatch.Groups[2].Value
+    return ($major -lt 5 -or ($major -eq 5 -and $minor -lt 3))
+}
+
+function Get-BRAVODeployLegacyConfigDecision {
+    <#
+        Рішення за текстом Get-BRAVOConfigSiteDelta.ps1 (файл -OutputPath).
+
+            є неперенесені налаштування сервера       -> ЗАБОРОНЕНО
+            те саме з -AcceptConfigDefaults           -> дозволено, гучний запис
+            лише заводські значення 5.2.6             -> дозволено, попередження
+            порівняння не виконалось                  -> ЗАБОРОНЕНО; той самий
+                                                         override, гучний запис
+
+        Повідомлення називають лише ключі: значення можуть бути чутливими.
+        Ключі, яких дефолти не знають, — здебільшого похідні поля; їх не
+        переносять, тож вони лише рахуються.
+    #>
+    param(
+        [AllowNull()][AllowEmptyString()][string]$DeltaText,
+        [AllowNull()][AllowEmptyString()][string]$DeltaError,
+        [switch]$AcceptConfigDefaults
+    )
+
+    $pending = New-Object System.Collections.Generic.List[string]
+    $factory = New-Object System.Collections.Generic.List[string]
+    $unknown = 0
+    $isReadable = [string]::IsNullOrWhiteSpace($DeltaError) -and
+        -not [string]::IsNullOrWhiteSpace($DeltaText) -and
+        [regex]::IsMatch($DeltaText, '(?m)^@\{\s*$') -and [regex]::IsMatch($DeltaText, '(?m)^\}\s*$')
+
+    if ($isReadable) {
+        foreach ($line in ($DeltaText -split "`r?`n")) {
+            $manual = [regex]::Match($line, "^    # \[УВАГА: .*\] '([^']+)'")
+            if ($manual.Success) { [void]$pending.Add($manual.Groups[1].Value); continue }
+            $entry = [regex]::Match($line, "^    '([^']+)' = (.*)$")
+            if (-not $entry.Success) { continue }
+            $path = $entry.Groups[1].Value
+            $value = $entry.Groups[2].Value
+            if ($value.Contains('  # НЕВІДОМИЙ ')) { $unknown++; continue }
+            if ($script:BRAVODeployLegacyFactoryLiteral.ContainsKey($path) -and
+                $script:BRAVODeployLegacyFactoryLiteral[$path] -ceq $value.Trim()) {
+                [void]$factory.Add($path)
+                continue
+            }
+            [void]$pending.Add($path)
+        }
+    }
+
+    $allowed = $isReadable -and $pending.Count -eq 0
+    $overrideUsed = (-not $allowed) -and [bool]$AcceptConfigDefaults
+    if ($allowed) {
+        $severity = 'Ok'
+        $message = 'налаштування BRAVO.config перенесено в BRAVO.local.config'
+        if ($factory.Count -gt 0) {
+            $severity = 'Warning'
+            $message = 'власних неперенесених налаштувань у BRAVO.config немає. Після оновлення діятимуть ' +
+                'нові дефолти 5.3 для: ' + ($factory.ToArray() -join ', ') +
+                '. Якщо старе значення потрібне, перенесіть його в BRAVO.local.config.'
+        }
+    } elseif ($overrideUsed) {
+        $severity = 'Warning'
+        $message = 'BRAVO.config НЕ ПЕРЕНЕСЕНО, ОНОВЛЕННЯ ТРИВАЄ ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults). ' +
+            $(if ($isReadable) { 'На дефолти перейдуть: ' + ($pending.ToArray() -join ', ') + '.' }
+              else { 'Порівняти конфігурацію не вдалося, перелік змін невідомий.' })
+    } elseif ($isReadable) {
+        $severity = 'Error'
+        $message = 'у BRAVO.config є налаштування сервера, не перенесені в BRAVO.local.config: ' +
+            ($pending.ToArray() -join ', ') + '. Після оновлення BRAVO.config не читається, і замість них ' +
+            'діяли б дефолти. Runtime не змінено. Перенесіть потрібні рядки й повторіть запуск; якщо ' +
+            'дефолти влаштовують, додайте -AcceptConfigDefaults.'
+    } else {
+        $severity = 'Error'
+        $message = 'не вдалося порівняти BRAVO.config з дефолтами нового комплекту' +
+            $(if ([string]::IsNullOrWhiteSpace($DeltaError)) { '' } else { ' (' + $DeltaError + ')' }) +
+            '. Runtime не змінено. Без порівняння оновлення могло б мовчки перевести сервер на дефолти. ' +
+            'Свідомо продовжити без нього можна з -AcceptConfigDefaults.'
+    }
+
+    return [pscustomobject]@{
+        Allowed          = ($allowed -or $overrideUsed)
+        Severity         = $severity
+        OverrideUsed     = $overrideUsed
+        PendingPaths     = $pending.ToArray()
+        FactoryPaths     = $factory.ToArray()
+        UnknownPathCount = $unknown
+        Message          = $message
+    }
+}

@@ -9,6 +9,9 @@ param(
     [string]$BackupRoot,
     [switch]$PreflightOnly,
     [switch]$AllowPrereleaseChannel,
+    # Свідоме рішення: налаштування BRAVO.config, не перенесені в
+    # BRAVO.local.config, після оновлення на 5.3 перейдуть на дефолти.
+    [switch]$AcceptConfigDefaults,
     [switch]$Force,
     [switch]$NoElevation,
     [switch]$NoPause
@@ -239,6 +242,7 @@ if (-not $isElevated) {
     }
     if ($PreflightOnly) { [void]$argumentParts.Add('-PreflightOnly') }
     if ($AllowPrereleaseChannel) { [void]$argumentParts.Add('-AllowPrereleaseChannel') }
+    if ($AcceptConfigDefaults) { [void]$argumentParts.Add('-AcceptConfigDefaults') }
     if ($Force) { [void]$argumentParts.Add('-Force') }
     if ($NoPause) { [void]$argumentParts.Add('-NoPause') }
     [void]$argumentParts.Add('-NoElevation')
@@ -399,6 +403,11 @@ if ($script:Blockers.Count -gt 0) {
     exit 1
 }
 if ($PreflightOnly) {
+    if (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion ([string]$currentVersion.packageVersion) `
+            -LegacyConfigPresent (Test-Path -LiteralPath $configPath -PathType Leaf) -ArtifactShipsLegacyConfig $false) {
+        Write-Note ('оновлення на 5.3 ще перевірить, чи перенесено BRAVO.config у BRAVO.local.config; ' +
+            'для цього потрібен розпакований комплект, тому preflight цього не показує.')
+    }
     Write-Step 'Preflight пройдено (-PreflightOnly: нічого не змінено)'
     exit 0
 }
@@ -550,6 +559,42 @@ if ($orphans.Count -gt 0) {
     exit 1
 }
 Write-Ok 'сторонніх скриптів у комплекті немає'
+
+# --- Перенесення BRAVO.config ------------------------------------------------
+# До backup і першої зміни runtime. Порівняння робить інструмент НОВОГО
+# комплекту (його дефолти й діятимуть), лише після звірки staged-дерева з
+# RUNTIME_MANIFEST.json, у дочірньому процесі: він виконує BRAVO.config.
+# Політика й тексти — BRAVO.Deploy.ReleaseGate.ps1.
+if (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion ([string]$currentVersion.packageVersion) `
+        -LegacyConfigPresent (Test-Path -LiteralPath $configPath -PathType Leaf) `
+        -ArtifactShipsLegacyConfig (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Leaf)) {
+    $deltaIntegrity = Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $staged `
+        -ManifestPath (Join-Path $staged 'RUNTIME_MANIFEST.json')
+    if (-not $deltaIntegrity.IsMatch) {
+        throw ('Комплект у staging не збігається з власним RUNTIME_MANIFEST.json (' +
+            (@($deltaIntegrity.Problems) -join '; ') + '). Runtime не змінено. Візьміть комплект заново й повторіть запуск.')
+    }
+    $deltaPath = Join-Path $privateStagingRoot 'BRAVO_CONFIG_DELTA.txt'
+    $deltaText = ''
+    $deltaError = ''
+    try {
+        & powershell.exe -NoProfile -NonInteractive -File (Join-Path $staged 'deploy\Get-BRAVOConfigSiteDelta.ps1') `
+            -RuntimeRoot $staged -ConfigRoot $RuntimeRoot -OutputPath $deltaPath | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw ('Get-BRAVOConfigSiteDelta.ps1 завершився кодом ' + $LASTEXITCODE) }
+        $deltaText = [System.IO.File]::ReadAllText($deltaPath, [System.Text.Encoding]::UTF8)
+    } catch {
+        $deltaError = $_.Exception.Message
+    }
+    $configDecision = Get-BRAVODeployLegacyConfigDecision -DeltaText $deltaText -DeltaError $deltaError `
+        -AcceptConfigDefaults:$AcceptConfigDefaults
+    if (-not $configDecision.Allowed) {
+        if (@($configDecision.PendingPaths).Count -gt 0) {
+            Write-Note ('готові рядки для BRAVO.local.config: ' + $deltaPath)
+        }
+        throw $configDecision.Message
+    }
+    if ($configDecision.Severity -eq 'Warning') { Write-Warn2 $configDecision.Message } else { Write-Ok $configDecision.Message }
+}
 
 # --- 4. Backup копіюванням --------------------------------------------------
 

@@ -4651,6 +4651,77 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         -Name "Deploy/ReleaseGateMissingChannelFailsClosed" `
         -Failure "VERSION.json без releaseChannel мусить зупиняти розкатку fail-closed, а не трактуватись як stable"
 
+    # --- Перенесення BRAVO.config (5.2.x -> 5.3) ---------------------------
+
+    $legacyCheckMatrix = @(
+        @('5.2.6', $true, $false, $true), @('5.2.6-rc.1', $true, $false, $true), @('', $true, $false, $true),
+        @('5.3.0', $true, $false, $false), @('5.3.0-rc.2', $true, $false, $false), @('6.0.0', $true, $false, $false),
+        @('5.2.6', $false, $false, $false), @('5.2.3', $true, $true, $false)
+    )
+    $legacyCheckWrong = @($legacyCheckMatrix | Where-Object {
+        (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion $_[0] -LegacyConfigPresent $_[1] `
+            -ArtifactShipsLegacyConfig $_[2]) -ne $_[3]
+    } | ForEach-Object { "'$($_[0])' present=$($_[1]) ships=$($_[2])" })
+    Test-BRAVOCondition `
+        -Condition ($legacyCheckWrong.Count -eq 0) `
+        -Name "Deploy/LegacyConfigCheckOnlyWhenLeavingLegacy" `
+        -Failure "перевірка BRAVO.config потрібна лише під час переходу з комплекту до 5.3 на комплект без цього файлу; хибно: $($legacyCheckWrong -join '; ')"
+
+    $legacyDeltaHead = "# BRAVO.local.config`r`n@{`r`n"
+    $legacyDeltaFactory = "    'maintenanceSettings.Restore.Time' = '03:00'`r`n    'maintenanceSettings.Limits.ExcludedDrives' = @('F:\')`r`n" +
+        "    'schedulerSettings.Health.ScriptPath' = 'C:\X.ps1'  # НЕВІДОМИЙ канонічним дефолтам ключ — звірте назву перед перенесенням`r`n"
+    $legacyDeltaSite = "    'pathSettings.LIMSRoot' = 'D:\SECRET-VALUE'`r`n    # [уже є в BRAVO.local.config] 'sftpHostKey' = 'x'`r`n"
+
+    $legacyRefused = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaFactory + $legacyDeltaSite + "}`r`n")
+    Test-BRAVOCondition `
+        -Condition (
+            -not $legacyRefused.Allowed -and $legacyRefused.Severity -eq 'Error' -and
+            (@($legacyRefused.PendingPaths) -join ',') -eq 'pathSettings.LIMSRoot' -and
+            $legacyRefused.UnknownPathCount -eq 1 -and
+            $legacyRefused.Message.Contains('-AcceptConfigDefaults') -and
+            -not $legacyRefused.Message.Contains('SECRET-VALUE')
+        ) `
+        -Name "Deploy/LegacyConfigUnmigratedSiteValueIsRefused" `
+        -Failure "неперенесене налаштування сервера мусить зупиняти оновлення й бути назване ключем, без значення; отримано: $($legacyRefused.Message)"
+
+    $legacyFactoryOnly = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaFactory + "}`r`n")
+    $legacyChangedTime = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "    'maintenanceSettings.Restore.Time' = '22:30'`r`n}`r`n")
+    $legacyClean = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "}`r`n")
+    Test-BRAVOCondition `
+        -Condition (
+            $legacyFactoryOnly.Allowed -and $legacyFactoryOnly.Severity -eq 'Warning' -and
+            @($legacyFactoryOnly.FactoryPaths).Count -eq 2 -and -not $legacyFactoryOnly.OverrideUsed -and
+            -not $legacyChangedTime.Allowed -and
+            $legacyClean.Allowed -and $legacyClean.Severity -eq 'Ok'
+        ) `
+        -Name "Deploy/LegacyConfigFactoryValuesOnlyWarn" `
+        -Failure "заводські значення 5.2.6 мусять лише попереджати, а змінене значення того самого ключа — зупиняти"
+
+    $legacyManual = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "    # [УВАГА: форма вузла відрізняється від канонічної — перенесіть вручну] 'smbSettings'`r`n}`r`n")
+    $legacyFailed = Get-BRAVODeployLegacyConfigDecision -DeltaText '' -DeltaError 'код 1'
+    $legacyTruncated = Get-BRAVODeployLegacyConfigDecision -DeltaText $legacyDeltaHead
+    Test-BRAVOCondition `
+        -Condition (-not $legacyManual.Allowed -and -not $legacyFailed.Allowed -and $legacyFailed.Message.Contains('код 1') -and -not $legacyTruncated.Allowed) `
+        -Name "Deploy/LegacyConfigUnreadableDeltaFailsClosed" `
+        -Failure "збій порівняння, обрізаний результат або вузол для ручного перенесення мусять зупиняти оновлення"
+
+    $legacyAccepted = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaSite + "}`r`n") -AcceptConfigDefaults
+    Test-BRAVOCondition `
+        -Condition ($legacyAccepted.Allowed -and $legacyAccepted.OverrideUsed -and $legacyAccepted.Severity -eq 'Warning' -and $legacyAccepted.Message.Contains('pathSettings.LIMSRoot')) `
+        -Name "Deploy/LegacyConfigDefaultsNeedExplicitOverride" `
+        -Failure "з -AcceptConfigDefaults оновлення триває, але мусить назвати ключі, які перейдуть на дефолти"
+
+    $legacyGateAt = $updateText.IndexOf('Get-BRAVODeployLegacyConfigDecision -DeltaText')
+    Test-BRAVOCondition `
+        -Condition (
+            $legacyGateAt -gt 0 -and
+            $legacyGateAt -lt $updateText.IndexOf("Write-Step '4. Backup") -and
+            $legacyGateAt -lt $updateText.IndexOf('$script:DeployStarted = $true') -and
+            $updateText.Contains("`$argumentParts.Add('-AcceptConfigDefaults')")
+        ) `
+        -Name "Update/LegacyConfigGateBeforeFirstChange" `
+        -Failure "deploy\Update-BRAVOServer.ps1 мусить перевіряти перенесення BRAVO.config до backup і першої зміни runtime, а UAC-перезапуск — передавати -AcceptConfigDefaults"
+
     # --- Провенанс ---------------------------------------------------------
 
     $goodManifest = [pscustomobject]@{
