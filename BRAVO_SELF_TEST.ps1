@@ -318,8 +318,10 @@ $script:environmentLimitations = New-Object System.Collections.ArrayList
 # bootstrap-і, або в тілі кореня до першого споживача. Інваріант стереже
 # Framework/SelectiveSuitesHaveNoCrossSuiteDependency.
 #
-# Тому економія часу обмежена зверху: корінь — це 961 з 2107 перевірок і
-# 188.6 с із 477.5 с sum-of-suites. Вибірковий прогін не може бути швидшим
+# Тому економія часу обмежена зверху: корінь — суттєва частка перевірок і
+# часу sum-of-suites (точні числа застарівають; актуальний вимір — Timing
+# summary чи профіль на потрібному SHA, docs/engineering/selftest-performance/).
+# Вибірковий прогін не може бути швидшим
 # за цю частину, і обіцяти більше було б неправдою.
 # Каталог suite, підказка "змінений шлях -> suite" і план Affected живуть в одному
 # файлі мапи (VAL-05, PR1); це єдиний власник. Файл входить до RUNTIME_MANIFEST,
@@ -7320,6 +7322,153 @@ Import-Module -Name (Join-Path $Dir 'Host.psm1') -ErrorAction Stop
         ) `
         -Name 'RestoreDrill/UsesCanonicalNotificationPipeline' `
         -Failure 'BRAVO_RESTORE_TEST.ps1 мусить надсилати WARN/FAIL через канонічний конвеєр BRAVO.Notifications (Send-BRAVONotification: route за severity -> route-специфічний credential -> payload-guard -> chunks), без legacy targets і без прямого transport-виклику'
+    # Збій доставки сповіщення не є результатом перевірки: справжній блок
+    # сповіщення з BRAVO_RESTORE_TEST.ps1 виконується з канонічною відправкою,
+    # що кидає виняток; перелік результатів drill мусить лишитися незмінним.
+    $restoreDrillAst = [System.Management.Automation.Language.Parser]::ParseInput($restoreTestScriptText, [ref]$null, [ref]$null)
+    $restoreDrillNotificationBlock = $restoreDrillAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -eq '-not $SkipNotification'
+    }, $true)
+    $restoreDrillDeliveryProbe = & {
+        param([string]$BlockText)
+        $script:restoreDrillResults = New-Object 'System.Collections.Generic.List[object]'
+        $script:restoreDrillResults.Add([pscustomobject]@{ Status = 'PASS'; Component = 'MODEL'; Detail = 'ok' })
+        $script:selectedRestoreGenerationId = 'SELFTEST'
+        $script:restoreDrillSendAttempts = 0
+        $SkipNotification = $false
+        $AsJson = $false
+        $NotifyOnSuccess = $true
+        $bravoSettings = @{ NotificationMode = 'all'; NotificationProvider = 'discord'; InstitutionName = 'X'; InstitutionCode = '00000000' }
+        $credentialSettings = @{ Targets = @{} }
+        function Get-HostInformation { return $null }
+        function Write-BRAVORestoreDrillWarning { param($Message, [switch]$AsJson) $null = $Message; $null = $AsJson }
+        function New-BRAVOOperatorNotificationMessage { return 'message' }
+        function Send-BRAVONotification { $script:restoreDrillSendAttempts++; throw 'webhook недоступний' }
+        function Add-RestoreDrillResult { param($Status, $Component) $script:restoreDrillResults.Add([pscustomobject]@{ Status = $Status; Component = $Component; Detail = '' }) }
+        $null = $SkipNotification; $null = $AsJson; $null = $NotifyOnSuccess; $null = $bravoSettings; $null = $credentialSettings
+        . ([scriptblock]::Create($BlockText)) 3>$null
+        [pscustomobject]@{
+            Attempts = $script:restoreDrillSendAttempts
+            Statuses = (@($script:restoreDrillResults | ForEach-Object { [string]$_.Status }) -join ',')
+        }
+    } $restoreDrillNotificationBlock.Extent.Text
+    Test-BRAVOCondition `
+        -Condition ($restoreDrillDeliveryProbe.Attempts -eq 1 -and $restoreDrillDeliveryProbe.Statuses -eq 'PASS') `
+        -Name 'RestoreDrill/NotificationFailureDoesNotChangeResult' `
+        -Failure "збій доставки сповіщення не повинен додавати результат перевірки (код 10 і хибне «немає верифікованого backup»); спроб=$($restoreDrillDeliveryProbe.Attempts), статуси=$($restoreDrillDeliveryProbe.Statuses)"
+    # Той самий збій у справжньому дочірньому powershell.exe -File: туди
+    # потік попереджень іде у stdout. Виконується справжній кінець скрипта
+    # (від запису status-файла до коду завершення) з реальними модулями
+    # журналу, кодів і консолі; заглушені лише стан і відправка (без мережі).
+    $restoreDrillWarningFunction = $restoreDrillAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Write-BRAVORestoreDrillWarning'
+    }, $true)
+    $restoreDrillTailStatements = @($restoreDrillNotificationBlock.Parent.Statements)
+    $restoreDrillTailStart = -1
+    for ($restoreDrillTailIndex = 0; $restoreDrillTailIndex -lt $restoreDrillTailStatements.Count; $restoreDrillTailIndex++) {
+        if ($restoreDrillTailStatements[$restoreDrillTailIndex].Extent.Text.Contains('Write-BRAVOOperationStatus')) {
+            $restoreDrillTailStart = $restoreDrillTailIndex
+            break
+        }
+    }
+    $restoreDrillTailText = (@($restoreDrillTailStatements | Select-Object -Skip $restoreDrillTailStart | ForEach-Object { $_.Extent.Text }) -join "`r`n")
+    $restoreDrillChildRoot = Join-Path ([IO.Path]::GetTempPath()) ('bravo_drill_json_' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($restoreDrillChildRoot)
+    try {
+        $restoreDrillChildPath = Join-Path $restoreDrillChildRoot 'drill.ps1'
+        $restoreDrillChildHead = @'
+param([Parameter(Mandatory = $true)][string]$RepositoryRoot, [switch]$AsJson)
+$ErrorActionPreference = 'Stop'
+foreach ($moduleName in @('BRAVO.HelperLogging', 'BRAVO.Logging', 'BRAVO.ExitCodes', 'BRAVO.Console')) {
+    Import-Module -Name (Join-Path $RepositoryRoot "modules\$moduleName\$moduleName.psd1") -ErrorAction Stop
+}
+$null = Start-BRAVOHelperLog -ScriptPath $PSCommandPath -QuietConsole:$AsJson
+$script:restoreDrillResults = New-Object System.Collections.ArrayList
+[void]$script:restoreDrillResults.Add([pscustomobject]@{ Status = 'PASS'; Component = 'MODEL'; Detail = 'ok' })
+$script:selectedRestoreGenerationId = 'SELFTEST'
+$script:restoreDrillRunStartedAt = Get-Date
+$global:stateRoot = $PSScriptRoot
+$global:ScriptVersion = '0'
+$global:ScriptBuildId = '0'
+$SkipNotification = $false
+$NotifyOnSuccess = $true
+$ResultPath = ''
+$drillWarnCount = 0
+$drillFailCount = 0
+$drillExitCodeForState = 0
+$componentsToCheck = @('MODEL')
+$bravoSettings = @{ NotificationMode = 'all'; NotificationProvider = 'discord'; InstitutionName = 'X'; InstitutionCode = '00000000' }
+$credentialSettings = @{ Targets = @{} }
+function Get-BRAVORestoreVerifyStatePath { throw 'SELFTEST-STATUS' }
+function Get-HostInformation { return $null }
+function New-BRAVOOperatorNotificationMessage { return 'message' }
+function Send-BRAVONotification {
+    Write-Warning 'SELFTEST-TRUNCATED'
+    throw ('SELFTEST-DELIVERY https://discord' + '.com/api/webhooks/123456/SelfTestHookToken password=SelfTestPassword')
+}
+'@
+        [IO.File]::WriteAllText(
+            $restoreDrillChildPath,
+            ($restoreDrillChildHead + "`r`n" + $(if ($null -ne $restoreDrillWarningFunction) { $restoreDrillWarningFunction.Extent.Text }) + "`r`n" + $restoreDrillTailText),
+            (New-Object Text.UTF8Encoding($true)))
+        $restoreDrillChildHost = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $restoreDrillChildRuns = @{}
+        foreach ($restoreDrillChildMode in @('Json', 'Console')) {
+            $restoreDrillChildArguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $restoreDrillChildPath, '-RepositoryRoot', $root)
+            if ($restoreDrillChildMode -eq 'Json') { $restoreDrillChildArguments += '-AsJson' }
+            $restoreDrillChildStdout = (@(& $restoreDrillChildHost @restoreDrillChildArguments) -join "`n")
+            $restoreDrillChildExitCode = $LASTEXITCODE
+            $restoreDrillChildLogDirectory = Join-Path $restoreDrillChildRoot 'LOGS\HELPERS'
+            $restoreDrillChildLogLines = @()
+            foreach ($restoreDrillChildLog in @(Get-ChildItem -LiteralPath $restoreDrillChildLogDirectory -Filter '*.log' -File -ErrorAction SilentlyContinue)) {
+                $restoreDrillChildLogLines += [IO.File]::ReadAllLines($restoreDrillChildLog.FullName, [Text.Encoding]::UTF8)
+                Remove-Item -LiteralPath $restoreDrillChildLog.FullName -Force
+            }
+            $restoreDrillChildJson = $null
+            try { $restoreDrillChildJson = $restoreDrillChildStdout | ConvertFrom-Json -ErrorAction Stop } catch { $restoreDrillChildJson = $null }
+            # Рядок «PS>TerminatingError()» пише сам PowerShell із сирого тексту
+            # винятку заглушки; маскування перевіряється на рядку скрипта.
+            $restoreDrillChildRuns[$restoreDrillChildMode] = [pscustomobject]@{
+                ExitCode = $restoreDrillChildExitCode
+                Stdout = $restoreDrillChildStdout
+                JsonStatus = $(if ($null -ne $restoreDrillChildJson) { [string]$restoreDrillChildJson.Status } else { '' })
+                DeliveryLines = @($restoreDrillChildLogLines | Where-Object { $_ -match 'SELFTEST-DELIVERY' -and $_ -match 'restore drill' })
+                OtherWarnings = @(@('SELFTEST-STATUS', 'SELFTEST-TRUNCATED') | Where-Object { ($restoreDrillChildLogLines -join "`n") -match ('WARNING: .*' + $_) })
+            }
+        }
+        $restoreDrillJsonRun = $restoreDrillChildRuns['Json']
+        $restoreDrillJsonLogText = $restoreDrillJsonRun.DeliveryLines -join "`n"
+        Test-BRAVOCondition `
+            -Condition (
+                $restoreDrillJsonRun.ExitCode -eq 0 -and
+                $restoreDrillJsonRun.JsonStatus -eq 'PASS' -and
+                $restoreDrillJsonRun.DeliveryLines.Count -eq 1 -and
+                $restoreDrillJsonRun.OtherWarnings.Count -eq 2 -and
+                -not $restoreDrillJsonLogText.Contains('SelfTestHookToken') -and
+                -not $restoreDrillJsonLogText.Contains('SelfTestPassword')
+            ) `
+            -Name 'RestoreDrill/DeliveryFailureKeepsJsonStdoutClean' `
+            -Failure "з -AsJson stdout мусить бути чистим JSON, а збій доставки — замаскованим рядком у LOGS\HELPERS із кодом 0; код=$($restoreDrillJsonRun.ExitCode), рядків про доставку в журналі=$($restoreDrillJsonRun.DeliveryLines.Count), інших попереджень=$($restoreDrillJsonRun.OtherWarnings.Count), stdout=$($restoreDrillJsonRun.Stdout)"
+        $restoreDrillConsoleRun = $restoreDrillChildRuns['Console']
+        # Консоль переносить довгі рядки — перенос не має розірвати маркер.
+        $restoreDrillConsoleText = $restoreDrillConsoleRun.Stdout.Replace("`n", '')
+        Test-BRAVOCondition `
+            -Condition (
+                $restoreDrillConsoleRun.ExitCode -eq 0 -and
+                $restoreDrillConsoleText.Contains('SELFTEST-DELIVERY') -and
+                $restoreDrillConsoleRun.DeliveryLines.Count -ge 1 -and
+                -not $restoreDrillConsoleText.Contains('SelfTestHookToken') -and
+                -not $restoreDrillConsoleText.Contains('SelfTestPassword')
+            ) `
+            -Name 'RestoreDrill/DeliveryFailureIsVisibleInConsole' `
+            -Failure "без -AsJson збій доставки мусить бути замаскованим попередженням у консолі й у LOGS\HELPERS із кодом 0; код=$($restoreDrillConsoleRun.ExitCode), рядків у журналі=$($restoreDrillConsoleRun.DeliveryLines.Count)"
+    } finally {
+        Remove-Item -LiteralPath $restoreDrillChildRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # (2) Credential Setup: групи Slack/Discord розгортаються рівно в
     # канальні General+Alerts дескриптори; legacy літерали відсутні в
     # активному коді Setup.
@@ -8173,6 +8322,37 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                 -Failure "обчислення ефективного `$script:SlackMode має передувати першому webhook-preflight-блоку в тексті скрипта -- інакше -EnableAllSlack/-DisableAllSlack знову стане no-op для NotificationMode=none/errors_only"
         }
 
+        # Відсутній webhook зупиняє звичайний прогін (31), але не профіль
+        # -RecoverServices: справжній preflight-блок виконується зі стабом
+        # виходу, який лише рахує виклики.
+        $webhookPreflightAst = [System.Management.Automation.Language.Parser]::ParseInput($maintenanceRuntimeSourceForSeverity, [ref]$null, [ref]$null)
+        $webhookExitBlock = $webhookPreflightAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text -match '^\$script:SlackMode -ne "none"$' -and
+            $node.Extent.Text.Contains('NotificationWebhookMissing')
+        }, $true)
+        $webhookExitCapture = & (New-Module -ScriptBlock {}) {
+            param([string]$BlockText)
+            $script:webhookExitCalls = New-Object 'System.Collections.Generic.List[string]'
+            function Complete-BRAVOMaintenanceEarlyExit { param($ExitCode, $Reason) $script:webhookExitCalls.Add("${ExitCode}:$Reason") }
+            function Write-Host { param($Object, $ForegroundColor) $null = $Object; $null = $ForegroundColor }
+            $script:SlackMode = 'all'
+            $script:NotificationWebhookUrls = @{}
+            $NotificationProviderDisplayName = 'Discord'
+            $NotificationCredentialError = $null
+            $null = $NotificationProviderDisplayName; $null = $NotificationCredentialError
+            foreach ($RecoverServices in @($false, $true)) {
+                $webhookExitCallsBefore = $script:webhookExitCalls.Count
+                . ([scriptblock]::Create($BlockText))
+                "$RecoverServices=$($script:webhookExitCalls.Count - $webhookExitCallsBefore)"
+            }
+        } $webhookExitBlock.Extent.Text
+        Test-BRAVOCondition `
+            -Condition ((@($webhookExitCapture) -join ',') -eq 'False=1,True=0') `
+            -Name "Maintenance/MissingWebhookDoesNotBlockServiceRecovery" `
+            -Failure "відсутній webhook має зупиняти звичайний Maintenance (31), але не профіль -RecoverServices; отримано: $(@($webhookExitCapture) -join ',')"
+
         # Поведінковий тест: РЕАЛЬНИЙ текст присвоєння виконується
         # ізольовано (окремий New-Module) для 3 комбінацій прапорців.
         $overrideScenarios = @(
@@ -8966,6 +9146,40 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         ) `
         -Name 'Health/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive' `
         -Failure 'гілка таймауту Invoke-WinSCPHealthSession має перевірити $process.HasExited ДО Complete-BRAVOProcessOutputCapture і, якщо WinSCP не завершився, кинути виняток без звільнення BRAVO_WINSCP lock, зберігши capture (з lock-потоком) у script scope, щоб GC не звільнив lock'
+
+    # #498: Health рахує SHA-512 канонічним Get-BRAVOFileHash; контракт
+    # Get-FileSHA512 — нижній регістр і виняток для відсутнього файлу.
+    & {
+        $healthHashOwnedStart = $script:BRAVOSelfTestOwnedRuntimeModules.Count
+        $healthHashRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVOSelfTest_HealthSha_{0}" -f [guid]::NewGuid().ToString('N'))
+        try {
+            [void](New-Item -ItemType Directory -Path $healthHashRoot -Force -ErrorAction Stop)
+            Import-Module -Name (Join-Path $root 'modules\BRAVO.Compatibility\BRAVO.Compatibility.psd1') -Force -ErrorAction Stop
+            $healthHashModule = New-BRAVOSelfTestRuntimeModule `
+                -SourceText $healthScriptText `
+                -FunctionNames @('Get-FileSHA512')
+            $healthHashFile = Join-Path $healthHashRoot 'abc.bin'
+            [IO.File]::WriteAllBytes($healthHashFile, [byte[]]@(97, 98, 99))
+            $healthHashActual = & $healthHashModule { param($Path) Get-FileSHA512 -Path $Path } $healthHashFile
+            Test-BRAVOCondition `
+                -Condition ($healthHashActual -ceq 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f') `
+                -Name 'Health/FileSHA512IsLowercase' `
+                -Failure "Get-FileSHA512 має повертати SHA-512 у нижньому регістрі; отримано: $healthHashActual"
+            $healthHashMissingThrew = $false
+            try {
+                [void](& $healthHashModule { param($Path) Get-FileSHA512 -Path $Path } (Join-Path $healthHashRoot 'missing.bin'))
+            } catch {
+                $healthHashMissingThrew = $true
+            }
+            Test-BRAVOCondition `
+                -Condition $healthHashMissingThrew `
+                -Name 'Health/FileSHA512MissingFileThrows' `
+                -Failure 'Get-FileSHA512 для відсутнього файлу має кидати виняток, а не повертати порожній хеш'
+        } finally {
+            Clear-BRAVOSelfTestOwnedRuntimeModules -StartIndex $healthHashOwnedStart
+            Remove-Item -LiteralPath $healthHashRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     # Health/WinSCPScriptUsesProtectedHelper — командний файл WinSCP містить
     # `open sftp://user:PASSWORD@host`, тому Invoke-WinSCPHealthSession має
@@ -25539,6 +25753,113 @@ function Register-BRAVOLegacyBomPasswordFallback { param($Result, $ArchivePath, 
                         "пароль витік=$(@($diagFormatRecords | Where-Object { $_.Contains($diagFixtureLegacyPassword) }).Count), " +
                         "записів з розривом рядка=$(@($diagFormatPathRecords | Where-Object { $_ -match '[\r\n]' }).Count)")
 
+                # #452 (пункт 2, рішення власника 2026-10-19): суворе маскування
+                # відомого секрету. Protect-BRAVOLogSecret -KnownSecret маскує КОЖНЕ
+                # входження значення незалежно від довжини (не лише цілі токени і не
+                # лише від мінімальної довжини) — і в локальному журналі діагностики
+                # 7-Zip, і в копії журналу для SFTP. Втрата читабельності при
+                # короткому паролі архіву прийнята свідомо (безпека понад
+                # читабельність); пом'якшення — довший пароль архіву. Тести фіксують
+                # політику: будь-яке послаблення маскування мусить їх зламати.
+                # Значення вигадані.
+                $diagStrictStubs = @'
+function Invoke-BRAVOSevenZipIntegrityTest {
+    param($SevenZipPath, $ArchivePath, $Password, $TimeoutSeconds)
+    New-Object PSObject -Property @{
+        Success = $false; ExitCode = 2; TimedOut = $false
+        Description = 'сувора політика'; StandardOutput = ''
+        StandardError = "ERROR: CRC Failed : data.txt`r`nERROR: CRC Failed : BRAVO_data.txt"; Error = ''
+    }
+}
+function Test-BRAVOSevenZipArchiveSpecificFailure { param($Result, $ArchivePath) return $true }
+function Register-BRAVOLegacyBomPasswordFallback { param($Result, $ArchivePath, $Collector, $Logger) return $false }
+'@
+                $diagStrictModule = New-BRAVOSelfTestRuntimeModule `
+                    -SourceText (([IO.File]::ReadAllText(
+                        (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psm1'),
+                        [Text.Encoding]::UTF8)) + "`r`n" + $diagStrictStubs) `
+                    -FunctionNames @(
+                        'Write-BRAVOArchiveHelperLog',
+                        'Get-BRAVOSevenZipDiagnosticStreamLines',
+                        'Get-BRAVOSevenZipDiagnosticReasonText',
+                        'Protect-BRAVOSevenZipDiagnosticText',
+                        'ConvertTo-BRAVOSevenZipDiagnosticSafeLine',
+                        'Join-BRAVOSevenZipDiagnosticRecordLines',
+                        'Write-BRAVOSevenZipFailureDiagnostics',
+                        'Format-BRAVOSevenZipLogPath',
+                        'Invoke-BRAVOSevenZipIntegrityTest',
+                        'Test-BRAVOSevenZipArchiveSpecificFailure',
+                        'Register-BRAVOLegacyBomPasswordFallback',
+                        'Test-SevenZipArchiveIntegrity'
+                    ) `
+                    -PreferLastDefinitionOnDuplicate
+                $diagStrictRuns = & $diagStrictModule {
+                    param($ArchiveLeafOne, $SecretOne, $ArchiveLeafTwo, $SecretTwo)
+                    $script:diagStrictCollected = New-Object System.Collections.Generic.List[string]
+                    $diagStrictLogger = { param($Message, $Level) [void]$script:diagStrictCollected.Add([string]$Message) }
+                    [void](Test-SevenZipArchiveIntegrity -SevenZipPath 'C:\nonexistent\7za.exe' `
+                        -ArchivePath ('C:\nonexistent\' + $ArchiveLeafOne) -Password $SecretOne -Logger $diagStrictLogger)
+                    $oneCount = $script:diagStrictCollected.Count
+                    [void](Test-SevenZipArchiveIntegrity -SevenZipPath 'C:\nonexistent\7za.exe' `
+                        -ArchivePath ('C:\nonexistent\' + $ArchiveLeafTwo) -Password $SecretTwo -Logger $diagStrictLogger)
+                    $all = $script:diagStrictCollected.ToArray()
+                    [pscustomobject]@{
+                        One = ($all[0..($oneCount - 1)] -join "`n")
+                        Two = ($all[$oneCount..($all.Count - 1)] -join "`n")
+                        Path = (Format-BRAVOSevenZipLogPath -Path 'C:\nonexistent\bravo-data.7z' -Password $SecretOne)
+                    }
+                } 'data.7z' 'a' 'BRAVO_data.7z' 'BRAVO'
+                # (a) пароль з 1 символу: кожне входження 'a' у записах (вердикт
+                # інструмента, ім'я запису, шлях) замасковане, жодного уламку.
+                # (b) відомий секрет, що збігається з частиною шляху (BRAVO),
+                # маскує і шлях архіву у вступному записі та headline.
+                Test-BRAVOCondition `
+                    -Condition (
+                        $diagStrictRuns.One.Contains('CRC F***iled : d***t***.txt') -and
+                        $diagStrictRuns.One.Contains('CRC F***iled : BRAVO_d***t***.txt') -and
+                        $diagStrictRuns.One.Contains('C:\nonexistent\d***t***.7z') -and
+                        -not $diagStrictRuns.One.Contains('data') -and
+                        # case-sensitive: жоден із УСІХ записів функції не містить 'a'
+                        ($diagStrictRuns.One -cnotmatch 'a') -and
+                        ($diagStrictRuns.Path -cnotmatch 'a') -and
+                        ($diagStrictRuns.Path -ceq 'C:\nonexistent\br***vo-d***t***.7z') -and
+                        $diagStrictRuns.Two.Contains('CRC Failed : ***_data.txt') -and
+                        $diagStrictRuns.Two.Contains('C:\nonexistent\***_data.7z') -and
+                        ($diagStrictRuns.Two -cnotmatch 'BRAVO')
+                    ) `
+                    -Name "SevenZipDiagnostics/ShortKnownSecretMaskedEverywhereIncludingPath" `
+                    -Failure ("політика #452 п. 2: відомий секрет маскується в КОЖНОМУ входженні незалежно від довжини — " +
+                        "у діагностиці і в шляху. Запис з паролем 'a': [$($diagStrictRuns.One -replace "`r?`n", ' | ')]; " +
+                        "шлях з паролем 'a': [$($diagStrictRuns.Path)]; запис з паролем 'BRAVO': [$($diagStrictRuns.Two -replace "`r?`n", ' | ')]")
+
+                # (c) та сама суворість для тексту, що йде у SFTP: канонічна функція
+                # New-BRAVOMaskedLogCopy (BRAVO.Logging) будує копію журналу у
+                # тимчасовому каталозі; мережа не використовується. Усі входження 'a'
+                # і 'BRAVO' у копії замасковані, локальний оригінал не змінюється.
+                $diagRemoteSource = Join-Path $b2TestRoot ("diag_remote_{0}.log" -f [guid]::NewGuid().ToString("N"))
+                $diagRemoteOriginal = 'ERROR: CRC Failed : data.txt in C:\nonexistent\BRAVO_data.7z'
+                [IO.File]::WriteAllText($diagRemoteSource, $diagRemoteOriginal, (New-Object System.Text.UTF8Encoding($false)))
+                $diagRemoteCopy = $null
+                $diagRemoteText = ''
+                try {
+                    $diagRemoteCopy = New-BRAVOMaskedLogCopy -Path $diagRemoteSource -KnownSecret @('a', 'BRAVO')
+                    $diagRemoteText = [IO.File]::ReadAllText($diagRemoteCopy)
+                } finally {
+                    if ($null -ne $diagRemoteCopy) { Remove-BRAVOMaskedLogCopy -Path $diagRemoteCopy }
+                }
+                Test-BRAVOCondition `
+                    -Condition (
+                        $diagRemoteText.Length -gt 0 -and
+                        $diagRemoteText -cnotmatch 'a' -and
+                        -not $diagRemoteText.Contains('BRAVO') -and
+                        $diagRemoteText.Contains('CRC F***iled : d***t***.txt') -and
+                        ([IO.File]::ReadAllText($diagRemoteSource) -ceq $diagRemoteOriginal)
+                    ) `
+                    -Name "SevenZipDiagnostics/RemoteLogCopyKeepsStrictShortSecretMasking" `
+                    -Failure ("копія журналу для SFTP (New-BRAVOMaskedLogCopy) мусить маскувати кожне входження короткого " +
+                        "відомого секрету ('a') і секрету, що збігається з частиною шляху (BRAVO), без мінімальної довжини. " +
+                        "Копія: [$diagRemoteText]")
+
                 # Production-топологія модулів. BRAVO_ARCHIV.ps1 імпортує лише
                 # BRAVO.Archive, а той запускає Runtime.ps1 у session state свого
                 # модуля, тож Import-Module BRAVO.Logging там — вкладений, а не
@@ -26746,6 +27067,69 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
             ) `
             -Name "SizeSanity/NoHistoryIsNotTreatedAsAnomaly" `
             -Failure "перший backup компонента (без історії валідних архівів) не повинен вважатися аномалією"
+
+        # #573: швидкий шлях без хешування не сміє змінювати рішення.
+        & {
+            $tailRoot = Join-Path $sizeSanityTestRoot 'wrong-hash-tail'
+            [void][IO.Directory]::CreateDirectory($tailRoot)
+            foreach ($i in 1..2) {
+                $path = New-BRAVOSizeSanityFixtureArchive -Directory $tailRoot -Name "SMALL_$i.mdz" -Bytes 2000 -LastWriteTime (Get-Date).AddDays(-$i)
+                [IO.File]::WriteAllText("$path.sha512", ('A' * 128) + " *SMALL_$i.mdz")
+            }
+            foreach ($i in 3..4) {
+                [void](New-BRAVOSizeSanityFixtureArchive -Directory $tailRoot -Name "LARGE_$i.mdz" -Bytes 100000 -LastWriteTime (Get-Date).AddDays(-$i))
+            }
+            $tailResult = Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 20000 -HistoryDirectory $tailRoot `
+                -ArchiveFilter '*.mdz' -HashFileExtension '.sha512' -HistoryCount 2 -MinimumBytes 1024 -MaxSizeDropPercent 50
+            Test-BRAVOCondition `
+                -Condition ([bool]$tailResult.IsAnomaly -and $tailResult.MedianHistoricalBytes -eq 100000) `
+                -Name 'SizeSanity/OlderValidLargeArchivesBehindWrongHashTailStillFlagAnomaly' `
+                -Failure "останні N малих архівів з неправильним хешем не повинні приховувати падіння відносно старших великих валідних; anomaly=$($tailResult.IsAnomaly), median=$($tailResult.MedianHistoricalBytes)"
+
+            $bigRoot = Join-Path $sizeSanityTestRoot 'wrong-hash-largest'
+            [void][IO.Directory]::CreateDirectory($bigRoot)
+            [void](New-BRAVOSizeSanityFixtureArchive -Directory $bigRoot -Name 'VALID.mdz' -Bytes 10000 -LastWriteTime (Get-Date).AddDays(-2))
+            $bigPath = New-BRAVOSizeSanityFixtureArchive -Directory $bigRoot -Name 'BIG.mdz' -Bytes 100000 -LastWriteTime (Get-Date).AddDays(-1)
+            [IO.File]::WriteAllText("$bigPath.sha512", ('A' * 128) + ' *BIG.mdz')
+            $bigResult = Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 9000 -HistoryDirectory $bigRoot `
+                -ArchiveFilter '*.mdz' -HashFileExtension '.sha512' -HistoryCount 5 -MinimumBytes 1024 -MaxSizeDropPercent 50
+            Test-BRAVOCondition `
+                -Condition (
+                    -not [bool]$bigResult.IsAnomaly -and
+                    $bigResult.HistorySampleCount -eq 1 -and
+                    $bigResult.MedianHistoricalBytes -eq 10000
+                ) `
+                -Name 'SizeSanity/WrongHashLargestArchiveDoesNotChangeDecision' `
+                -Failure "найбільший архів з коректним форматом sidecar, але неправильним хешем, не повинен входити в медіану; anomaly=$($bigResult.IsAnomaly), samples=$($bigResult.HistorySampleCount), median=$($bigResult.MedianHistoricalBytes)"
+
+            # Лічильник хешувань живе в окремому екземплярі модуля, який
+            # нижче вивантажується разом із підміною.
+            $hashSpyModule = Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -Force -PassThru -ErrorAction Stop
+            try {
+                $hashCalls = & $hashSpyModule {
+                    param($Directory)
+                    $script:sizeSanityHashCalls = 0
+                    function script:Get-BRAVOFileHash {
+                        param([string]$Path, [string]$Algorithm = 'SHA512')
+                        $script:sizeSanityHashCalls++
+                        BRAVO.Compatibility\Get-BRAVOFileHash -Path $Path -Algorithm $Algorithm
+                    }
+                    $common = @{ HistoryDirectory = $Directory; ArchiveFilter = '*.mdz'; HashFileExtension = '.sha512' }
+                    [void](Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 95000 @common)
+                    $normal = $script:sizeSanityHashCalls
+                    [void](Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 20000 @common)
+                    [pscustomobject]@{ Normal = $normal; Dropped = $script:sizeSanityHashCalls - $normal }
+                } $sizeSanityTestRoot
+                # Dropped > 0 — контроль, що лічильник справді під'єднано.
+                Test-BRAVOCondition `
+                    -Condition ($hashCalls.Normal -eq 0 -and $hashCalls.Dropped -gt 0) `
+                    -Name 'SizeSanity/NormalSizeArchiveDoesNotHashHistory' `
+                    -Failure "новий архів звичайного розміру не повинен хешувати історію; викликів: звичайний=$($hashCalls.Normal), замалий=$($hashCalls.Dropped)"
+            } finally {
+                Remove-Module -Name 'BRAVO.ArchiveHelpers' -Force -ErrorAction SilentlyContinue
+                Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -Force -ErrorAction Stop
+            }
+        }
     } finally {
         if (Test-Path -LiteralPath $sizeSanityTestRoot) {
             Remove-Item -LiteralPath $sizeSanityTestRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -28912,6 +29296,10 @@ function Get-BRAVOMaintenanceSummaryResult {
     # жодної підтвердженої точки відновлення» через KeepCount більше недосяжна,
     # тому й WARNING «НЕ видалено: ... не лишається жодної підтвердженої» не
     # з'являється. Тест перевіряє новий контракт поведінково.
+    # #494: guard стоїть ПІСЛЯ сканування цілісності,
+    # тож і за KeepCount = 0 перевірки SHA512/7z t виконуються, а доведено
+    # пошкоджена стара сесія дає WARNING «не зараховано»; за наявних придатних
+    # сесій прапорці exit 41 не виставляються.
     $retention422KeepZero = & $retentionFollowupRunScenario 'I422KeepZero' (
         @(& $retention422Base) + @(& $retentionFollowupSession $retention422Subject 'BRAVO-SELFTEST-CRC-FAILED' $true)
     ) 0
@@ -28924,10 +29312,36 @@ function Get-BRAVOMaintenanceSummaryResult {
             (& $retention422HasArchive $retention422KeepZero '20260110_0100') -and
             (& $retention422HasArchive $retention422KeepZero '20260111_0100') -and
             [regex]::IsMatch([string]$retention422KeepZero.Log, '(?m)^\[ERROR\] ArchivesKeepCount = 0 \(< 1\): retention архівів реставрації ПРОПУЩЕНО') -and
-            -not [regex]::IsMatch([string]$retention422KeepZero.Log, '(?m)^\[WARNING\] .*НЕ видалено')
+            -not [regex]::IsMatch([string]$retention422KeepZero.Log, '(?m)^\[WARNING\] .*НЕ видалено') -and
+            [regex]::IsMatch([string]$retention422KeepZero.Log, '(?m)^\[WARNING\] Архів реставрації не зараховано як точку відновлення: ') -and
+            -not [regex]::IsMatch([string]$retention422KeepZero.Log, 'Не лишилось жодної придатної') -and
+            -not $retention422KeepZero.Critical -and
+            -not $retention422KeepZero.RestoreFailed
         ) `
         -Name "Maintenance/RetentionKeepCountBelowOneRefusesToDeleteAnything" `
         -Failure ("за ArchivesKeepCount = 0 retention має бути пропущено з ERROR, а всі чотири before-архіви (включно з доведено пошкодженою старою сесією) - лишитися; WARNING «НЕ видалено» не очікується; threw={0}, лишилось=[{1}], журнал: {2}" -f $retention422KeepZero.Threw, $retention422KeepZero.Remaining, $retention422KeepZero.Log)
+
+    # #494: KeepCount = 0 і жодної придатної сесії - integrity-діагностика
+    # не втрачається: ERROR «Не лишилось жодної придатної точки відновлення» і
+    # прапорці critical/restoreIntegrityFailed (exit 41); на додачу
+    # ERROR про KeepCount, архів не видаляється. Те саме для KeepCount = -1.
+    foreach ($retention494Keep in @(0, -1)) {
+        $retention494Zero = & $retentionFollowupRunScenario ('I494Keep' + ($retention494Keep -replace '-', 'N')) @(
+            (& $retentionFollowupSession '20260111_0100' $retentionFollowupBroken)
+        ) $retention494Keep
+        Test-BRAVOCondition `
+            -Condition (
+                $null -ne $retention494Zero -and
+                $null -eq $retention494Zero.Threw -and
+                [string]$retention494Zero.Remaining -ceq (& $retentionFollowupExpectedFiles @('20260111_0100')) -and
+                $retention494Zero.Critical -and
+                $retention494Zero.RestoreFailed -and
+                [regex]::IsMatch([string]$retention494Zero.Log, '(?m)^\[ERROR\] Не лишилось жодної придатної точки відновлення') -and
+                [regex]::IsMatch([string]$retention494Zero.Log, ('(?m)^\[ERROR\] ArchivesKeepCount = {0} \(< 1\)' -f $retention494Keep))
+            ) `
+            -Name ("Maintenance/RetentionKeepCountBelowOneKeepsIntegrityFailure.K{0}" -f $retention494Keep) `
+            -Failure ("за ArchivesKeepCount = {0} і єдиної зламаної сесії Remove-OldRestoreArchives має зберегти fail-closed діагностику цілісності (critical/restoreIntegrityFailed, exit 41) і ERROR про KeepCount, не видаляючи архів; threw={1}, critical={2}, restoreIntegrityFailed={3}, лишилось=[{4}], журнал: {5}" -f $retention494Keep, $retention494Zero.Threw, $retention494Zero.Critical, $retention494Zero.RestoreFailed, $retention494Zero.Remaining, $retention494Zero.Log)
+    }
 
     # (a'') 7-Zip відхилив пароль (наприклад, після зміни пароля): для
     # класифікатора це archive-specific, але SHA512 архіву збігається з

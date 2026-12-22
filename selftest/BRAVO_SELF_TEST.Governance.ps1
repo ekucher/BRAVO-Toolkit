@@ -1194,6 +1194,92 @@
         -Name "ReleasePolicy/RuntimeManifestGeneratorExcludesArtifacts" `
         -Failure "ci\Update-BRAVORuntimeManifest.ps1 має виключати каталог artifacts\ з enumeration (staging збірки артефакту — повна копія комплекту, її потрапляння в маніфест ламає розгортання кодом 33)"
 
+    # Скрипти маніфестів без -Apply завжди завершувались кодом 0, тож
+    # перевірка $LASTEXITCODE у ci.yml і збірнику артефакту не спрацьовувала
+    # за розбіжності. -FailOnDrift мусить давати 2 саме за дрейфу, 0 — для
+    # актуального маніфесту; без ключа дрейф і далі дає 0 (перегляд
+    # розробником). Справжні скрипти запускаються в дочірньому процесі на
+    # тимчасовому корені; маніфест без -Apply не змінюється.
+    $manifestDriftHost = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $manifestDriftUtf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($manifestDriftKind in @('Tools', 'Runtime')) {
+        $manifestDriftRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_MANIFEST_DRIFT_{0}' -f [guid]::NewGuid().ToString('N'))
+        $manifestDriftOutcomes = New-Object System.Collections.Generic.List[string]
+        $manifestDriftPreviousErrorAction = $ErrorActionPreference
+        try {
+            [void][IO.Directory]::CreateDirectory((Join-Path $manifestDriftRoot 'Tools'))
+            $manifestDriftMarker = Join-Path $manifestDriftRoot 'BRAVO_SELF_TEST.ps1'
+            [IO.File]::WriteAllText($manifestDriftMarker, '# fixture', $manifestDriftUtf8)
+            if ($manifestDriftKind -eq 'Tools') {
+                $manifestDriftScript = Join-Path $root 'ci\Update-BRAVOToolsManifest.ps1'
+                $manifestDriftExtraArguments = @()
+                $manifestDriftTarget = Join-Path $manifestDriftRoot 'Tools\fixture.exe'
+                [IO.File]::WriteAllText($manifestDriftTarget, 'fixture', $manifestDriftUtf8)
+                $manifestDriftPath = Join-Path $manifestDriftRoot 'Tools\TOOLS_MANIFEST.json'
+                $manifestDriftContent = @{ schemaVersion = 1; tools = @{
+                    'fixture.exe' = (Get-FileHash -LiteralPath $manifestDriftTarget -Algorithm SHA256).Hash } }
+            } else {
+                $manifestDriftScript = Join-Path $root 'ci\Update-BRAVORuntimeManifest.ps1'
+                # Тимчасовий корінь — не git-репозиторій.
+                $manifestDriftExtraArguments = @('-SkipEolCheck')
+                $manifestDriftTarget = $manifestDriftMarker
+                $manifestDriftPath = Join-Path $manifestDriftRoot 'RUNTIME_MANIFEST.json'
+                $manifestDriftContent = @{ schemaVersion = 1; files = @{
+                    'BRAVO_SELF_TEST.ps1' = (Get-FileHash -LiteralPath $manifestDriftTarget -Algorithm SHA256).Hash } }
+            }
+            $manifestDriftText = $manifestDriftContent | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($manifestDriftPath, $manifestDriftText, $manifestDriftUtf8)
+            # Stop перетворив би stderr дочірнього процесу на виняток.
+            $ErrorActionPreference = 'Continue'
+            foreach ($manifestDriftScenario in @('Current+Switch', 'Drift', 'Drift+Switch')) {
+                if ($manifestDriftScenario -eq 'Drift') {
+                    [IO.File]::WriteAllText($manifestDriftTarget, '# changed', $manifestDriftUtf8)
+                }
+                $manifestDriftArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', $manifestDriftScript, '-Root', $manifestDriftRoot) + $manifestDriftExtraArguments
+                if ($manifestDriftScenario -like '*+Switch') { $manifestDriftArguments += '-FailOnDrift' }
+                $null = & $manifestDriftHost $manifestDriftArguments 2>&1
+                $manifestDriftOutcomes.Add(('{0}={1}' -f $manifestDriftScenario, $LASTEXITCODE))
+            }
+            $manifestDriftOutcomes.Add(('Unchanged={0}' -f
+                ([IO.File]::ReadAllText($manifestDriftPath) -ceq $manifestDriftText)))
+        } finally {
+            $ErrorActionPreference = $manifestDriftPreviousErrorAction
+            Remove-Item -LiteralPath $manifestDriftRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $manifestDriftSummary = $manifestDriftOutcomes -join ';'
+        Test-BRAVOCondition `
+            -Condition ($manifestDriftSummary -ceq 'Current+Switch=0;Drift=0;Drift+Switch=2;Unchanged=True') `
+            -Name "ReleasePolicy/ManifestDriftExitCode[$manifestDriftKind]" `
+            -Failure "ci\Update-BRAVO$($manifestDriftKind)Manifest.ps1: очікується код 0 для актуального маніфесту з -FailOnDrift, 0 за дрейфу без ключа, 2 за дрейфу з -FailOnDrift і незмінний маніфест; отримано: $manifestDriftSummary"
+    }
+
+    # Ключ нічого не вартий, якщо гейт викликає скрипт без нього: кожен
+    # виклик у ci.yml і збірнику мусить мати -FailOnDrift, а ci.yml — ще й
+    # рядок ::error::, інакше причина видна лише всередині логу кроку.
+    $manifestGateProblems = @(
+        foreach ($manifestGateFile in @('.github\workflows\ci.yml', 'ci\New-BRAVOReleaseArtifact.ps1')) {
+            $manifestGateText = [IO.File]::ReadAllText((Join-Path $root $manifestGateFile), [Text.Encoding]::UTF8)
+            foreach ($manifestGateScript in @('Update-BRAVOToolsManifest.ps1', 'Update-BRAVORuntimeManifest.ps1')) {
+                $manifestGateCalls = @([regex]::Matches($manifestGateText,
+                    '(?m)^[ \t]*(?:& )?\.\\ci\\' + [regex]::Escape($manifestGateScript) + '(?<Arguments>[^\r\n]*)\r?\n(?<Next>(?:[^\r\n]*\r?\n){2})'))
+                if ($manifestGateCalls.Count -eq 0) { "${manifestGateFile}: немає виклику $manifestGateScript" }
+                foreach ($manifestGateCall in $manifestGateCalls) {
+                    if ($manifestGateCall.Groups['Arguments'].Value -notmatch '(?:^|\s)-FailOnDrift(?:\s|$)') {
+                        "${manifestGateFile}: $manifestGateScript без -FailOnDrift"
+                    }
+                    if ($manifestGateFile -like '*.yml' -and -not $manifestGateCall.Groups['Next'].Value.Contains('::error::')) {
+                        "${manifestGateFile}: після $manifestGateScript немає рядка ::error::"
+                    }
+                }
+            }
+        }
+    )
+    Test-BRAVOCondition `
+        -Condition ($manifestGateProblems.Count -eq 0) `
+        -Name "ReleasePolicy/ManifestGatesFailOnDrift" `
+        -Failure "гейти маніфестів мусять викликати скрипти з -FailOnDrift, а ci.yml — виводити ::error::; порушення: $($manifestGateProblems -join ' | ')"
+
     # P2.7 аудиту: дрібні зауваження документації. Дерево каталогів мало
     # дублікат "BRAVO_*.ps1" двома окремими рядками; додано матрицю
     # діагностики за кодом завершення (розділ 12).
@@ -2437,10 +2523,17 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         $docLinkKnownPath = @($gitListing | ForEach-Object { [string]$_ })
     }
     else {
+        # #575: runtime-каталоги кореня з .gitignore — не дерево комплекту.
+        # LOGS\HELPERS створює сам self-test (Start-BRAVOHelperLog) ще до цієї
+        # перевірки; без виключення LOGS ставав «каталогом репозиторію», і
+        # згадка runtime-шляху `LOGS\exchangAPI` у README давала хибний FAIL
+        # у кожному розгорнутому комплекті без .git. Так само — каталоги
+        # призначення бекапів. git ls-files цих каталогів теж не повертає,
+        # тож обидві гілки перевіряють те саме дерево.
         $rootFull = (Resolve-Path -LiteralPath $root).ProviderPath.TrimEnd('\', '/')
         $docLinkKnownPath = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -Force |
             ForEach-Object { $_.FullName.Substring($rootFull.Length + 1).Replace('\', '/') } |
-            Where-Object { $_ -notmatch '^\.git(/|$)' })
+            Where-Object { $_ -notmatch '^(\.git|LOGS|MODEL|BLOG|BRAVOEXCH|BAZA|BAZA_WWW|artifacts)(/|$)' })
     }
     # -match без урахування регістру: GUIDE.MD — теж Markdown.
     $docLinkMarkdownPath = @($docLinkKnownPath | Where-Object { $_ -match '\.md$' })
@@ -3235,6 +3328,30 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         return $fixtureRoot
     }
 
+    # #239 (прогалини 2 і 5): канонічний шаблон BRAVO_CONFIG_LOADER.ps1 для
+    # фікстур гейта LEGACY_READER_ISOLATION. Гейт фіксує (R0-R6) саме цю форму
+    # guard'а, тож CLEAN-фікстури мусять її повторювати, а DETECTED-варіанти
+    # відхилятися від неї в одному місці ($lc* - окремі фрагменти шаблону для .Replace()).
+    $lcParam = 'param($ConfigRoot, [switch]$ConfigPathWasExplicit, [switch]$DisallowLegacyPrimaryAutoDetect)'
+    $lcExplicit = '$configPathWasExplicit = [bool]$ConfigPathWasExplicit'
+    $lcBlocked = '$legacyPrimaryAutoDetectBlocked = [bool]$DisallowLegacyPrimaryAutoDetect -and $legacyConfigFileExistsOnDisk -and -not $configPathWasExplicit'
+    $lcExists = '$legacyConfigFileExists = $legacyConfigFileExistsOnDisk -and -not $legacyPrimaryAutoDetectBlocked'
+    $lcImportCall = 'Import-BravoLegacyPrimaryConfiguration -ConfigPath X'
+    $lcIf = 'if ($legacyConfigFileExists) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }'
+    $lcReadCall = '; $x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath $ConfigPath'
+    $legacyReaderCanonicalLoaderText = @'
+function Read-BRAVOLegacyPrimaryRawOverrides { param($ConfigPath) }
+function Import-BravoLegacyPrimaryConfiguration { param($ConfigPath); $x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath $ConfigPath }
+function Import-BravoConfiguration {
+    param($ConfigRoot, [switch]$ConfigPathWasExplicit, [switch]$DisallowLegacyPrimaryAutoDetect)
+    $configPathWasExplicit = [bool]$ConfigPathWasExplicit
+    $legacyConfigFileExistsOnDisk = Test-Path -LiteralPath X -PathType Leaf
+    $legacyPrimaryAutoDetectBlocked = [bool]$DisallowLegacyPrimaryAutoDetect -and $legacyConfigFileExistsOnDisk -and -not $configPathWasExplicit
+    $legacyConfigFileExists = $legacyConfigFileExistsOnDisk -and -not $legacyPrimaryAutoDetectBlocked
+    if ($legacyConfigFileExists) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }
+}
+'@
+
     $releaseGateBareFlagRoot = New-BRAVOReleaseGateFixtureRoot -EntryPointText 'Import-BravoConfiguration -ConfigRoot X -DisallowLegacyPrimaryAutoDetect'
     try {
         $releaseGateBareFlagResult = Test-BRAVOConfigV2CutoverGates -Root $releaseGateBareFlagRoot -ProductionEntryPointRelativePath @('entry.ps1')
@@ -3359,7 +3476,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
     try {
         [IO.File]::WriteAllText(
             (Join-Path $legacyReaderSelfReferenceFixtureRoot 'BRAVO_CONFIG_LOADER.ps1'),
-            "function Read-BRAVOLegacyPrimaryRawOverrides { }`nfunction Import-BravoLegacyPrimaryConfiguration { Read-BRAVOLegacyPrimaryRawOverrides }",
+            $legacyReaderCanonicalLoaderText,
             (New-Object Text.UTF8Encoding($false))
         )
         $legacyReaderSelfReferenceFixtureResult = Test-BRAVOConfigV2CutoverGates -Root $legacyReaderSelfReferenceFixtureRoot -ProductionEntryPointRelativePath @('entry.ps1')
@@ -3618,9 +3735,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
     # Import-BravoLegacyPrimaryConfiguration лише з Import-BravoConfiguration).
     $legacyReaderLoaderSanctionedFixtureRoot = New-BRAVOReleaseGateFixtureRoot -EntryPointText 'Import-BravoConfiguration -ConfigRoot X -DisallowLegacyPrimaryAutoDetect'
     try {
-        $sanctionedLoaderText = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`n" +
-            "function Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath); `$x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath `$ConfigPath }`n" +
-            "function Import-BravoConfiguration { param(`$ConfigRoot, [switch]`$DisallowLegacyPrimaryAutoDetect); if (-not `$DisallowLegacyPrimaryAutoDetect) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } }"
+        $sanctionedLoaderText = $legacyReaderCanonicalLoaderText
         [IO.File]::WriteAllText(
             (Join-Path $legacyReaderLoaderSanctionedFixtureRoot 'BRAVO_CONFIG_LOADER.ps1'),
             $sanctionedLoaderText,
@@ -3645,10 +3760,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
     # гейт — файл більше не отримує повний file-level allowlist.
     $legacyReaderLoaderUnsanctionedFixtureRoot = New-BRAVOReleaseGateFixtureRoot -EntryPointText 'Import-BravoConfiguration -ConfigRoot X -DisallowLegacyPrimaryAutoDetect'
     try {
-        $unsanctionedLoaderText = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`n" +
-            "function Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath); `$x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath `$ConfigPath }`n" +
-            "function Import-BravoConfiguration { param(`$ConfigRoot, [switch]`$DisallowLegacyPrimaryAutoDetect); if (-not `$DisallowLegacyPrimaryAutoDetect) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } }`n" +
-            "function Invoke-RogueShortcut { Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath Y }"
+        $unsanctionedLoaderText = $legacyReaderCanonicalLoaderText + "`nfunction Invoke-RogueShortcut { Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath Y }"
         [IO.File]::WriteAllText(
             (Join-Path $legacyReaderLoaderUnsanctionedFixtureRoot 'BRAVO_CONFIG_LOADER.ps1'),
             $unsanctionedLoaderText,
@@ -3658,7 +3770,8 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         Test-BRAVOCondition `
             -Condition (
                 -not $legacyReaderLoaderUnsanctionedFixtureResult.Passed -and
-                @($legacyReaderLoaderUnsanctionedFixtureResult.Failures | Where-Object { $_.Contains('LEGACY_READER_ISOLATION') -and $_.Contains('BRAVO_CONFIG_LOADER.ps1') }).Count -eq 1
+                @($legacyReaderLoaderUnsanctionedFixtureResult.Failures | Where-Object { $_.Contains('LEGACY_READER_ISOLATION') -and $_.Contains('BRAVO_CONFIG_LOADER.ps1 (Read-BRAVOLegacyPrimaryRawOverrides)') -and -not $_.Contains('структура guard') -and -not $_.Contains('знайдено') }).Count -eq 1 -and
+                @($legacyReaderLoaderUnsanctionedFixtureResult.Failures | Where-Object { $_.Contains('BRAVO_CONFIG_LOADER.ps1') -and ($_.Contains('структура guard') -or $_.Contains('знайдено')) }).Count -eq 0
             ) `
             -Name "ReleaseGate/CutoverGateDetectsUnsanctionedCallSiteInsideCanonicalLoader" `
             -Failure "не санкціонований третій виклик Read-BRAVOLegacyPrimaryRawOverrides з довільної функції всередині самого BRAVO_CONFIG_LOADER.ps1 мусить провалювати гейт LEGACY_READER_ISOLATION"
@@ -3731,13 +3844,8 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
     # пару в усьому файлі — другий провалює гейт.
     $legacyReaderSecondCallFixtureRoot = New-BRAVOReleaseGateFixtureRoot -EntryPointText 'Import-BravoConfiguration -ConfigRoot X -DisallowLegacyPrimaryAutoDetect'
     try {
-        $secondCallLoaderText = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`n" +
-            "function Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath); `$x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath `$ConfigPath }`n" +
-            "function Import-BravoConfiguration {`n" +
-            "    param(`$ConfigRoot, [switch]`$DisallowLegacyPrimaryAutoDetect)`n" +
-            "    if (-not `$DisallowLegacyPrimaryAutoDetect) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X }`n" +
-            "    Import-BravoLegacyPrimaryConfiguration -ConfigPath Y`n" +
-            "}"
+        # Канонічний шаблон + другий виклик у тій самій Import-BravoConfiguration (поза if): має спрацювати саме R1 (знайдено 2).
+        $secondCallLoaderText = $legacyReaderCanonicalLoaderText.Replace($lcIf, $lcIf + "`n    Import-BravoLegacyPrimaryConfiguration -ConfigPath Y")
         [IO.File]::WriteAllText(
             (Join-Path $legacyReaderSecondCallFixtureRoot 'BRAVO_CONFIG_LOADER.ps1'),
             $secondCallLoaderText,
@@ -3747,7 +3855,8 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         Test-BRAVOCondition `
             -Condition (
                 -not $legacyReaderSecondCallFixtureResult.Passed -and
-                @($legacyReaderSecondCallFixtureResult.Failures | Where-Object { $_.Contains('LEGACY_READER_ISOLATION') -and $_.Contains('BRAVO_CONFIG_LOADER.ps1') }).Count -eq 1
+                @($legacyReaderSecondCallFixtureResult.Failures | Where-Object { $_.Contains('LEGACY_READER_ISOLATION') -and $_.Contains('BRAVO_CONFIG_LOADER.ps1') -and $_.Contains('(Import-BravoLegacyPrimaryConfiguration: знайдено 2 виклик') -and -not $_.Contains('структура guard') }).Count -eq 1 -and
+                @($legacyReaderSecondCallFixtureResult.Failures | Where-Object { $_.Contains('BRAVO_CONFIG_LOADER.ps1') -and ($_.Contains('структура guard') -or $_.Contains('знайдено 0')) }).Count -eq 0
             ) `
             -Name "ReleaseGate/CutoverGateDetectsSecondUnguardedCallFromSanctionedCaller" `
             -Failure "другий виклик Import-BravoLegacyPrimaryConfiguration з Import-BravoConfiguration (поза відомим guard'ом) мусить провалювати гейт LEGACY_READER_ISOLATION, навіть коли перший виклик санкціонований"
@@ -3899,11 +4008,43 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
 
     $matrixModule = 'modules\BRAVO.Matrix\BRAVO.Matrix.psm1'
     $matrixLoader = 'BRAVO_CONFIG_LOADER.ps1'
-    $matrixSanctionedLoader = @'
-function Read-BRAVOLegacyPrimaryRawOverrides { param($ConfigPath) }
-function Import-BravoLegacyPrimaryConfiguration { param($ConfigPath); $x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath $ConfigPath }
-function Import-BravoConfiguration { param($ConfigRoot, [switch]$DisallowLegacyPrimaryAutoDetect); if (-not $DisallowLegacyPrimaryAutoDetect) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } }
-'@
+    # #239 (прогалини 2 і 5): канонічний шаблон завантажувача
+    # ($legacyReaderCanonicalLoaderText) і детерміновані варіанти через
+    # .Replace() одного фрагмента шаблону ($lc*, визначені разом із шаблоном).
+    # Проба після циклу перевіряє, що кожен варіант відрізняється від шаблону.
+    $matrixSanctionedLoader = $legacyReaderCanonicalLoaderText
+    $matrixC06Text = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists) { if ($configPathWasExplicit -or $true) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } } else { Import-BravoSyntheticConfiguration }')
+    $matrixC07Text = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists) { foreach ($item in 1) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } } else { Import-BravoSyntheticConfiguration }')
+    $matrixC08Text = $legacyReaderCanonicalLoaderText.Replace($lcBlocked, '$legacyPrimaryAutoDetectBlocked = [bool]$DisallowLegacyPrimaryAutoDetect -and $legacyConfigFileExistsOnDisk -and !$configPathWasExplicit').Replace($lcExists, '$legacyConfigFileExists = $legacyConfigFileExistsOnDisk -and !$legacyPrimaryAutoDetectBlocked')
+    # C05: реальний BRAVO_CONFIG_LOADER.ps1 з кореня репозиторію (той самий $root, що й проби вище).
+    $matrixRealLoaderText = [IO.File]::ReadAllText((Join-Path $root 'BRAVO_CONFIG_LOADER.ps1'), [Text.Encoding]::UTF8)
+    $matrixG2Text = $legacyReaderCanonicalLoaderText.Replace($lcIf, $lcImportCall)
+    $matrixG2aText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists) { Import-BravoSyntheticConfiguration } else { Import-BravoLegacyPrimaryConfiguration -ConfigPath X }')
+    $matrixG2bText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists) { Import-BravoSyntheticConfiguration } else { Import-BravoSyntheticConfiguration }; Import-BravoLegacyPrimaryConfiguration -ConfigPath X')
+    $matrixG2cText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($true) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2dText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExistsOnDisk) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2eText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if (-not $legacyConfigFileExists) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2fText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists -or $true) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2gText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ($legacyConfigFileExists) { Import-BravoSyntheticConfiguration } elseif ($true) { Import-BravoLegacyPrimaryConfiguration -ConfigPath X }')
+    $matrixG2hText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'if ((Import-BravoLegacyPrimaryConfiguration -ConfigPath X) -and $legacyConfigFileExists) { Import-BravoSyntheticConfiguration } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2iText = $legacyReaderCanonicalLoaderText.Replace($lcIf, '$sb = { Import-BravoLegacyPrimaryConfiguration -ConfigPath X }; if ($legacyConfigFileExists) { & $sb } else { Import-BravoSyntheticConfiguration }')
+    $matrixG2jText = $legacyReaderCanonicalLoaderText.Replace($lcExists, $lcExists + "`n    `$legacyConfigFileExists = `$true")
+    $matrixG2kText = $legacyReaderCanonicalLoaderText.Replace($lcExists, $lcExists + "`n    if (`$configPathWasExplicit) { `$legacyConfigFileExists = `$true }")
+    $matrixG2lText = $legacyReaderCanonicalLoaderText.Replace($lcExists, 'if ($true) { ' + $lcExists + ' }')
+    $matrixG2mText = $legacyReaderCanonicalLoaderText.Replace($lcExists, '$legacyConfigFileExists = $legacyConfigFileExistsOnDisk')
+    $matrixG2nText = $legacyReaderCanonicalLoaderText.Replace($lcExists, $lcExists + ' -or $true')
+    $matrixG2oText = $legacyReaderCanonicalLoaderText.Replace($lcBlocked, $lcBlocked + "`n    `$legacyPrimaryAutoDetectBlocked = `$false")
+    $matrixG2pText = $legacyReaderCanonicalLoaderText.Replace($lcBlocked, $lcBlocked + ' -and $false')
+    $matrixG2qText = $legacyReaderCanonicalLoaderText.Replace($lcBlocked, '$legacyPrimaryAutoDetectBlocked = $legacyConfigFileExistsOnDisk -and -not $configPathWasExplicit')
+    $matrixG2rText = $legacyReaderCanonicalLoaderText.Replace($lcExplicit, $lcExplicit + "`n    `$DisallowLegacyPrimaryAutoDetect = `$false")
+    $matrixG2sText = $legacyReaderCanonicalLoaderText.Replace($lcParam, 'param($ConfigRoot, [switch]$ConfigPathWasExplicit)')
+    $matrixG2tText = $legacyReaderCanonicalLoaderText.Replace($lcExists, $lcExists + "`n    `$null, `$legacyConfigFileExists = `$null, `$true")
+    $matrixG2uText = $legacyReaderCanonicalLoaderText.Replace($lcExplicit, $lcExplicit + "`n    `$null, `$DisallowLegacyPrimaryAutoDetect = `$null, `$false")
+    $matrixG2vText = $legacyReaderCanonicalLoaderText.Replace($lcExists, '$global:legacyConfigFileExists = $legacyConfigFileExistsOnDisk -and -not $legacyPrimaryAutoDetectBlocked')
+    $matrixG2wText = $legacyReaderCanonicalLoaderText.Replace($lcExists, '[string]' + $lcExists)
+    $matrixG2xText = $legacyReaderCanonicalLoaderText.Replace($lcBlocked, '[string]' + $lcBlocked)
+    $matrixG5aText = $legacyReaderCanonicalLoaderText.Replace($lcIf, 'Import-BravoSyntheticConfiguration')
+    $matrixG5bText = $legacyReaderCanonicalLoaderText.Replace($lcReadCall, '')
     $matrixRows = @(
         # --- Виявлені класи ---
         @{ Id = 'D01.DirectCall'; Kind = 'DETECTED'; Path = $matrixModule; Text = 'function F { Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath X }' },
@@ -3922,6 +4063,11 @@ function Import-BravoConfiguration { param($ConfigRoot, [switch]$DisallowLegacyP
         @{ Id = 'C01.SanctionedLoaderCallSites'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $matrixSanctionedLoader },
         @{ Id = 'C02.CommentAndStringMention'; Kind = 'CLEAN'; Path = $matrixModule; Text = "# Read-BRAVOLegacyPrimaryRawOverrides`nfunction F { 'Read-BRAVOLegacyPrimaryRawOverrides' }" },
         @{ Id = 'C03.SafeReassignmentShadowsRiskyLiteral'; Kind = 'CLEAN'; Path = $matrixModule; Text = "function F { `$c = 'Read-BRAVOLegacyPrimaryRawOverrides'; `$c = 'Get-ChildItem'; & `$c }" },
+        @{ Id = 'C04.CanonicalLoaderTemplate'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $legacyReaderCanonicalLoaderText },
+        @{ Id = 'C05.RealLoaderText'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $matrixRealLoaderText },
+        @{ Id = 'C06.NestedIfInsideGuardBody'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $matrixC06Text },
+        @{ Id = 'C07.LoopInsideGuardBody'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $matrixC07Text },
+        @{ Id = 'C08.ExclaimNegationOperands'; Kind = 'CLEAN'; Path = $matrixLoader; Text = $matrixC08Text },
         # --- Gap 3: alias (виправлено в цьому PR) ---
         @{ Id = 'A01.SetAliasPositional'; Kind = 'DETECTED'; Path = $matrixModule; Text = "Set-Alias rdr Read-BRAVOLegacyPrimaryRawOverrides`nfunction F { rdr -ConfigPath X }" },
         @{ Id = 'A02.NewAliasPositional'; Kind = 'DETECTED'; Path = $matrixModule; Text = "New-Alias rdr Read-BRAVOLegacyPrimaryRawOverrides`nfunction F { rdr -ConfigPath X }" },
@@ -4022,9 +4168,35 @@ function Import-BravoConfiguration { param($ConfigRoot, [switch]$DisallowLegacyP
         @{ Id = 'T03.TypedSafeReassignmentShadows'; Kind = 'CLEAN'; Path = $matrixModule; Text = "function F { `$r = 'Read-BRAVOLegacyPrimaryRawOverrides'; [string]`$r = 'Get-ChildItem'; & `$r }" },
         # --- Відомі обмеження (рішення власника, issue #239) ---
         @{ Id = 'G1.ExecutionOrderVsTextOffset'; Kind = 'MISSED'; Path = $matrixModule; Text = "function F { & `$cmd }`n`$cmd = 'Read-BRAVOLegacyPrimaryRawOverrides'`nF" },
-        @{ Id = 'G2.NoGuardControlFlowCheck'; Kind = 'MISSED'; Path = $matrixLoader; Text = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`nfunction Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath); `$x = Read-BRAVOLegacyPrimaryRawOverrides -ConfigPath `$ConfigPath }`nfunction Import-BravoConfiguration { param(`$ConfigRoot, [switch]`$DisallowLegacyPrimaryAutoDetect); Import-BravoLegacyPrimaryConfiguration -ConfigPath X }" },
+        @{ Id = 'G2.NoGuardControlFlowCheck'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2Text },
+        @{ Id = 'G2a.CallInElseBranch'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2aText },
+        @{ Id = 'G2b.CallOutsideIf'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2bText },
+        @{ Id = 'G2c.GuardConditionConstantTrue'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2cText },
+        @{ Id = 'G2d.GuardConditionOnDiskVariable'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2dText },
+        @{ Id = 'G2e.GuardConditionNegated'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2eText },
+        @{ Id = 'G2f.GuardConditionOrTrue'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2fText },
+        @{ Id = 'G2g.CallInElseIfConstantTrue'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2gText },
+        @{ Id = 'G2h.CallInsideGuardCondition'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2hText },
+        @{ Id = 'G2i.CallInStoredScriptBlock'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2iText },
+        @{ Id = 'G2j.GuardVariableReassigned'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2jText },
+        @{ Id = 'G2k.GuardVariableReassignedNested'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2kText },
+        @{ Id = 'G2l.GuardAssignmentNotTopLevel'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2lText },
+        @{ Id = 'G2m.BlockedNegationRemoved'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2mText },
+        @{ Id = 'G2n.BlockedNegationNeutralizedByOrTrue'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2nText },
+        @{ Id = 'G2o.BlockedVariableReassigned'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2oText },
+        @{ Id = 'G2p.BlockedExtraAndFalseOperand'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2pText },
+        @{ Id = 'G2q.BlockedWithoutDisallowOperand'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2qText },
+        @{ Id = 'G2r.DisallowParameterReassigned'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2rText },
+        @{ Id = 'G2s.DisallowParameterMissing'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2sText },
+        @{ Id = 'G2t.MultiTargetReassignmentOfExistsVariable'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2tText },
+        @{ Id = 'G2u.MultiTargetAssignmentOfDisallowParameter'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2uText },
+        @{ Id = 'G2v.ScopeQualifiedPinnedAssignment'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2vText },
+        @{ Id = 'G2w.TypeConstrainedExistsAssignment'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2wText },
+        @{ Id = 'G2x.TypeConstrainedBlockedAssignment'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG2xText },
         @{ Id = 'G4.MutuallyExclusiveIfElse'; Kind = 'MISSED'; Path = $matrixModule; Text = "function F { param(`$u); if (`$u) { `$cmd = 'Read-BRAVOLegacyPrimaryRawOverrides' } else { `$cmd = 'Get-ChildItem' }; & `$cmd }" },
-        @{ Id = 'G5.SanctionedCallRemovedCountZero'; Kind = 'MISSED'; Path = $matrixLoader; Text = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`nfunction Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath) }`nfunction Import-BravoConfiguration { param(`$ConfigRoot) }" },
+        @{ Id = 'G5.SanctionedCallRemovedCountZero'; Kind = 'DETECTED'; Path = $matrixLoader; Text = "function Read-BRAVOLegacyPrimaryRawOverrides { param(`$ConfigPath) }`nfunction Import-BravoLegacyPrimaryConfiguration { param(`$ConfigPath) }`nfunction Import-BravoConfiguration { param(`$ConfigRoot) }" },
+        @{ Id = 'G5a.ImportCallDeletedCountZero'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG5aText },
+        @{ Id = 'G5b.ReadCallDeletedCountZero'; Kind = 'DETECTED'; Path = $matrixLoader; Text = $matrixG5bText },
         @{ Id = 'G6.NonLiteralReassignmentDoesNotShadow'; Kind = 'FALSE-POSITIVE'; Path = $matrixModule; Text = "function F { `$cmd = 'Read-BRAVOLegacyPrimaryRawOverrides'; `$cmd = Get-SafeCommand; & `$cmd }" },
         @{ Id = 'G7a.ScriptQualifiedAssignmentInFunctionCalledElsewhere'; Kind = 'MISSED'; Path = $matrixModule; Text = "function Set-It { `$script:r = 'Read-BRAVOLegacyPrimaryRawOverrides' }`nfunction Use-It { & `$script:r }" },
         @{ Id = 'G7b.ScriptQualifiedAssignmentAndCallSameFunction'; Kind = 'MISSED'; Path = $matrixModule; Text = "function F { `$script:r = 'Read-BRAVOLegacyPrimaryRawOverrides'; & `$script:r }" },
@@ -4049,6 +4221,18 @@ function Import-BravoConfiguration { param($ConfigRoot, [switch]$DisallowLegacyP
             -Name ("ReleaseGate/LegacyReaderMatrix/" + $matrixRow.Id + "." + $matrixLabel) `
             -Failure ("рядок матриці " + $matrixRow.Id + " (" + $matrixRow.Kind + "): очікувано violation=" + $matrixExpectViolation + ", отримано " + $matrixViolation + ". Для KnownLimit-рядків зміну результату (покращення гейта) треба свідомо відобразити тут і в docs\design\BRAVO_LEGACY_READER_GATE_THREAT_MATRIX.md (issue #239)")
     }
+
+    # #239: кожен варіант канонічного завантажувача (C06-C08, G2*, G5*) мусить
+    # справді відрізнятися від шаблону і від решти варіантів - інакше рядок
+    # перевіряв би не те, що заявлено в Id.
+    $matrixVariantRows = @($matrixRows | Where-Object { $_.Path -eq $matrixLoader -and $_.Id -match '^(C0[678]|G2[a-x]?|G5[ab]?)\.' })
+    $matrixVariantTexts = @($matrixVariantRows | ForEach-Object { $_.Text })
+    $matrixVariantsEqualToCanonical = @($matrixVariantTexts | Where-Object { $_ -ceq $legacyReaderCanonicalLoaderText })
+    $matrixVariantsDistinctCount = @($matrixVariantTexts | Sort-Object -Unique).Count
+    Test-BRAVOCondition `
+        -Condition ($matrixVariantRows.Count -eq 31 -and $matrixVariantsEqualToCanonical.Count -eq 0 -and $matrixVariantsDistinctCount -eq $matrixVariantRows.Count) `
+        -Name "ReleaseGate/LegacyReaderMatrix/LoaderVariantsDifferFromCanonicalAndEachOther" `
+        -Failure ("варіанти канонічного завантажувача мусять відрізнятися від шаблону й один від одного; рядків=" + $matrixVariantRows.Count + " (очікувано 31), збігаються з шаблоном=" + $matrixVariantsEqualToCanonical.Count + ", унікальних=" + $matrixVariantsDistinctCount)
 
     # --- ReleaseGate/CutoverGateSharedByReleaseArtifactAndPRWorkflow ---
     # Той самий клас перевірки, що ConfigParity/DecisionLogicIsNotInlineYaml
@@ -4499,6 +4683,72 @@ Test-BRAVOCondition `
     -Name "Install/DoesNotTreatExampleAsActiveConfig" `
     -Failure "deploy\Install-BRAVOServer.ps1 мусить створювати BRAVO.local.config з прикладу ЛИШЕ за -SeedLocalConfig і не чіпати наявний файл"
 
+# --- Install/UnknownFreeSpaceIsNotZero, Install/InsufficientFreeSpaceStillRefused ---
+# Невідоме вільне місце — попередження, а не 0 байтів і відмова. Виконуються
+# справжні оператори кроку 2 інсталятора; підмінено лише джерело даних про том.
+& {
+    $freeSpaceAst = [System.Management.Automation.Language.Parser]::ParseInput($deployInstallText, [ref]$null, [ref]$null)
+    $freeSpaceMainTry = @($freeSpaceAst.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text.Contains("Write-Step '2.")
+    })
+    $freeSpaceStatements = @()
+    if ($freeSpaceMainTry.Count -eq 1) {
+        $freeSpaceInside = $false
+        foreach ($freeSpaceStatement in @($freeSpaceMainTry[0].Body.Statements)) {
+            $freeSpaceStatementText = $freeSpaceStatement.Extent.Text
+            if ($freeSpaceStatementText -match "^Write-Step\s+'2\.") { $freeSpaceInside = $true; continue }
+            if ($freeSpaceStatementText -match "^Write-Step\s+'3\.") { break }
+            if ($freeSpaceInside) { $freeSpaceStatements += $freeSpaceStatementText }
+        }
+    }
+    $freeSpaceBody = ($freeSpaceStatements -join "`r`n")
+    $freeSpaceStaged = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_SELFTEST_FREESPACE_' + [guid]::NewGuid().ToString('N'))
+    $freeSpaceOutcome = @{}
+    try {
+        [void](New-Item -ItemType Directory -Path $freeSpaceStaged -Force)
+        [IO.File]::WriteAllBytes((Join-Path $freeSpaceStaged 'kit.bin'), (New-Object byte[] 1024))
+        foreach ($freeSpaceScenario in @('Unknown', 'Zero', 'Enough')) {
+            $freeSpaceOutcome[$freeSpaceScenario] = & (New-Module -ScriptBlock {}) {
+                param([string]$Body, [string]$StagedPath, [string]$Scenario)
+                $script:freeSpaceWarnings = 0
+                function Write-Note { param([string]$T) $null = $T }
+                function Write-Ok { param([string]$T) $null = $T }
+                function Write-Warn2 { param([string]$T) $null = $T; $script:freeSpaceWarnings++ }
+                function New-Object {
+                    param([Parameter(Position = 0)][string]$TypeName, [Parameter(Position = 1)][object[]]$ArgumentList)
+                    $null = $ArgumentList
+                    if ($TypeName -ne 'System.IO.DriveInfo') { throw "неочікуваний тип $TypeName" }
+                    if ($Scenario -eq 'Unknown') { throw 'дані про том недоступні' }
+                    return [pscustomobject]@{ AvailableFreeSpace = $(if ($Scenario -eq 'Zero') { [long]0 } else { [long]1GB }) }
+                }
+                $staged = $StagedPath
+                $RuntimeRoot = 'C:\BRAVO'
+                $null = $staged; $null = $RuntimeRoot
+                try {
+                    . ([scriptblock]::Create($Body))
+                    "OK;warnings=$($script:freeSpaceWarnings)"
+                } catch {
+                    "THROW;warnings=$($script:freeSpaceWarnings);$($_.Exception.Message)"
+                }
+            } $freeSpaceBody $freeSpaceStaged $freeSpaceScenario
+        }
+    } finally {
+        Remove-Item -LiteralPath $freeSpaceStaged -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $freeSpaceStatements.Count -gt 0 -and
+            [string]$freeSpaceOutcome['Unknown'] -eq 'OK;warnings=1' -and
+            [string]$freeSpaceOutcome['Enough'] -eq 'OK;warnings=0'
+        ) `
+        -Name 'Install/UnknownFreeSpaceIsNotZero' `
+        -Failure "невідоме вільне місце має давати попередження, а не відмову; Unknown='$($freeSpaceOutcome['Unknown'])' Enough='$($freeSpaceOutcome['Enough'])'"
+    Test-BRAVOCondition `
+        -Condition ([string]$freeSpaceOutcome['Zero'] -like 'THROW;warnings=0;Недостатньо місця*') `
+        -Name 'Install/InsufficientFreeSpaceStillRefused' `
+        -Failure "справжня нестача місця має зупиняти інсталяцію; отримано: '$($freeSpaceOutcome['Zero'])'"
+}
+
 # --- Update/NewRuntimeKeepsOperatorOwnedConfigAccordingToMigrationContract ---
 # Автоматичного перенесення runtime-каталогу не існує — і саме тому
 # site-файл не може зникнути під час "переїзду". Контракт мусить бути
@@ -4650,6 +4900,432 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         -Condition (-not $noChannel.Allowed -and $noChannel.Message.Contains('(не вказано)')) `
         -Name "Deploy/ReleaseGateMissingChannelFailsClosed" `
         -Failure "VERSION.json без releaseChannel мусить зупиняти розкатку fail-closed, а не трактуватись як stable"
+
+    # --- Перенесення BRAVO.config (5.2.x -> 5.3) ---------------------------
+
+    # Стовпці: файл є; комплект його постачає; встановлений комплект ігнорує;
+    # завдання його передають; очікувано.
+    $legacyCheckMatrix = @(
+        @($true, $false, $false, $true, $true), @($true, $false, $false, $false, $true),
+        @($true, $false, $true, $true, $true), @($true, $false, $true, $false, $false),
+        @($false, $false, $false, $true, $false), @($true, $true, $false, $true, $false)
+    )
+    $legacyCheckWrong = @($legacyCheckMatrix | Where-Object {
+        (Test-BRAVODeployLegacyConfigCheckRequired -LegacyConfigPresent $_[0] -ArtifactShipsLegacyConfig $_[1] `
+            -InstalledKitIgnoresLegacyConfig $_[2] -TasksUseLegacyConfig $_[3]) -ne $_[4]
+    } | ForEach-Object { $_ -join ',' })
+    Test-BRAVOCondition `
+        -Condition ($legacyCheckWrong.Count -eq 0) `
+        -Name "Deploy/LegacyConfigCheckOnlyWhenLeavingLegacy" `
+        -Failure "перевірка BRAVO.config потрібна, лише коли він ще діє, а новий комплект його не читає; залишений файл на перенесеному сервері не зупиняє; хибно: $($legacyCheckWrong -join '; ')"
+
+    $legacyFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_LEGACYGATE_' + [guid]::NewGuid().ToString('N'))
+    $legacyUtf8 = New-Object Text.UTF8Encoding($false)
+    try {
+        # --- Встановлений комплект: доказ у коді, а не у версії ------------
+        # 5.3.0-rc.1 має версію 5.3, але його завантажувач ще живе за BRAVO.config.
+        $legacyRcKit = Join-Path $legacyFixtureRoot 'RC1'
+        [void][IO.Directory]::CreateDirectory($legacyRcKit)
+        [IO.File]::WriteAllText((Join-Path $legacyRcKit 'VERSION.json'), '{ "packageVersion": "5.3.0-rc.1" }', $legacyUtf8)
+        [IO.File]::WriteAllText((Join-Path $legacyRcKit 'BRAVO_CONFIG_LOADER.ps1'),
+            "# DisallowLegacyPrimaryAutoDetect`r`nfunction Import-BravoConfiguration { param([string]`$ConfigPath) }`r`n", $legacyUtf8)
+        Test-BRAVOCondition `
+            -Condition (
+                -not (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $legacyRcKit) -and
+                -not (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot (Join-Path $legacyFixtureRoot 'NONE')) -and
+                (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $root)
+            ) `
+            -Name "Deploy/LegacyConfigKitDecidedByLoaderNotVersion" `
+            -Failure "5.3.0-rc.1 ще виконує BRAVO.config, тому номер версії 5.3 не доводить перенесення; доказ — параметр DisallowLegacyPrimaryAutoDetect завантажувача"
+
+        # --- Завдання Планувальника ----------------------------------------
+        $legacyKit = Join-Path $legacyFixtureRoot 'KIT'
+        [void][IO.Directory]::CreateDirectory($legacyKit)
+        [IO.File]::WriteAllText((Join-Path $legacyKit 'BRAVO_ARCHIV.ps1'), "param([string]`$ConfigPath, [switch]`$NoPause)`r`n", $legacyUtf8)
+        $legacyExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $newLegacyTask = {
+            param([string]$Path, [string[]]$Arguments, [string]$Command = $legacyExe)
+            $execs = @($Arguments | ForEach-Object {
+                '<Exec><Command>' + [Security.SecurityElement]::Escape($Command) + '</Command><Arguments>' +
+                [Security.SecurityElement]::Escape($_) + '</Arguments></Exec>' }) -join ''
+            [pscustomobject]@{ Path = $Path; Xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions>' + $execs + '</Actions></Task>' }
+        }
+        $newLegacyFolder = {
+            param([string]$Path, [object[]]$Tasks, [object[]]$SubFolders, [switch]$Broken)
+            $folder = [pscustomobject]@{ Path = $Path; Tasks = @($Tasks | Where-Object { $null -ne $_ }); SubFolders = @($SubFolders | Where-Object { $null -ne $_ }) }
+            $getTasks = $(if ($Broken) { { param($flags) throw 'access denied' } } else { { param($flags) , @($this.Tasks) } })
+            Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value $getTasks
+            Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @($this.SubFolders) }
+            $folder
+        }
+        $legacyRun = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $legacyKit + '\BRAVO_ARCHIV.ps1"'
+        $legacyRootArguments = $legacyRun + ' -ConfigPath "' + $legacyKit + '\BRAVO.config" -NoPause'
+        $legacyOtherArguments = $legacyRun + ' -ConfigPath "D:\SITE\SERVER1.config" -NoPause'
+        $legacyOldKitArguments = $legacyRootArguments.Replace($legacyKit, 'C:\OLDKIT')
+        $assessLegacyTasks = {
+            param([object[]]$KitTasks, [object[]]$OutsideTasks, [switch]$BrokenFolder, [object[]]$ExtraFolders, [string]$TaskPath = '\BRAVO\', [string]$InstallerTaskPath)
+            $folder = & $newLegacyFolder '\' $OutsideTasks (@(
+                (& $newLegacyFolder '\BRAVO' $KitTasks @() -Broken:$BrokenFolder),
+                (& $newLegacyFolder '\Microsoft' @() @() -Broken)) + @($ExtraFolders))
+            $report = Get-BRAVODeployTaskConfigPathReport -StagedRoot $root -RuntimeRoot $legacyKit -TaskPath $TaskPath `
+                -InstallerTaskPath $InstallerTaskPath -RootFolder $folder
+            Get-BRAVODeployTaskConfigPathDecision -Items $report.Items -Problems $report.Problems -RuntimeRoot $legacyKit
+        }
+        $legacyRootTask = & $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyRootArguments)
+        $legacyAutoTask = & $newLegacyTask '\BRAVO\BRAVO_ARCHIV_HEALTH' @($legacyRun + ' -NoPause')
+
+        $legacyNoTasks = & $assessLegacyTasks @() @()
+        $legacyOneTask = & $assessLegacyTasks @($legacyRootTask) @()
+        $legacyManyTasks = & $assessLegacyTasks @($legacyRootTask, $legacyAutoTask) @()
+        $legacyAutoOnly = & $assessLegacyTasks @($legacyAutoTask) @()
+        # Скрипта немає, тож param() недоступний (те саме буває зі слабким ACL).
+        $legacyNoParam = $legacyRun.Replace('BRAVO_ARCHIV.ps1', 'BRAVO_ABSENT.ps1')
+        $legacyNoParamAuto = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Auto' @($legacyNoParam + ' -NoPause -SyncBAZA'))) @()
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyNoTasks.Allowed -and -not $legacyNoTasks.TasksUseLegacyConfig -and
+                $legacyOneTask.Allowed -and $legacyOneTask.TasksUseLegacyConfig -and
+                $legacyManyTasks.Allowed -and $legacyManyTasks.TasksUseLegacyConfig -and
+                $legacyAutoOnly.Allowed -and -not $legacyAutoOnly.TasksUseLegacyConfig -and
+                $legacyNoParamAuto.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigTasksOnRootConfigPass" `
+            -Failure "нуль, одне чи кілька завдань на BRAVO.config цього каталогу (або без -ConfigPath) не мусять зупиняти оновлення; отримано: $($legacyNoTasks.Message) | $($legacyOneTask.Message) | $($legacyManyTasks.Message) | $($legacyAutoOnly.Message) | $($legacyNoParamAuto.Message)"
+
+        $legacyOtherPath = & $assessLegacyTasks @($legacyRootTask, (& $newLegacyTask '\BRAVO\BRAVO_MAINTENANCE' @($legacyOtherArguments))) @()
+        $legacySecondAction = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Two' @($legacyRootArguments, $legacyOtherArguments))) @()
+        $legacyOtherKit = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyOldKitArguments))) @()
+        $legacyMovedFolder = & $assessLegacyTasks @() @((& $newLegacyTask '\SITE\Archive' @($legacyOtherArguments)))
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyOtherPath.Allowed -and $legacyOtherPath.Message.Contains('\BRAVO\BRAVO_MAINTENANCE') -and
+                $legacyOtherPath.Message.Contains('D:\SITE\SERVER1.config') -and -not $legacyOtherPath.Message.Contains('\BRAVO\BRAVO_ARCHIV ') -and
+                -not $legacySecondAction.Allowed -and -not $legacyOtherKit.Allowed -and $legacyOtherKit.Message.Contains('C:\OLDKIT') -and
+                -not $legacyMovedFolder.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigTaskOnOtherConfigIsRefused" `
+            -Failure "завдання з іншим -ConfigPath (у будь-якій дії чи папці) або з іншого каталогу мусить зупиняти оновлення з назвою завдання; отримано: $($legacyOtherPath.Message) | $($legacySecondAction.Message) | $($legacyOtherKit.Message) | $($legacyMovedFolder.Message)"
+
+        $legacyWrapper = & $newLegacyTask '\BRAVO\Wrapped' @('/c "' + $legacyKit + '\BRAVO_ARCHIV.ps1" -Token HIDDEN-VALUE') 'C:\Windows\System32\cmd.exe'
+        $legacyUnreadable = & $assessLegacyTasks @($legacyRootTask, $legacyWrapper) @()
+        $legacyShortened = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Short' @($legacyRun + ' -con "D:\SITE\SERVER1.config"'))) @()
+        $legacyShortNoParam = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Short' @($legacyNoParam + ' -con "D:\SITE\SERVER1.cfg"'))) @()
+        $legacyBadXml = & $assessLegacyTasks @([pscustomobject]@{ Path = '\BRAVO\Broken'; Xml = '<Task' }) @()
+        $legacyNoFolder = & $assessLegacyTasks @() @() -BrokenFolder
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyUnreadable.Allowed -and $legacyUnreadable.Message.Contains('\BRAVO\Wrapped') -and
+                -not $legacyUnreadable.Message.Contains('HIDDEN-VALUE') -and
+                -not $legacyShortened.Allowed -and -not $legacyShortNoParam.Allowed -and
+                -not $legacyBadXml.Allowed -and $legacyBadXml.Message.Contains('\BRAVO\Broken') -and -not $legacyNoFolder.Allowed -and
+                -not (Get-Command -Name Get-BRAVODeployTaskConfigPathDecision).Parameters.ContainsKey('AcceptConfigDefaults')
+            ) `
+            -Name "Deploy/LegacyConfigUnreadableTaskFailsClosed" `
+            -Failure "нечитабельне завдання мусить зупиняти оновлення й бути названим без аргументів і без обходу -AcceptConfigDefaults; отримано: $($legacyUnreadable.Message) | $($legacyShortened.Message) | $($legacyShortNoParam.Message) | $($legacyBadXml.Message) | $($legacyNoFolder.Message)"
+
+        $legacyForeignTasks = & $assessLegacyTasks @($legacyRootTask) @(
+            (& $newLegacyTask '\OldKit' @($legacyOldKitArguments)),
+            (& $newLegacyTask '\Vendor' @('-File "%LOCALAPPDATA%\vendor.ps1"')))
+        Test-BRAVOCondition `
+            -Condition $legacyForeignTasks.Allowed `
+            -Name "Deploy/LegacyConfigUnrelatedTasksAreIgnored" `
+            -Failure "завдання поза папкою комплекту, які його не запускають, і нечитабельна папка \Microsoft не мусять зупиняти оновлення; отримано: $($legacyForeignTasks.Message)"
+
+        # Під іменем, яке інсталятор перезапише, чужа дія зникла б мовчки; під
+        # іншим іменем у тій самій папці оновлення її не чіпає.
+        $legacyWrapperActions = @(
+            @{ Command = 'D:\SITE\nightly.bat'; Arguments = '' },
+            @{ Command = 'C:\Windows\System32\cmd.exe'; Arguments = '/c D:\SITE\nightly.bat' },
+            @{ Command = $legacyExe; Arguments = '-NoProfile -File "D:\SITE\nightly.ps1"' })
+        $legacyWrapperWrong = @()
+        foreach ($legacyWrapperAction in $legacyWrapperActions) {
+            foreach ($legacyOwnedName in @('BRAVO_ARCHIV', 'BRAVO BAZA Synchronization', 'BRAVO_SERVICE_RECOVERY')) {
+                $legacyOwned = & $assessLegacyTasks @((& $newLegacyTask ('\BRAVO\' + $legacyOwnedName) @($legacyWrapperAction.Arguments) $legacyWrapperAction.Command)) @()
+                if ($legacyOwned.Allowed -or -not $legacyOwned.Message.Contains($legacyOwnedName)) { $legacyWrapperWrong += "$legacyOwnedName $($legacyWrapperAction.Command): $($legacyOwned.Message)" }
+            }
+            $legacyExtra = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\SITE_NIGHTLY' @($legacyWrapperAction.Arguments) $legacyWrapperAction.Command)) @()
+            if (-not $legacyExtra.Allowed -or $legacyExtra.Severity -ne 'Warning' -or -not $legacyExtra.Message.Contains('SITE_NIGHTLY')) { $legacyWrapperWrong += "SITE_NIGHTLY: $($legacyExtra.Message)" }
+        }
+        $legacyComTask = [pscustomobject]@{ Path = '\BRAVO\BRAVO_MAINTENANCE'; Xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><ComHandler><ClassId>{0}</ClassId></ComHandler></Actions></Task>' }
+        if ((& $assessLegacyTasks @($legacyComTask) @()).Allowed) { $legacyWrapperWrong += 'ComHandler' }
+        Test-BRAVOCondition `
+            -Condition ($legacyWrapperWrong.Count -eq 0) `
+            -Name "Deploy/LegacyConfigWrapperUnderInstallerNameIsRefused" `
+            -Failure "власна дія під іменем завдання інсталятора мусить зупиняти оновлення, а під іншим іменем — лише попереджати; хибно: $($legacyWrapperWrong -join ' || ')"
+
+        # Дія без повного шляху до powershell.exe. Каталог із подібною назвою —
+        # не цей комплект.
+        $legacyBare = 'powershell.exe'
+        $legacyBareCases = @(
+            @{ Task = (& $newLegacyTask '\OtherSite' @('-File "C:\OTHER\BRAVO_ARCHIV.ps1"') $legacyBare); Allowed = $true; Severity = 'Ok' },
+            @{ Task = (& $newLegacyTask '\OtherPwsh' @('-File "C:\OTHER\BRAVO_ARCHIV.ps1"') 'pwsh.exe'); Allowed = $true; Severity = 'Ok' },
+            @{ Task = (& $newLegacyTask '\Similar' @('/c "' + $legacyKit + '_OLD\BRAVO_ARCHIV.ps1"') 'cmd.exe'); Allowed = $true; Severity = 'Warning' },
+            @{ Task = (& $newLegacyTask '\Untied' @('/c "%SITE_HOME%\BRAVO_ARCHIV.ps1"') 'cmd.exe'); Allowed = $true; Severity = 'Warning' },
+            @{ Task = (& $newLegacyTask '\OwnBare' @($legacyOtherArguments) $legacyBare); Allowed = $false; Severity = 'Error' },
+            @{ Task = (& $newLegacyTask '\OwnPwsh' @('-File "' + $legacyKit + '\BRAVO_ARCHIV.ps1"') 'pwsh.exe'); Allowed = $false; Severity = 'Error' },
+            @{ Task = (& $newLegacyTask '\OwnCmd' @('/c "' + $legacyKit + '\BRAVO_ARCHIV.ps1"') 'cmd.exe'); Allowed = $false; Severity = 'Error' },
+            @{ Task = (& $newLegacyTask '\OwnFixed' @('-NoProfile -File "' + $legacyKit + '\BRAVO_ARCHIV.ps1"')); Allowed = $true; Severity = 'Ok' })
+        $legacyBareWrong = @($legacyBareCases | ForEach-Object {
+            $legacyBareDecision = & $assessLegacyTasks @() @($_.Task)
+            if ($legacyBareDecision.Allowed -ne $_.Allowed -or $legacyBareDecision.Severity -ne $_.Severity) { "$($_.Task.Path): $($legacyBareDecision.Message)" }
+        })
+        $legacyBareRoot = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyRootArguments) $legacyBare)) @()
+        Test-BRAVOCondition `
+            -Condition ($legacyBareWrong.Count -eq 0 -and $legacyBareRoot.Allowed -and $legacyBareRoot.TasksUseLegacyConfig) `
+            -Name "Deploy/LegacyConfigTaskTiedToKitByTarget" `
+            -Failure "завдання іншого комплекту не мусить зупиняти оновлення, непов'язане — лише попереджати, а дія в каталог цього комплекту — враховуватися; хибно: $($legacyBareWrong -join ' || ') | $($legacyBareRoot.Message)"
+
+        # Стороння нечитабельна папка чи завдання не зупиняє, але й не ховає
+        # решти: читабельне завдання на цей комплект в іншій папці враховується.
+        $legacyBrokenVendor = & $newLegacyFolder '\VendorX' @() @() -Broken
+        $legacyBrokenTask = [pscustomobject]@{ Path = '\VendorTask'; Xml = '<Task' }
+        $legacyVendorOnly = & $assessLegacyTasks @($legacyRootTask) @($legacyBrokenTask) -ExtraFolders @($legacyBrokenVendor)
+        $legacyVendorThenOwn = & $assessLegacyTasks @($legacyRootTask) @($legacyBrokenTask) -ExtraFolders @($legacyBrokenVendor,
+            (& $newLegacyFolder '\SITE' @((& $newLegacyTask '\SITE\Archive' @($legacyOtherArguments))) @()))
+        $legacyBrokenOwn = & $assessLegacyTasks @() @([pscustomobject]@{ Path = '\OwnBroken'; Xml = '<Task' + $legacyKit })
+        $legacyDeadParent = & $newLegacyFolder '\PARENT' @() @()
+        Add-Member -InputObject $legacyDeadParent -MemberType ScriptMethod -Name GetFolders -Value { param($flags) throw 'access denied' } -Force
+        $legacyHiddenKit = & $assessLegacyTasks @() @() -ExtraFolders @($legacyDeadParent) -InstallerTaskPath '\PARENT\KIT\'
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyVendorOnly.Allowed -and $legacyVendorOnly.Severity -eq 'Warning' -and $legacyVendorOnly.TasksUseLegacyConfig -and
+                $legacyVendorOnly.Message.Contains('\VendorX') -and $legacyVendorOnly.Message.Contains('\VendorTask') -and
+                -not $legacyVendorThenOwn.Allowed -and $legacyVendorThenOwn.Message.Contains('\SITE\Archive') -and
+                -not $legacyBrokenOwn.Allowed -and -not $legacyHiddenKit.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigForeignReadErrorsOnlyWarn" `
+            -Failure "нечитабельна стороння папка чи завдання мусять лише попереджати й не обривати перелік, а недоступна папка комплекту — зупиняти; отримано: $($legacyVendorOnly.Message) | $($legacyVendorThenOwn.Message) | $($legacyBrokenOwn.Message) | $($legacyHiddenKit.Message)"
+
+        # Інсталятор створює канонічні імена в папці нового комплекту. Старе
+        # завдання з іншим іменем чи папкою лишилося б поруч зі старим файлом.
+        $legacyCustomName = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\SITE_ARCHIV' @($legacyRootArguments))) @()
+        $legacyCustomNameFixed = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\SITE_ARCHIV' @($legacyRun))) @()
+        $legacySiteFolder = & $newLegacyFolder '\SITE' @((& $newLegacyTask '\SITE\BRAVO_ARCHIV' @($legacyRootArguments))) @()
+        $legacyCustomPath = & $assessLegacyTasks @() @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\'
+        $legacyCustomPathMoved = & $assessLegacyTasks @() @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\' -InstallerTaskPath '\SITE'
+        $legacyKitInNewFolder = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyOldKitArguments))) @() -TaskPath '\SITE\'
+        $legacyKitSeparated = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\BRAVO_ARCHIV' @($legacyOldKitArguments))) @() -ExtraFolders @($legacySiteFolder) -TaskPath '\SITE\' -InstallerTaskPath '\SITE\'
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyCustomName.Allowed -and $legacyCustomName.Message.Contains('\BRAVO\SITE_ARCHIV') -and $legacyCustomNameFixed.Allowed -and
+                -not $legacyCustomPath.Allowed -and $legacyCustomPath.Message.Contains('\SITE\BRAVO_ARCHIV') -and $legacyCustomPathMoved.Allowed -and
+                -not $legacyKitInNewFolder.Allowed -and $legacyKitInNewFolder.Message.Contains('C:\OLDKIT') -and $legacyKitSeparated.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigLeftoverTaskIsRefused" `
+            -Failure "завдання цього комплекту зі старим -ConfigPath, якого інсталятор не перезапише, і чужий комплект у новій папці мусять зупиняти, а виконана порада — знімати зупинку; отримано: $($legacyCustomName.Message) | $($legacyCustomNameFixed.Message) | $($legacyCustomPath.Message) | $($legacyCustomPathMoved.Message) | $($legacyKitInNewFolder.Message) | $($legacyKitSeparated.Message)"
+
+        # --- Справжній інструмент комплекту на фікстурі ---------------------
+        $invokeLegacyTool = {
+            param([string]$ConfigRoot, [string[]]$ToolArguments)
+            $ErrorActionPreference = 'Continue'
+            $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+                -File (Join-Path $root 'deploy\Get-BRAVOConfigSiteDelta.ps1') -RuntimeRoot $root -ConfigRoot $ConfigRoot @ToolArguments 2>$null
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = (@($output) -join "`n") }
+        }
+        $newLegacySite = {
+            param([string]$Name, [string]$ConfigTail, [string]$LocalText)
+            $site = Join-Path $legacyFixtureRoot $Name
+            [void][IO.Directory]::CreateDirectory($site)
+            if (-not [string]::IsNullOrEmpty($ConfigTail)) {
+                [IO.File]::WriteAllText((Join-Path $site 'BRAVO.config'),
+                    [IO.File]::ReadAllText((Join-Path $root 'selftest\fixtures\BravoConfigLegacyFrozen.config'), [Text.Encoding]::UTF8) +
+                    "`r`n" + $ConfigTail + "`r`n", $legacyUtf8)
+            }
+            if (-not [string]::IsNullOrEmpty($LocalText)) {
+                [IO.File]::WriteAllText((Join-Path $site 'BRAVO.local.config'), $LocalText, $legacyUtf8)
+            }
+            $site
+        }
+        $decideLegacySite = {
+            param([string]$Site)
+            $deltaFile = Join-Path $Site 'delta.txt'
+            $run = & $invokeLegacyTool $Site @('-OutputPath', $deltaFile)
+            $text = $(if (Test-Path -LiteralPath $deltaFile -PathType Leaf) { [IO.File]::ReadAllText($deltaFile, [Text.Encoding]::UTF8) } else { '' })
+            $failure = $(if ($run.ExitCode -ne 0) { Get-BRAVODeployConfigDeltaFailureText -ExitCode $run.ExitCode } else { '' })
+            Get-BRAVODeployLegacyConfigDecision -DeltaText $text -DeltaError $failure
+        }
+
+        # BRAVO.config 5.2.x сам застосовує site-шар і падає без BackupRoot.
+        $legacyPhase = @(
+            'if ($null -ne $global:BravoLocalConfigOverrideState) { Invoke-BRAVOLocalConfigurationOverridePhase -State $global:BravoLocalConfigOverrideState }',
+            'if ([string]::IsNullOrEmpty([string]$global:pathSettings.BackupRoot)) { throw "BackupRoot HIDDEN-VALUE" }'
+        ) -join "`r`n"
+        $legacyBackupRoot = Join-Path $legacyFixtureRoot 'BACKUP'
+        $legacyFlat = & $decideLegacySite (& $newLegacySite 'FLAT' $legacyPhase "@{ 'pathSettings.BackupRoot' = '$legacyBackupRoot' }")
+        $legacyNested = & $decideLegacySite (& $newLegacySite 'NESTED' ($legacyPhase + "`r`n`$global:pathSettings.LIMSRoot = 'D:\OLD'") `
+            "@{ 'pathSettings' = @{ BackupRoot = '$legacyBackupRoot'; LIMSRoot = 'D:\LIMS' } }")
+        $legacyNoRoot = & $decideLegacySite (& $newLegacySite 'NOROOT' $legacyPhase '')
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyFlat.Allowed -and $legacyNested.Allowed -and
+                -not $legacyNoRoot.Allowed -and $legacyNoRoot.Message.Contains('BRAVO.config не вдалося виконати') -and
+                -not $legacyNoRoot.Message.Contains('HIDDEN-VALUE')
+            ) `
+            -Name "Deploy/LegacyConfigMigratedSiteFormsPass" `
+            -Failure "перенесені пласка й вкладена форми мусять проходити, а збій BRAVO.config — бути названим без тексту файлу; отримано: $($legacyFlat.Message) | $($legacyNested.Message) | $($legacyNoRoot.Message)"
+
+        $legacyMixed = & $decideLegacySite (& $newLegacySite 'MIXED' (@(
+            "`$global:pathSettings.BackupRoot = 'D:\HIDDEN-VALUE'",
+            "`$global:archiveParams = 'HIDDEN-VALUE'",
+            "`$global:schedulerSettings.RunAsUser = 'HIDDEN-VALUE'",
+            "`$global:backupConsistency.Mode = 'Direct'",
+            "`$global:maintenanceSettings.General.ObjectName = 'HIDDEN-VALUE'",
+            "`$global:credentialSettings.HelperPath = Join-Path `$RuntimeRoot 'modules\BRAVO.Credentials\BRAVO.Credentials.psd1'"
+        ) -join "`r`n") '')
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyMixed.Allowed -and
+                (@($legacyMixed.PendingPaths) -join ',') -eq 'pathSettings.BackupRoot' -and
+                (@($legacyMixed.DeniedPaths) -join ',') -eq 'archiveParams,schedulerSettings.RunAsUser' -and
+                (@($legacyMixed.RejectedPaths) -join ',') -eq 'backupConsistency.Mode' -and
+                (@($legacyMixed.UnknownPaths) -join ',') -eq 'maintenanceSettings.General.ObjectName' -and
+                $legacyMixed.Message.Contains('НЕ переносьте') -and $legacyMixed.Message.Contains('maintenanceSettings.General.ObjectName') -and $legacyMixed.Message.Contains('configSchemaVersion = 2') -and
+                -not $legacyMixed.Message.Contains('HIDDEN-VALUE')
+            ) `
+            -Name "Deploy/LegacyConfigForbiddenKeysAreNamedSeparately" `
+            -Failure "ключі, які 5.3 забороняє чи не прийме в BRAVO.local.config, мусять бути названі окремо від тих, що переносяться, а похідні поля — відсіяні; отримано: pending=$($legacyMixed.PendingPaths -join ',') denied=$($legacyMixed.DeniedPaths -join ',') rejected=$($legacyMixed.RejectedPaths -join ',') unknown=$($legacyMixed.UnknownPaths -join ',') | $($legacyMixed.Message)"
+
+        # Обчислювані змінні поза каноном. Заморожена фікстура їх не має, тому
+        # базові значення бере з розрахунку комплекту, як це робив BRAVO.config 5.2.x.
+        $legacyComputedHead = @(
+            "`$global:pathSettings.LIMSRoot = 'D:\LIMS'",
+            "`$global:pathSettings.BackupRoot = 'D:\B'",
+            "`$global:backupRootPath = 'D:\B'",
+            "`$global:archiveDirs = @{ Model = 'D:\B\MODEL'; Blog = 'D:\B\BLOG'; BravoExch = 'D:\B\BRAVOEXCH' }",
+            "`$global:stateRoot = Join-Path `$env:ProgramData 'BRAVO\State'"
+        ) -join "`r`n"
+        $legacyComputedLocal = "@{ 'pathSettings.LIMSRoot' = 'D:\LIMS'; 'pathSettings.BackupRoot' = 'D:\B' }"
+        $legacyComputedSame = & $decideLegacySite (& $newLegacySite 'COMPUTEDSAME' $legacyComputedHead $legacyComputedLocal)
+        $legacyComputedChanged = & $decideLegacySite (& $newLegacySite 'COMPUTEDCHANGED' ($legacyComputedHead + "`r`n" + (@(
+            "`$global:archiveDirs.Model = 'D:\HIDDEN-VALUE'",
+            "`$global:stateRoot = 'D:\HIDDEN-VALUE'",
+            "`$global:archiveDefinitions = @(@{ Type = 'EXTRA'; Enabled = `$true; Source = 'D:\HIDDEN-VALUE' })",
+            "`$global:siteOwnVariable = 'HIDDEN-VALUE'"
+        ) -join "`r`n")) $legacyComputedLocal)
+        # Вилучений елемент — теж зміна: архів BLOG пішов би в інше місце.
+        $legacyComputedRemoved = & $decideLegacySite (& $newLegacySite 'COMPUTEDREMOVED' ($legacyComputedHead + "`r`n`$global:archiveDirs.Remove('Blog')") $legacyComputedLocal)
+        Test-BRAVOCondition `
+            -Condition (
+                (@($legacyComputedRemoved.ComputedPaths) -join ',') -eq 'archiveDirs' -and
+                $legacyComputedSame.Allowed -and @($legacyComputedSame.UnknownPaths).Count -eq 0 -and
+                -not $legacyComputedChanged.Allowed -and
+                (@($legacyComputedChanged.ComputedPaths) -join ',') -eq 'archiveDefinitions,archiveDirs,stateRoot' -and
+                (@($legacyComputedChanged.UnknownPaths) -join ',') -eq 'siteOwnVariable' -and
+                $legacyComputedChanged.Message.Contains('archiveDefinitions') -and -not $legacyComputedChanged.Message.Contains('HIDDEN-VALUE')
+            ) `
+            -Name "Deploy/LegacyConfigComputedGlobalsAreCompared" `
+            -Failure "змінені поза каноном archiveDefinitions, archiveDirs, stateRoot мусять зупиняти оновлення, власна змінна — попереджати, незмінені — проходити; отримано: $($legacyComputedSame.Message) unknown=$($legacyComputedSame.UnknownPaths -join ',') | computed=$($legacyComputedChanged.ComputedPaths -join ',') unknown=$($legacyComputedChanged.UnknownPaths -join ',') | $($legacyComputedChanged.Message)"
+
+        $legacyLocalCases = @(
+            @{ Name = 'LOCALOK'; Text = "@{ 'pathSettings.BackupRoot' = 'D:\B'; 'pathSettings' = @{ LIMSRoot = 'D:\L' } }"; Expect = '' },
+            @{ Name = 'LOCALDENY'; Text = "@{ 'archiveParams' = 'HIDDEN-VALUE' }"; Expect = 'не дозволяє задавати в цьому файлі (приберіть їх): archiveParams' },
+            @{ Name = 'LOCALDENYNESTED'; Text = "@{ 'schedulerSettings' = @{ RunAsUser = 'HIDDEN-VALUE' } }"; Expect = 'schedulerSettings.RunAsUser' },
+            @{ Name = 'LOCALTYPE'; Text = "@{ 'archiveRetentionDays' = 'HIDDEN-VALUE' }"; Expect = 'неправильний тип значення: archiveRetentionDays' },
+            @{ Name = 'LOCALUNKNOWN'; Text = "@{ 'noSuchKey' = 'HIDDEN-VALUE' }"; Expect = 'невідомі ключі: noSuchKey' },
+            @{ Name = 'LOCALWEAK'; Text = "@{ 'backupConsistency.Mode' = 'Direct' }"; Expect = 'послаблює захист: backupConsistency.Mode' },
+            @{ Name = 'LOCALVERSION'; Text = "@{ configSchemaVersion = 77 }"; Expect = 'непідтримуване значення configSchemaVersion' },
+            @{ Name = 'LOCALBROKEN'; Text = "@{`r`n    'a' = 'HIDDEN-VALUE`r`n"; Expect = 'не читається як набір даних' }
+        )
+        $legacyLocalWrong = @()
+        foreach ($legacyLocalCase in $legacyLocalCases) {
+            $legacyLocalRun = & $invokeLegacyTool (& $newLegacySite $legacyLocalCase.Name $null $legacyLocalCase.Text) @('-ValidateLocalConfigOnly')
+            $legacyLocalDecision = Get-BRAVODeployLocalConfigDecision -ReportText $legacyLocalRun.Text -ReportError ''
+            if ($legacyLocalDecision.Allowed -ne ($legacyLocalCase.Expect -eq '') -or
+                -not $legacyLocalDecision.Message.Contains($legacyLocalCase.Expect) -or
+                "$($legacyLocalRun.Text)$($legacyLocalDecision.Message)".Contains('HIDDEN-VALUE')) {
+                $legacyLocalWrong += "$($legacyLocalCase.Name): $($legacyLocalDecision.Message)"
+            }
+        }
+        $legacyLocalTaskPath = @(@("@{ 'schedulerSettings.TaskPath' = '\SITE\' }", "@{ 'schedulerSettings' = @{ TaskPath = '\SITE\' } }") | ForEach-Object {
+            $legacyLocalRun = & $invokeLegacyTool (& $newLegacySite ('LOCALPATH' + $_.Length) $null $_) @('-ValidateLocalConfigOnly')
+            (Get-BRAVODeployLocalConfigDecision -ReportText $legacyLocalRun.Text -ReportError '') | ForEach-Object { "$($_.Allowed)$($_.TaskPath)" }
+        }) -join ','
+        $legacyLocalAborted = Get-BRAVODeployLocalConfigDecision -ReportText '' -ReportError 'код 1'
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyLocalWrong.Count -eq 0 -and $legacyLocalTaskPath -eq 'True\SITE\,True\SITE\' -and
+                -not $legacyLocalAborted.Allowed -and $legacyLocalAborted.Message.Contains('код 1') -and
+                -not (Get-Command -Name Get-BRAVODeployLocalConfigDecision).Parameters.ContainsKey('AcceptConfigDefaults')
+            ) `
+            -Name "Deploy/LegacyConfigInvalidLocalConfigIsRefused" `
+            -Failure "BRAVO.local.config, який новий комплект відхилить, мусить зупиняти оновлення з назвою причини без значень і без обходу -AcceptConfigDefaults; хибно: $($legacyLocalWrong -join ' || ') TaskPath=$legacyLocalTaskPath"
+    } finally {
+        Remove-Item -LiteralPath $legacyFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $legacyDeltaHead = "# BRAVO.local.config`r`n@{`r`n"
+    $legacyDeltaFactory = "    'maintenanceSettings.Restore.Time' = '03:00'`r`n    'maintenanceSettings.Limits.ExcludedDrives' = @('F:\')`r`n" +
+        "    'schedulerSettings.Health.ScriptPath' = 'C:\X.ps1'  # НЕВІДОМИЙ канонічним дефолтам ключ — звірте назву перед перенесенням`r`n"
+    $legacyDeltaSite = "    'pathSettings.LIMSRoot' = 'D:\SECRET-VALUE'`r`n    # [уже є в BRAVO.local.config] 'sftpHostKey' = 'x'`r`n"
+
+    $legacyRefused = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaFactory + $legacyDeltaSite + "}`r`n")
+    Test-BRAVOCondition `
+        -Condition (
+            -not $legacyRefused.Allowed -and $legacyRefused.Severity -eq 'Error' -and
+            (@($legacyRefused.PendingPaths) -join ',') -eq 'pathSettings.LIMSRoot' -and
+            $legacyRefused.UnknownPathCount -eq 1 -and
+            $legacyRefused.Message.Contains('-AcceptConfigDefaults') -and
+            -not $legacyRefused.Message.Contains('SECRET-VALUE')
+        ) `
+        -Name "Deploy/LegacyConfigUnmigratedSiteValueIsRefused" `
+        -Failure "неперенесене налаштування сервера мусить зупиняти оновлення й бути назване ключем, без значення; отримано: $($legacyRefused.Message)"
+
+    $legacyFactoryOnly = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaFactory + "}`r`n")
+    $legacyChangedTime = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "    'maintenanceSettings.Restore.Time' = '22:30'`r`n}`r`n")
+    $legacyClean = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "}`r`n")
+    Test-BRAVOCondition `
+        -Condition (
+            $legacyFactoryOnly.Allowed -and $legacyFactoryOnly.Severity -eq 'Warning' -and
+            @($legacyFactoryOnly.FactoryPaths).Count -eq 2 -and $legacyFactoryOnly.Message.Contains('schedulerSettings.Health.ScriptPath') -and -not $legacyFactoryOnly.OverrideUsed -and
+            -not $legacyChangedTime.Allowed -and
+            $legacyClean.Allowed -and $legacyClean.Severity -eq 'Ok'
+        ) `
+        -Name "Deploy/LegacyConfigFactoryValuesOnlyWarn" `
+        -Failure "заводські значення 5.2.6 і ключі, яких 5.3 не читає, мусять лише попереджати поіменно, а змінене значення заводського ключа — зупиняти"
+
+    $legacyManual = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "    # [УВАГА: форма вузла відрізняється від канонічної — перенесіть вручну] 'smbSettings'`r`n}`r`n")
+    $legacyFailed = Get-BRAVODeployLegacyConfigDecision -DeltaText '' -DeltaError 'код 1'
+    $legacyTruncated = Get-BRAVODeployLegacyConfigDecision -DeltaText $legacyDeltaHead
+    Test-BRAVOCondition `
+        -Condition (-not $legacyManual.Allowed -and -not $legacyFailed.Allowed -and $legacyFailed.Message.Contains('код 1') -and -not $legacyTruncated.Allowed) `
+        -Name "Deploy/LegacyConfigUnreadableDeltaFailsClosed" `
+        -Failure "збій порівняння, обрізаний результат або вузол для ручного перенесення мусять зупиняти оновлення"
+
+    $legacyAccepted = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + $legacyDeltaSite + "}`r`n") -AcceptConfigDefaults
+    Test-BRAVOCondition `
+        -Condition ($legacyAccepted.Allowed -and $legacyAccepted.OverrideUsed -and $legacyAccepted.Severity -eq 'Warning' -and $legacyAccepted.Message.Contains('pathSettings.LIMSRoot')) `
+        -Name "Deploy/LegacyConfigDefaultsNeedExplicitOverride" `
+        -Failure "з -AcceptConfigDefaults оновлення триває, але мусить назвати ключі, які перейдуть на дефолти"
+
+    # Порядок: цілісність комплекту -> BRAVO.local.config -> завдання ->
+    # порівняння -> одна спільна зупинка -> backup. Код комплекту до звірки
+    # не виконується, а до спільної зупинки жодна перевірка не кидає виняток.
+    $legacyGateOrder = @(
+        'Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $staged',
+        '$installerTaskPath = $localConfigDecision.TaskPath',
+        '$configDecisions += $localConfigDecision',
+        '-InstallerTaskPath $installerTaskPath',
+        '$configDecisions += $taskConfigDecision',
+        '$configDecisions += $configDecision',
+        'if (-not $decision.Allowed) { Write-Bad $decision.Message }',
+        'if ($configStopCount -gt 0) {',
+        "Write-Step '4. Backup"
+    ) | ForEach-Object { $updateText.IndexOf($_) }
+    $legacyGateAt = $legacyGateOrder[6]
+    $legacyGateText = $updateText.Substring([Math]::Max(0, $legacyGateOrder[1]), [Math]::Max(0, $legacyGateOrder[6] - $legacyGateOrder[1]))
+    Test-BRAVOCondition `
+        -Condition (
+            $legacyGateAt -gt 0 -and $legacyGateOrder[0] -gt 0 -and
+            (@($legacyGateOrder) -join ',') -eq (@($legacyGateOrder | Sort-Object) -join ',') -and
+            $legacyGateAt -lt $updateText.IndexOf("Write-Step '4. Backup") -and
+            $legacyGateAt -lt $updateText.IndexOf('$script:DeployStarted = $true') -and
+            $updateText.Contains("`$argumentParts.Add('-AcceptConfigDefaults')") -and
+            $updateText.Contains('@ToolArguments 2>$null') -and
+            $legacyGateText -notmatch 'Allowed\)\s*\{\s*throw' -and
+            ([regex]::Matches($legacyGateText, '\$AcceptConfigDefaults')).Count -eq 1
+        ) `
+        -Name "Update/LegacyConfigGateBeforeFirstChange" `
+        -Failure "deploy\Update-BRAVOServer.ps1 мусить перевіряти завдання, BRAVO.local.config і перенесення BRAVO.config після звірки комплекту, показувати всі результати до єдиної зупинки, але до backup і першої зміни runtime, не друкувати stderr дочірнього процесу, а UAC-перезапуск — передавати -AcceptConfigDefaults"
 
     # --- Провенанс ---------------------------------------------------------
 
@@ -7302,56 +7978,6 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/NoAgentFilesInTree') { try {
 # імена, і рядкове порівняння з довгим шляхом від git давало б хибний режим.
 . (Join-Path $root 'ci\BRAVOAgentFilePolicy.ps1')
 
-function Get-BRAVOSelfTestAgentFileScan {
-    # GitCommandName існує лише для проби відсутнього git (без зміни PATH self-test).
-    param([Parameter(Mandatory = $true)][string]$TreeRoot, [string]$GitCommandName = 'git')
-
-    $scan = [pscustomobject]@{ Mode = ''; Violations = @(); Error = '' }
-    $gitCommand = @(Get-Command -Name $GitCommandName -CommandType Application -ErrorAction SilentlyContinue)
-    $useGit = $false
-    $previousErrorAction = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        if ($gitCommand.Count -gt 0) {
-            $insideOutput = (& git -C $TreeRoot rev-parse --is-inside-work-tree 2>$null | Out-String).Trim()
-            $insideExit = $LASTEXITCODE
-            if ($insideExit -eq 0 -and $insideOutput -eq 'true') {
-                $prefixOutput = (& git -C $TreeRoot rev-parse --show-prefix 2>$null | Out-String).Trim()
-                if ($LASTEXITCODE -ne 0) {
-                    $scan.Error = "git rev-parse --show-prefix завершився з кодом $LASTEXITCODE"
-                    return $scan
-                }
-                $useGit = ($prefixOutput.Length -eq 0)
-            } elseif (Test-Path -LiteralPath (Join-Path $TreeRoot '.git')) {
-                # Є ознака репозиторію, але git його не розпізнав: не вгадуємо.
-                $scan.Error = "у корені є .git, але git rev-parse завершився з кодом $insideExit (вивід: '$insideOutput')"
-                return $scan
-            }
-        }
-
-        if ($useGit) {
-            $scan.Mode = 'git-index'
-            $listing = & git -C $TreeRoot -c core.quotepath=off ls-files -z 2>$null | Out-String
-            if ($LASTEXITCODE -ne 0) {
-                $scan.Error = "git ls-files -z завершився з кодом $LASTEXITCODE"
-                return $scan
-            }
-            $trackedPaths = @($listing.Split([char]0) | Where-Object { $_.Length -gt 0 })
-            $scan.Violations = @(Get-BRAVOAgentFilePolicyViolation -RelativePath $trackedPaths)
-        } else {
-            $scan.Mode = 'filesystem'
-            try {
-                $scan.Violations = @(Get-BRAVOAgentFilePolicyViolation -RelativePath (Get-BRAVOAgentFilePolicyTreePath -Root $TreeRoot))
-            } catch {
-                $scan.Error = "не вдалося перелічити дерево: $($_.Exception.Message)"
-            }
-        }
-    } finally {
-        $ErrorActionPreference = $previousErrorAction
-    }
-    return $scan
-}
-
 # --- Чиста політика: заборонені форми ---
 $agentPolicyForbidden = @(
     '.claude', '.claude/settings.json', '.claude\settings.json', 'sub/.CLAUDE/x', 'a\b\.codex', '.codex/config.toml',
@@ -7395,8 +8021,8 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $agentFixtureClean 'my.claude'))
     [IO.File]::WriteAllText((Join-Path $agentFixtureClean 'my.claude\x'), "x`r`n", $agentUtf8NoBom)
 
-    $agentFixtureDirtyScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot $agentFixtureDirty
-    $agentFixtureCleanScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot $agentFixtureClean
+    $agentFixtureDirtyScan = Get-BRAVOAgentFileScan -TreeRoot $agentFixtureDirty
+    $agentFixtureCleanScan = Get-BRAVOAgentFileScan -TreeRoot $agentFixtureClean
 } finally {
     if (-not [string]::IsNullOrEmpty($agentFixtureDirty)) { Remove-Item -LiteralPath $agentFixtureDirty -Recurse -Force -ErrorAction SilentlyContinue }
     if (-not [string]::IsNullOrEmpty($agentFixtureClean)) { Remove-Item -LiteralPath $agentFixtureClean -Recurse -Force -ErrorAction SilentlyContinue }
@@ -7442,8 +8068,8 @@ try {
     [void][IO.Directory]::CreateDirectory((Join-Path $agentNoGitProbeRoot 'clean\.git'))
     [void][IO.Directory]::CreateDirectory((Join-Path $agentNoGitProbeRoot 'dirty\.git'))
     [void][IO.Directory]::CreateDirectory((Join-Path $agentNoGitProbeRoot 'dirty\.claude'))
-    $agentNoGitCleanScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot (Join-Path $agentNoGitProbeRoot 'clean') -GitCommandName $agentNoGitBogus
-    $agentNoGitDirtyScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot (Join-Path $agentNoGitProbeRoot 'dirty') -GitCommandName $agentNoGitBogus
+    $agentNoGitCleanScan = Get-BRAVOAgentFileScan -TreeRoot (Join-Path $agentNoGitProbeRoot 'clean') -GitCommandName $agentNoGitBogus
+    $agentNoGitDirtyScan = Get-BRAVOAgentFileScan -TreeRoot (Join-Path $agentNoGitProbeRoot 'dirty') -GitCommandName $agentNoGitBogus
 } finally {
     if (-not [string]::IsNullOrEmpty($agentNoGitProbeRoot)) { Remove-Item -LiteralPath $agentNoGitProbeRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -7483,15 +8109,15 @@ try {
         }
         if ($agentGitReady) {
             # Ігнорований untracked .claude\ є, але в індексі його немає.
-            $agentGitUntrackedScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot $agentGitFixture
+            $agentGitUntrackedScan = Get-BRAVOAgentFileScan -TreeRoot $agentGitFixture
             # Підкаталог репозиторію не є верхом work tree -> режим файлової системи.
-            $agentGitSubdirScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot (Join-Path $agentGitFixture 'sub')
+            $agentGitSubdirScan = Get-BRAVOAgentFileScan -TreeRoot (Join-Path $agentGitFixture 'sub')
             [IO.File]::WriteAllText((Join-Path $agentGitFixture 'CLAUDE.md'), "x`r`n", $agentUtf8NoBomGit)
             $null = & git -C $agentGitFixture add -f CLAUDE.md 2>&1
             $agentGitReady = ($LASTEXITCODE -eq 0)
         }
         if ($agentGitReady) {
-            $agentGitTrackedScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot $agentGitFixture
+            $agentGitTrackedScan = Get-BRAVOAgentFileScan -TreeRoot $agentGitFixture
         } else {
             $agentGitLimitation = 'git недоступний або не може створити тимчасовий репозиторій'
         }
@@ -7580,8 +8206,40 @@ Test-BRAVOCondition `
     -EnvironmentLimitation $agentBuilderLimitation `
     -Failure "ci\New-BRAVOReleaseArtifact.ps1 НЕ має спрацьовувати AGENT_FILES_IN_ARTIFACT на дереві без файлів агентів, а гейт мусить явно підтвердити проходження (рядок 'Гейт AGENT_FILES_IN_ARTIFACT (...)', ASCII-маркер 'AGENT_FILES_IN_ARTIFACT ('); вивід: $agentBuilderCleanOutput"
 
+# --- Ранній CI-крок ci\Test-BRAVOAgentFilePolicy.ps1 (AUD-12) ---
+# Той самий скан, що й нижче для реального дерева, але окремим процесом, як у
+# static-checks: порушення -> exit 1 з маркером AGENT_FILES_IN_TREE:, чисте
+# дерево -> exit 0 з підтвердженням 'AGENT_FILES_IN_TREE ('. Фікстури без git
+# (режим filesystem) з маркером кореня BRAVO_SELF_TEST.ps1.
+$agentGateRoots = @('', '')
+$agentGateOutputs = @('', '')
+$agentGateExits = @(-1, -1)
+try {
+    for ($agentGateIndex = 0; $agentGateIndex -lt 2; $agentGateIndex++) {
+        $agentGateRoots[$agentGateIndex] = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_AGENTGATE_{0}" -f [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $agentGateRoots[$agentGateIndex] 'docs\agents'))
+        [IO.File]::WriteAllText((Join-Path $agentGateRoots[$agentGateIndex] 'BRAVO_SELF_TEST.ps1'), "# marker`r`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $agentGateRoots[$agentGateIndex] 'docs\agents\issue-tracker.md'), "x`r`n", (New-Object Text.UTF8Encoding($false)))
+        if ($agentGateIndex -eq 0) { [IO.File]::WriteAllText((Join-Path $agentGateRoots[$agentGateIndex] 'docs\AGENTS.md'), "x`r`n", (New-Object Text.UTF8Encoding($false))) }
+        $agentGateOutputs[$agentGateIndex] = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'ci\Test-BRAVOAgentFilePolicy.ps1') -Root $agentGateRoots[$agentGateIndex] 2>&1 | Out-String
+        $agentGateExits[$agentGateIndex] = $LASTEXITCODE
+    }
+} finally {
+    foreach ($agentGateCleanup in $agentGateRoots) {
+        if (-not [string]::IsNullOrEmpty($agentGateCleanup)) { Remove-Item -LiteralPath $agentGateCleanup -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+Test-BRAVOCondition `
+    -Condition ($agentGateExits[0] -eq 1 -and $agentGateOutputs[0].Contains('AGENT_FILES_IN_TREE: docs\AGENTS.md') -and -not $agentGateOutputs[0].Contains('issue-tracker')) `
+    -Name 'Governance/NoAgentFilesInTree.EarlyCiStepRejectsAgentFile' `
+    -Failure "ci\Test-BRAVOAgentFilePolicy.ps1 мусить завершуватись кодом 1 з маркером 'AGENT_FILES_IN_TREE: docs\AGENTS.md' (і не позначати docs\agents\...); код $($agentGateExits[0]), вивід: $($agentGateOutputs[0])"
+Test-BRAVOCondition `
+    -Condition ($agentGateExits[1] -eq 0 -and $agentGateOutputs[1].Contains('AGENT_FILES_IN_TREE (0)')) `
+    -Name 'Governance/NoAgentFilesInTree.EarlyCiStepAcceptsCleanTree' `
+    -Failure "ci\Test-BRAVOAgentFilePolicy.ps1 на дереві без файлів агентів мусить завершуватись кодом 0 з підтвердженням 'AGENT_FILES_IN_TREE (0)'; код $($agentGateExits[1]), вивід: $($agentGateOutputs[1])"
+
 # --- Реальне дерево ---
-$agentRealScan = Get-BRAVOSelfTestAgentFileScan -TreeRoot $root
+$agentRealScan = Get-BRAVOAgentFileScan -TreeRoot $root
 $agentRealHit = @($agentRealScan.Violations)
 Test-BRAVOCondition `
     -Condition ($agentRealScan.Error -eq '' -and $agentRealHit.Count -eq 0) `
@@ -7590,6 +8248,249 @@ Test-BRAVOCondition `
         "порушення ($($agentRealHit.Count)): [" + [string]::Join(', ', @($agentRealHit | Select-Object -First 10)) + "] помилка перевірки: '$($agentRealScan.Error)'")
 
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Governance/NoAgentFilesInTree' } }
+if (Enter-BRAVOSelfTestSection -Name 'Governance/CommitAttribution') { try {
+
+# =====================================================================
+# AI-атрибуція в повідомленнях комітів (AUD-08)
+# =====================================================================
+# Гейт ci\Test-BRAVOCommitAttribution.ps1 (крок 'Commit attribution policy' у
+# static-checks) перевіряє коміти PR/push. Правила й визначення діапазону
+# екстрагуються з канонічного скрипта - жодної другої копії правил.
+$attributionScriptText = [IO.File]::ReadAllText((Join-Path $root 'ci\Test-BRAVOCommitAttribution.ps1'), [Text.Encoding]::UTF8)
+$attributionModule = New-BRAVOSelfTestRuntimeModule `
+    -SourceText $attributionScriptText `
+    -FunctionNames @('Get-BRAVOCommitAttributionViolation', 'Get-BRAVOCommitAttributionRange', 'Format-BRAVOGitErrorText')
+
+# --- Правила: заборонені форми й те, що забороненим НЕ є ---
+$attributionScenarios = @(
+    @{ Label = 'CleanMessage'; Message = "fix: звичайний коміт`n`nОпис зміни."; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'CoAuthoredByAiWithNoreply'; Message = "fix: x`n`nCo-Authored-By: Claude <noreply@anthropic.com>"; Author = 'dev@example.invalid'; Expect = @('CO_AUTHORED_BY_AI', 'AI_NOREPLY_ADDRESS') }
+    @{ Label = 'CoAuthoredByAiLowerCase'; Message = "fix: x`n`nco-authored-by: codex <bot@example.invalid>"; Author = 'dev@example.invalid'; Expect = @('CO_AUTHORED_BY_AI') }
+    @{ Label = 'CoAuthoredByHumanAllowed'; Message = "fix: x`n`nCo-Authored-By: Jane Doe <jane@example.invalid>"; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'CoAuthoredByHumanNamedLikeToolAllowed'; Message = "fix: x`n`nCo-Authored-By: Claude Martin <claude.martin@example.org>"; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'CoAuthoredByHumanAtAiCompanyAllowed'; Message = "fix: x`n`nCo-Authored-By: Jane Doe <jane@openai.com>"; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'CoAuthoredByAiWithCrLf'; Message = "fix: x`r`n`r`nCo-Authored-By: Claude <bot@example.invalid>`r`n"; Author = 'dev@example.invalid'; Expect = @('CO_AUTHORED_BY_AI') }
+    @{ Label = 'CoAuthoredByAiModelName';Message = "fix: x`n`nCo-Authored-By: Claude Opus 4.5 <bot@example.invalid>"; Author = 'dev@example.invalid'; Expect = @('CO_AUTHORED_BY_AI') }
+    @{ Label = 'CoAuthoredByAiGitHubBotAddress'; Message = "fix: x`n`nCo-Authored-By: Helper <175728472+Copilot@users.noreply.github.com>"; Author = 'dev@example.invalid'; Expect = @('CO_AUTHORED_BY_AI', 'AI_NOREPLY_ADDRESS') }
+    @{ Label = 'SessionTrailerAndLink'; Message = "fix: x`n`nClaude-Session: https://claude.ai/code/session_0000"; Author = 'dev@example.invalid'; Expect = @('SESSION_TRAILER', 'AI_SESSION_LINK') }
+    @{ Label = 'AiAssistedTrailer'; Message = "fix: x`n`nAI-assisted: yes"; Author = 'dev@example.invalid'; Expect = @('AI_ASSISTED_TRAILER') }
+    @{ Label = 'GeneratedFooter'; Message = "fix: x`n`nGenerated with [Claude Code](https://claude.com/claude-code)"; Author = 'dev@example.invalid'; Expect = @('GENERATED_BY_AI', 'AI_SESSION_LINK') }
+    @{ Label = 'ChatLink'; Message = "docs: x`n`nДив. https://chatgpt.com/c/0000"; Author = 'dev@example.invalid'; Expect = @('AI_SESSION_LINK') }
+    @{ Label = 'AiAuthorIdentity'; Message = 'fix: x'; Author = 'noreply@anthropic.com'; Expect = @('AI_AUTHOR_IDENTITY') }
+    @{ Label = 'AiAuthorOtherProviderIdentity'; Message = 'fix: x'; Author = 'noreply@openai.com'; Expect = @('AI_AUTHOR_IDENTITY') }
+    @{ Label = 'AiCommitterGitHubBotIdentity'; Message = 'fix: x'; Author = 'dev@example.invalid'; Committer = '175728472+Copilot@users.noreply.github.com'; Expect = @('AI_COMMITTER_IDENTITY') }
+    @{ Label = 'HumanAuthorAtAiCompanyAllowed'; Message = 'fix: x'; Author = 'jane@openai.com'; Expect = @() }
+    # Codex-рев'ю PR #531: QA-001 (футер з назвою продукту), QA-002 (адреса в прозі), SEC-001 (керівний символ в адресі).
+    @{ Label = 'GeneratedByGitHubCopilotFooter'; Message = "fix: x`n`nGenerated by GitHub Copilot"; Author = 'dev@example.invalid'; Expect = @('GENERATED_BY_AI') }
+    @{ Label = 'ServiceAddressInProseAllowed'; Message = 'docs: explain why noreply@anthropic.com is forbidden in attribution'; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'ServiceAddressInOtherTrailer'; Message = "fix: x`n`nSigned-off-by: Helper <noreply@openai.com>"; Author = 'dev@example.invalid'; Expect = @('AI_NOREPLY_ADDRESS') }
+    @{ Label = 'ControlCharacterInAuthorFailsClosed'; Message = 'fix: x'; Author = ('human' + [char]0x1f + '@example.invalid'); Expect = @('MALFORMED_AUTHOR_IDENTITY') }
+    @{ Label = 'RuleMentionedInProseAllowed'; Message = "ci: гейт забороняє трейлер Co-Authored-By: на AI-інструмент і футер Generated with"; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'GeneratedWithToolInProseAllowed'; Message = "docs: explain why Generated with Claude footers are forbidden"; Author = 'dev@example.invalid'; Expect = @() }
+    @{ Label = 'GeneratedFooterWithEmoji'; Message = "fix: x`n`n" + [char]::ConvertFromUtf32(0x1F916) + " Generated with Codex"; Author = 'dev@example.invalid'; Expect = @('GENERATED_BY_AI') }
+)
+foreach ($scenario in $attributionScenarios) {
+    $scenarioHits = @(& $attributionModule {
+        param($ScenarioMessage, $ScenarioAuthor, $ScenarioCommitter)
+        Get-BRAVOCommitAttributionViolation -Message $ScenarioMessage -AuthorEmail $ScenarioAuthor -CommitterEmail $ScenarioCommitter
+    } $scenario.Message $scenario.Author $(if ($scenario.ContainsKey('Committer')) { $scenario.Committer } else { 'dev@example.invalid' }))
+    $scenarioExpected = @($scenario.Expect)
+    $scenarioMatches = ($scenarioHits.Count -eq $scenarioExpected.Count) -and (@($scenarioExpected | Where-Object { $scenarioHits -notcontains $_ }).Count -eq 0)
+    Test-BRAVOCondition `
+        -Condition $scenarioMatches `
+        -Name "Governance/CommitAttribution.Rules[$($scenario.Label)]" `
+        -Failure "Get-BRAVOCommitAttributionViolation ($($scenario.Label)) має дати [$($scenarioExpected -join ', ')]; отримано [$($scenarioHits -join ', ')]"
+}
+
+# --- stderr git у повідомленні помилки ---
+$attributionGitError = [string](& $attributionModule {
+    Format-BRAVOGitErrorText -Text "fatal: a`r`n::error::b ##[warning]c %0A https://example.invalid/x"
+})
+Test-BRAVOCondition `
+    -Condition ($attributionGitError -ceq 'fatal: a : :error: :b ## [warning]c %250A <url>') `
+    -Name 'Governance/CommitAttribution.GitErrorTextSanitized' `
+    -Failure "stderr git мусить ставати одним рядком без команд workflow і посилань; отримано: $attributionGitError"
+
+# --- Діапазон із події GitHub ---
+$attributionEventDir = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_ATTRIBUTION_EVENT_{0}" -f [guid]::NewGuid().ToString('N'))
+$attributionRangeResults = @{}
+try {
+    [void][IO.Directory]::CreateDirectory($attributionEventDir)
+    $shaA = 'a' * 40
+    $shaB = 'b' * 40
+    $attributionPayloads = @(
+        @{ Label = 'PullRequest'; Event = 'pull_request'; Json = ('{{"pull_request":{{"base":{{"sha":"{0}"}},"head":{{"sha":"{1}"}}}}}}' -f $shaA, $shaB) }
+        @{ Label = 'PullRequestWithoutSha'; Event = 'pull_request'; Json = '{"pull_request":{"base":{},"head":{}}}' }
+        @{ Label = 'Push'; Event = 'push'; Json = ('{{"before":"{0}","after":"{1}"}}' -f $shaA, $shaB) }
+        @{ Label = 'PushNewBranch'; Event = 'push'; Json = ('{{"before":"{0}","after":"{1}"}}' -f ('0' * 40), $shaB) }
+        @{ Label = 'PushDeleteBranch'; Event = 'push'; Json = ('{{"before":"{0}","after":"{1}"}}' -f $shaA, ('0' * 40)) }
+        @{ Label = 'WorkflowDispatch'; Event = 'workflow_dispatch'; Json = '{}' }
+    )
+    foreach ($payload in $attributionPayloads) {
+        $payloadPath = Join-Path $attributionEventDir ($payload.Label + '.json')
+        [IO.File]::WriteAllText($payloadPath, $payload.Json, (New-Object Text.UTF8Encoding($false)))
+        $attributionRangeResults[$payload.Label] = & $attributionModule {
+            param($EventNameArg, $EventPathArg)
+            Get-BRAVOCommitAttributionRange -EventName $EventNameArg -EventPath $EventPathArg -RefName 'feature/x'
+        } $payload.Event $payloadPath
+    }
+    $attributionRangeResults['PushWithoutEventPath'] = & $attributionModule {
+        Get-BRAVOCommitAttributionRange -EventName 'push' -EventPath '' -RefName 'developer'
+    }
+} finally {
+    Remove-Item -LiteralPath $attributionEventDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+$rangeText = { param($Label) if ($attributionRangeResults.ContainsKey($Label)) { (@($attributionRangeResults[$Label].Range) -join ' ') + ' | error=' + $attributionRangeResults[$Label].Error } else { '<немає>' } }
+Test-BRAVOCondition `
+    -Condition ((@($attributionRangeResults['PullRequest'].Range) -join ' ') -eq ('a' * 40 + '..' + 'b' * 40) -and $attributionRangeResults['PullRequest'].Error -eq '') `
+    -Name 'Governance/CommitAttribution.RangePullRequestIsBaseToHead' `
+    -Failure "діапазон pull_request мусить бути base.sha..head.sha; отримано: $(& $rangeText 'PullRequest')"
+Test-BRAVOCondition `
+    -Condition ((@($attributionRangeResults['Push'].Range) -join ' ') -eq ('a' * 40 + '..' + 'b' * 40)) `
+    -Name 'Governance/CommitAttribution.RangePushIsBeforeToAfter' `
+    -Failure "діапазон push мусить бути before..after; отримано: $(& $rangeText 'Push')"
+Test-BRAVOCondition `
+    -Condition ((@($attributionRangeResults['PushNewBranch'].Range) -join ' ') -eq ('b' * 40 + ' --not --exclude=origin/feature/x --remotes=origin')) `
+    -Name 'Governance/CommitAttribution.RangeNewBranchExcludesOtherRemoteBranches' `
+    -Failure "push нової гілки мусить перевіряти коміти, яких немає в інших гілках origin; отримано: $(& $rangeText 'PushNewBranch')"
+Test-BRAVOCondition `
+    -Condition (@($attributionRangeResults['PushDeleteBranch'].Range).Count -eq 0 -and $attributionRangeResults['PushDeleteBranch'].Error -eq '' -and
+        @($attributionRangeResults['WorkflowDispatch'].Range).Count -eq 0 -and $attributionRangeResults['WorkflowDispatch'].Error -eq '') `
+    -Name 'Governance/CommitAttribution.RangeEmptyForDeleteAndDispatch' `
+    -Failure "видалення гілки й workflow_dispatch не несуть нових комітів; отримано: delete=$(& $rangeText 'PushDeleteBranch') dispatch=$(& $rangeText 'WorkflowDispatch')"
+Test-BRAVOCondition `
+    -Condition ($attributionRangeResults['PullRequestWithoutSha'].Error -ne '' -and $attributionRangeResults['PushWithoutEventPath'].Error -ne '') `
+    -Name 'Governance/CommitAttribution.RangeUnknownFailsClosed' `
+    -Failure "невизначений діапазон (payload без sha, подія без GITHUB_EVENT_PATH) мусить давати помилку, а не порожній діапазон; отримано: pr=$(& $rangeText 'PullRequestWithoutSha') push=$(& $rangeText 'PushWithoutEventPath')"
+
+# --- Наскрізно: тимчасовий репозиторій ---
+# Базова лінія тимчасового репозиторію передається через -Baseline (канонічної
+# у ньому немає). Без git перевірка позначається НЕДОСТУПНО.
+$attributionRepo = ''
+$attributionLimitation = ''
+$attributionDirtyOutput = ''; $attributionDirtyExit = -1
+$attributionCleanOutput = ''; $attributionCleanExit = -1
+$attributionMissingBaselineOutput = ''; $attributionMissingBaselineExit = -1
+$attributionDirtySha = ''
+$attributionCleanSha = ''
+$attributionReadFailOutput = ''; $attributionReadFailExit = -1
+$attributionIdentityOutput = ''; $attributionIdentityExit = -1
+$attributionBase = ''
+$attributionNewBranchShas = @()
+if (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -eq 0) {
+    $attributionLimitation = 'git відсутній на цьому хості (встановлений комплект без git)'
+} else {
+    $previousErrorActionAttribution = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $attributionRepo = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_ATTRIBUTION_REPO_{0}" -f [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($attributionRepo)
+        [IO.File]::WriteAllText((Join-Path $attributionRepo 'BRAVO_SELF_TEST.ps1'), "# marker`r`n", (New-Object Text.UTF8Encoding($false)))
+        $null = & git -C $attributionRepo -c init.defaultBranch=master init --quiet 2>&1
+        $attributionCommit = {
+            param($MessageText)
+            $messageFile = Join-Path $attributionRepo '.git\SELFTEST_MSG'
+            [IO.File]::WriteAllText($messageFile, $MessageText, (New-Object Text.UTF8Encoding($false)))
+            $null = & git -C $attributionRepo add -A 2>&1
+            $null = & git -C $attributionRepo -c user.email='selftest@bravo.local' -c user.name='BRAVO self-test' commit --allow-empty -F $messageFile --quiet 2>&1
+            (& git -C $attributionRepo rev-parse HEAD 2>&1 | Out-String).Trim()
+        }
+        $attributionBase = & $attributionCommit 'base'
+        $attributionCleanSha = & $attributionCommit "fix: clean`n`nCo-Authored-By: Jane Doe <jane@example.invalid>"
+        $attributionDirtySha = & $attributionCommit "fix: dirty`n`nCo-Authored-By: Claude <noreply@anthropic.com>"
+        if ($attributionBase -notmatch '^[0-9a-f]{40}$' -or $attributionDirtySha -notmatch '^[0-9a-f]{40}$') {
+            $attributionLimitation = 'git не може створити коміт у тимчасовому репозиторії'
+        } else {
+            $attributionScript = Join-Path $root 'ci\Test-BRAVOCommitAttribution.ps1'
+            $attributionDirtyOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionBase..HEAD" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionDirtyExit = $LASTEXITCODE
+            $attributionCleanOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionBase..$attributionCleanSha" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionCleanExit = $LASTEXITCODE
+            # Неіснуюча базова лінія -> fail closed, а не перевірка всієї історії.
+            $attributionMissingBaselineOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range 'HEAD' -Baseline ('c' * 40) 2>&1 | Out-String
+            $attributionMissingBaselineExit = $LASTEXITCODE
+            # Push нової гілки: діапазон мусить реально вибирати її коміти, а не
+            # виключати їх самою гілкою (Codex QA-001) - перевіряється git rev-list.
+            $null = & git -C $attributionRepo update-ref refs/remotes/origin/developer $attributionBase 2>&1
+            $null = & git -C $attributionRepo update-ref refs/remotes/origin/feature/x $attributionDirtySha 2>&1
+            $attributionNewBranchEvent = Join-Path $attributionRepo '.git\SELFTEST_EVENT.json'
+            [IO.File]::WriteAllText($attributionNewBranchEvent, ('{{"before":"{0}","after":"{1}"}}' -f ('0' * 40), $attributionDirtySha), (New-Object Text.UTF8Encoding($false)))
+            $attributionNewBranchRange = & $attributionModule {
+                param($EventPathArg)
+                Get-BRAVOCommitAttributionRange -EventName 'push' -EventPath $EventPathArg -RefName 'feature/x'
+            } $attributionNewBranchEvent
+            $attributionNewBranchShas = @(& git -C $attributionRepo rev-list @($attributionNewBranchRange.Range) 2>&1 | ForEach-Object { ([string]$_).Trim() })
+            # git show падає (rev-list - ні): значення конфігурації потрапляє в stderr.
+            $null = & git -C $attributionRepo config log.date '::warning::injected' 2>&1
+            $attributionReadFailOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionBase..$attributionCleanSha" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionReadFailExit = $LASTEXITCODE
+            $null = & git -C $attributionRepo config --unset log.date 2>&1
+            # Керівний символ в адресі автора не зсуває поля: комітер читається своїм (SEC-001).
+            $previousAuthorEmail = $env:GIT_AUTHOR_EMAIL
+            $previousCommitterEmail = $env:GIT_COMMITTER_EMAIL
+            try {
+                $env:GIT_AUTHOR_EMAIL = 'human' + [char]0x1f + '@example.invalid'
+                $env:GIT_COMMITTER_EMAIL = 'noreply@openai.com'
+                $attributionIdentitySha = & $attributionCommit 'fix: identity'
+            } finally {
+                $env:GIT_AUTHOR_EMAIL = $previousAuthorEmail
+                $env:GIT_COMMITTER_EMAIL = $previousCommitterEmail
+            }
+            $attributionIdentityOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionDirtySha..$attributionIdentitySha" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionIdentityExit = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $previousErrorActionAttribution
+        if (-not [string]::IsNullOrEmpty($attributionRepo)) { Remove-Item -LiteralPath $attributionRepo -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+Test-BRAVOCondition `
+    -Condition ($attributionDirtyExit -eq 1 -and $attributionDirtySha.Length -eq 40 -and $attributionDirtyOutput.Contains('COMMIT_ATTRIBUTION_FORBIDDEN: ' + $attributionDirtySha.Substring(0, 12)) -and $attributionDirtyOutput.Contains('CO_AUTHORED_BY_AI')) `
+    -Name 'Governance/CommitAttribution.GateRejectsAttributedCommit' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "гейт мусить завершуватись кодом 1 з маркером COMMIT_ATTRIBUTION_FORBIDDEN і SHA коміту з AI-трейлером; код $attributionDirtyExit, вивід: $attributionDirtyOutput"
+Test-BRAVOCondition `
+    -Condition ($attributionCleanExit -eq 0 -and $attributionCleanOutput.Contains('COMMIT_ATTRIBUTION (1)')) `
+    -Name 'Governance/CommitAttribution.GateAcceptsCleanRangeAndExcludesBaseline' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "діапазон із одним чистим комітом (базова лінія виключена) мусить проходити з 'COMMIT_ATTRIBUTION (1)'; код $attributionCleanExit, вивід: $attributionCleanOutput"
+Test-BRAVOCondition `
+    -Condition ($attributionMissingBaselineExit -eq 1 -and $attributionMissingBaselineOutput.Contains('COMMIT_ATTRIBUTION_RANGE_UNKNOWN')) `
+    -Name 'Governance/CommitAttribution.GateFailsClosedWithoutBaseline' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "без базового коміту в історії гейт мусить падати з COMMIT_ATTRIBUTION_RANGE_UNKNOWN; код $attributionMissingBaselineExit, вивід: $attributionMissingBaselineOutput"
+Test-BRAVOCondition `
+    -Condition ($attributionDirtySha.Length -eq 40 -and ($attributionNewBranchShas -contains $attributionDirtySha) -and ($attributionNewBranchShas -contains $attributionCleanSha) -and
+        -not ($attributionNewBranchShas -contains $attributionBase)) `
+    -Name 'Governance/CommitAttribution.NewBranchRangeSelectsItsOwnCommits' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "push нової гілки (origin/feature/x уже у fetch) мусить вибирати її власні коміти й не вибирати коміти origin/developer; git rev-list повернув: [$($attributionNewBranchShas -join ', ')]"
+
+Test-BRAVOCondition `
+    -Condition ($attributionReadFailExit -eq 1 -and $attributionReadFailOutput.Contains('COMMIT_ATTRIBUTION_READ_FAILED') -and
+        $attributionReadFailOutput.Contains('unknown date format') -and -not $attributionReadFailOutput.Contains('::warning::')) `
+    -Name 'Governance/CommitAttribution.GateReportsSanitizedGitStderrOnReadFailure' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "збій git show мусить давати код 1, COMMIT_ATTRIBUTION_READ_FAILED і знешкоджений stderr git; код $attributionReadFailExit, вивід: $attributionReadFailOutput"
+Test-BRAVOCondition `
+    -Condition ($attributionIdentityExit -eq 1 -and $attributionIdentityOutput.Contains('[MALFORMED_AUTHOR_IDENTITY, AI_COMMITTER_IDENTITY]')) `
+    -Name 'Governance/CommitAttribution.GateKeepsFieldsApartWithControlCharacter' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "керівний символ в адресі автора не мусить зсувати поля коміту; код $attributionIdentityExit, вивід: $attributionIdentityOutput"
+
+# --- Кроки в ci.yml: обидва ранні гейти до парсера, у static-checks ---
+$attributionWorkflow = [IO.File]::ReadAllText((Join-Path $root '.github\workflows\ci.yml'), [Text.Encoding]::UTF8)
+$attributionAgentStep = $attributionWorkflow.IndexOf('run: .\ci\Test-BRAVOAgentFilePolicy.ps1')
+$attributionCommitStep = $attributionWorkflow.IndexOf('run: .\ci\Test-BRAVOCommitAttribution.ps1')
+$attributionParserStep = $attributionWorkflow.IndexOf('- name: PowerShell parser')
+$attributionStaticJob = $attributionWorkflow.IndexOf('static-checks:')
+Test-BRAVOCondition `
+    -Condition ($attributionStaticJob -ge 0 -and $attributionAgentStep -gt $attributionStaticJob -and $attributionCommitStep -gt $attributionStaticJob -and
+        $attributionParserStep -gt $attributionAgentStep -and $attributionParserStep -gt $attributionCommitStep) `
+    -Name 'Governance/CommitAttribution.EarlyGatesWiredIntoStaticChecks' `
+    -Failure "ci.yml: кроки 'Agent files policy' (ci\Test-BRAVOAgentFilePolicy.ps1) і 'Commit attribution policy' (ci\Test-BRAVOCommitAttribution.ps1) мусять бути в static-checks до парсера; позиції: static-checks=$attributionStaticJob agent=$attributionAgentStep commit=$attributionCommitStep parser=$attributionParserStep"
+
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Governance/CommitAttribution' } }
 
 if (Enter-BRAVOSelfTestSection -Name 'StaticAnalysis/SiteIdentifierGuard') { try {
 

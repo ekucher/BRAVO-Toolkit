@@ -33,9 +33,11 @@ param(
 # тому SHA-256 файлів збігаються з RUNTIME_MANIFEST.json / TOOLS_MANIFEST.json.
 #
 # Скрипт сам перевіряє розпакований комплект (обидва integrity-манифести
-# та BRAVO_RUNTIME_GUARD.ps1) і залишає staging-каталог для подальшого
-# повного self-test (його запускає release-artifact workflow окремим кроком,
-# щоб падіння self-test було видно як окремий крок CI).
+# та BRAVO_RUNTIME_GUARD.ps1) і залишає staging-каталог для release-manifest,
+# ручного огляду й self-test. Повний self-test release-artifact workflow
+# запускає окремими кроками двічі (OD-36, #556): на checkout того самого
+# коміта (сценарії, яким потрібен .git) і в цьому staging без .git (розкладка,
+# яку отримує оператор; дефекти на кшталт #575 видно лише там).
 #
 # Повний self-test НЕ запускається тут навмисно: локальний виклик цього
 # скрипта має бути швидким способом зібрати той самий артефакт вручну.
@@ -197,12 +199,12 @@ Write-Host 'Гейт AGENT_FILES_IN_ARTIFACT (AI-агенти): у staged-ком
 
 Push-Location $stagingDir
 try {
-    & .\ci\Update-BRAVOToolsManifest.ps1
+    & .\ci\Update-BRAVOToolsManifest.ps1 -FailOnDrift
     if ($LASTEXITCODE -ne 0) { throw "TOOLS_MANIFEST.json не відповідає комплекту в артефакті (код $LASTEXITCODE)." }
 
     # Staging — не git-робоче дерево (каталог у .gitignore або поза репозиторієм),
     # а кінці рядків у ньому вже канонічні з git archive, тож EOL-перевірку пропускаємо.
-    & .\ci\Update-BRAVORuntimeManifest.ps1 -SkipEolCheck
+    & .\ci\Update-BRAVORuntimeManifest.ps1 -SkipEolCheck -FailOnDrift
     if ($LASTEXITCODE -ne 0) { throw "RUNTIME_MANIFEST.json не відповідає комплекту в артефакті (код $LASTEXITCODE)." }
 
     & .\BRAVO_RUNTIME_GUARD.ps1
@@ -317,5 +319,5 @@ Write-Host ("  Провенанс:     sourceCommit={0}; buildId={1}" -f $source
 Write-Host ("  Zip:           {0} ({1:N0} байт)" -f $zipPath, $zipItem.Length)
 Write-Host ("  SHA-256:       {0}" -f $zipHash)
 Write-Host ("  Manifest:      {0} (файлів: {1})" -f $manifestPath, $fileEntries.Count)
-Write-Host ("  Staging:       {0} (для повного self-test)" -f $stagingDir)
+Write-Host ("  Staging:       {0}" -f $stagingDir)
 exit 0

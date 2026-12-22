@@ -1090,8 +1090,18 @@ if ($script:SlackMode -ne "none") {
     }
     if (-not $notificationConfigurationValid) {
         $credentialDetails = if ($NotificationCredentialError) { ": $NotificationCredentialError" } else { "" }
-        Write-Host "ПОМИЛКА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails" -ForegroundColor Red
-        Complete-BRAVOMaintenanceEarlyExit -ExitCode 31 -Reason 'NotificationWebhookMissing'
+        if ($RecoverServices) {
+            # #314: підняти впалу службу важливіше за сповіщення про це.
+            # Профіль працює і без webhook; налаштований канал (наприклад,
+            # ALERTS без GENERAL) далі отримує сповіщення. Кожна недоставка —
+            # ERROR у журналі прогону, а коли lock тримає BRAVO_ARCHIV —
+            # WARNING у RECOVER_PAUSE.log
+            # (Send-BRAVOMaintenanceServiceRecoveryNotification).
+            Write-Host "УВАГА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails. Відновлення служб триває; сповіщення в канал без webhook не надсилаються." -ForegroundColor Yellow
+        } else {
+            Write-Host "ПОМИЛКА: Для каналу $NotificationProviderDisplayName не знайдено коректний HTTPS webhook у Credential Manager$credentialDetails" -ForegroundColor Red
+            Complete-BRAVOMaintenanceEarlyExit -ExitCode 31 -Reason 'NotificationWebhookMissing'
+        }
     }
 }
 
@@ -8288,6 +8298,10 @@ function Remove-OldRestoreArchives {
     # (захисно, ПІСЛЯ діагностики цілісності вище, але ДО першого
     # Select-Object -First/-Skip $KeepCount: від'ємне значення дає ERROR, а не
     # ParameterBinding exception) retention пропускається цілком.
+    # #484/#494: guard НЕ переносити перед перевірками SHA512/7z t:
+    # ArchivesKeepCount = 0 проходить preflight (відхиляє лише < 0) і схему
+    # Configurator, а ранній return без сканування лишав би Outcome,
+    # criticalErrorOccurred і restoreIntegrityFailed невиставленими (втрата exit 41).
     if ($KeepCount -lt 1) {
         Write-Log "ArchivesKeepCount = $KeepCount (< 1): retention архівів реставрації ПРОПУЩЕНО, щоб не видалити всі точки відновлення. Вкажіть значення не менше 1." -Level "ERROR"
         return

@@ -443,6 +443,82 @@
         -Name 'Operations/RequestTimeout408RetriesInsteadOfDeadLetter' `
         -Failure "HTTP 408 має піти в звичайний retry-Outbox\ (знайдено $($outboxAfter408.Count), очікувалось 1), а НЕ в DeadLetter\ (знайдено $($deadLetterAfter408.Count), очікувалось 0)"
 
+    # 403/404/405/407 при дренажі описують адресу, проксі чи доступ, а не
+    # вміст події: черга має лишитися в outbox, а дренаж -- зупинитися після
+    # першої спроби, як при 503. 400 лишається відхиленням події (dead-letter).
+    # Журнал називає код і підказує перевірити адресу чи проксі, а не пише
+    # про недоступний API; ключ і облікові дані з ApiBaseUrl туди не йдуть.
+    # 503 -- контроль: код є, підказки про адресу немає.
+    $endpointCredentialBaseUrl = 'https://opsuser:OpsUrlSecret@ops.example.invalid'
+    foreach ($endpointStatus in @(403, 404, 405, 407, 503)) {
+        $endpointErrorDir = Join-Path $opsSelfTestRoot "EndpointError$endpointStatus"
+        Set-BRAVOOpsSelfTestStateDirectory -Directory $endpointErrorDir
+        $global:BRAVOOpsSelfTestHttpQueue.Clear()
+        $global:BRAVOOpsSelfTestHttpCalls.Clear()
+        foreach ($endpointSeedIndex in 1..3) {
+            Enqueue-BRAVOOpsSelfTestHttpError -StatusCode $endpointStatus
+            & $opsSelfTestModule {
+                param($n)
+                Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId "endpoint-$n" `
+                    -OccurredAtUtc ((Get-Date).ToUniversalTime().ToString('o')) -SchemaVersion 1 `
+                    -ApiPath '/api/v1/events' `
+                    -RequestBody @{ category = 'backup'; severity = 'CRITICAL'; payload = @{ message = "seed$n" } } `
+                    -AttemptCount 0
+            } $endpointSeedIndex
+        }
+        $endpointLogPath = Start-BRAVOOpsSelfTestLogCapture
+        $endpointOutcome = Invoke-BRAVOOperationsOutboxDrain -ApiBaseUrl $endpointCredentialBaseUrl -ApiKey 'test-api-key' `
+            -CredentialTargets $opsCredentialTargets -TimeoutSeconds 5
+        $endpointOutbox = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        $endpointDeadLetter = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox\DeadLetter') -Filter '*.json' -File -ErrorAction SilentlyContinue)
+        Test-BRAVOCondition -Condition (
+            [string]$endpointOutcome -eq 'transient' -and
+            $endpointOutbox.Count -eq 3 -and $endpointDeadLetter.Count -eq 0 -and
+            $global:BRAVOOpsSelfTestHttpCalls.Count -eq 1
+        ) -Name "Operations/EndpointError${endpointStatus}KeepsQueueInOutbox" `
+          -Failure "HTTP $endpointStatus -- помилка адреси/проксі/доступу: черга лишається в outbox, дренаж зупиняється після першої спроби; outcome=$endpointOutcome outbox=$($endpointOutbox.Count) deadLetter=$($endpointDeadLetter.Count) http=$($global:BRAVOOpsSelfTestHttpCalls.Count)"
+        $endpointLogMessages = @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $endpointLogPath)
+        $endpointLogText = $endpointLogMessages -join "`n"
+        Test-BRAVOCondition -Condition (
+            $endpointLogMessages.Count -eq 1 -and
+            $endpointLogText.Contains("HTTP $endpointStatus") -and
+            $endpointLogText.Contains('ApiBaseUrl') -eq ($endpointStatus -ne 503) -and
+            $endpointLogText.Contains('недоступний') -eq ($endpointStatus -eq 503) -and
+            -not $endpointLogText.Contains('test-api-key') -and
+            -not $endpointLogText.Contains('OpsUrlSecret')
+        ) -Name "Operations/EndpointError${endpointStatus}LogNamesStatus" `
+          -Failure "WARNING дренажу має містити HTTP $endpointStatus, підказку про ApiBaseUrl/проксі лише для 403/404/405/407 і жодних секретів; журнал: $endpointLogText"
+    }
+
+    # Файл outbox, який зараз не читається (тримає інший процес), -- не
+    # пошкоджений: він лишається, лічильник втрат не росте, решта читається.
+    $lockedReadDir = Join-Path $opsSelfTestRoot 'LockedRead'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $lockedReadDir
+    foreach ($lockedSeedIndex in 1..2) {
+        & $opsSelfTestModule {
+            param($n)
+            Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId "locked-$n" `
+                -OccurredAtUtc ((Get-Date).ToUniversalTime().ToString('o')) -SchemaVersion 1 `
+                -ApiPath '/api/v1/events' `
+                -RequestBody @{ category = 'backup'; severity = 'SUCCESS'; payload = @{ message = "seed$n" } } `
+                -AttemptCount 0
+        } $lockedSeedIndex
+    }
+    $lockedReadPath = Join-Path $lockedReadDir 'Outbox\locked-1.json'
+    $lockedReadHandle = [IO.File]::Open($lockedReadPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        $lockedReadItems = @(& $opsSelfTestModule { Get-BRAVOOperationsOutboxItems })
+    } finally {
+        $lockedReadHandle.Dispose()
+    }
+    $lockedReadLoss = Get-BRAVOOperationsOutboxLossSummary
+    Test-BRAVOCondition -Condition (
+        $lockedReadItems.Count -eq 1 -and
+        [IO.File]::Exists($lockedReadPath) -and
+        $lockedReadLoss.LostEventCount -eq 0
+    ) -Name 'Operations/UnreadableOutboxFileIsKeptAndNotCountedAsLost' `
+      -Failure "outbox-файл, зайнятий іншим процесом, не має видалятися чи рахуватися втраченим; прочитано=$($lockedReadItems.Count) існує=$([IO.File]::Exists($lockedReadPath)) втрачено=$($lockedReadLoss.LostEventCount)"
+
     # =====================================================================
     # ДРЕНАЖ: зупинка після ПЕРШОГО transient збою.
     #
@@ -1190,6 +1266,26 @@
             return [string]$_.Exception.Message
         }
     }
+
+    # #574: довжина тимчасового імені атомарного запису не залежить від
+    # довжини цільового імені -- інакше на хості без LongPathsEnabled запис
+    # падає на MAX_PATH раніше, ніж сама ціль (тести (a)-(e) нижче).
+    $atomicSiblingPaths = @(& $opsSelfTestModule {
+        param($Directory)
+        foreach ($siblingExtension in @('tmp', 'bak')) {
+            Get-BRAVOOperationsAtomicSiblingPath -Directory $Directory -Extension $siblingExtension
+        }
+    } $opsSelfTestRoot)
+    $atomicWriterText = [string](& $opsSelfTestModule { ${function:Write-BRAVOOperationsAtomicJsonFile} })
+    Test-BRAVOCondition -Condition (
+        $atomicSiblingPaths.Count -eq 2 -and
+        @($atomicSiblingPaths | Where-Object {
+            (Split-Path -Path $_ -Leaf).Length -le 37 -and (Split-Path -Path $_ -Leaf) -notlike '*.json'
+        }).Count -eq 2 -and
+        ([regex]::Matches($atomicWriterText, 'Get-BRAVOOperationsAtomicSiblingPath')).Count -eq 2 -and
+        $atomicWriterText -notmatch 'Split-Path -Path \$Path -Leaf'
+    ) -Name 'Operations/AtomicWriteTemporaryNameIndependentOfTargetLength' `
+      -Failure "#574: тимчасове ім'я атомарного запису має бути коротким (до 37 символів) і не містити імені цілі; отримано: $($atomicSiblingPaths -join ', ')"
 
     # (a) Той самий outbox-файл без EventId двічі (ручне повернення).
     $dlRepeatDir = Join-Path $opsSelfTestRoot 'DeadLetterRepeatName'

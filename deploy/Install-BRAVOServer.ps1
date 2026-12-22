@@ -571,7 +571,10 @@ if (-not $isElevated) {
 }
 Write-Ok 'запущено з піднятими правами'
 
-if ($PSVersionTable.PSVersion.Major -lt 5) {
+# Саме 5.1, а не Major 5: PowerShell 5.0 runtime класифікує як Unsupported
+# (Get-BRAVOOSSupportTier), тож інсталяція пройшла б, а кожне завдання
+# завершувалось би кодом 30.
+if ([version]$PSVersionTable.PSVersion -lt [version]'5.1') {
     throw ('Потрібен Windows PowerShell 5.1 (знайдено ' + $PSVersionTable.PSVersion.ToString() + ').')
 }
 Write-Ok ('PowerShell ' + $PSVersionTable.PSVersion.ToString())
@@ -866,11 +869,15 @@ $needBytes = [long]($stagedBytes * 1.2)
 $targetQualifier = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($RuntimeRoot))
 $freeBytes = $null
 if ($targetQualifier -match '^[A-Za-z]:') {
+    # DriveInfo, а не Get-PSDrive: для диска без даних про місце Free дорівнює
+    # $null, а [long]$null — це 0, тобто хибне «Недостатньо місця» на
+    # порожньому диску. DriveInfo невідоме значення повідомляє винятком.
     try {
-        $drive = Get-PSDrive -Name ($targetQualifier.Substring(0, 1)) -ErrorAction Stop
-        $freeBytes = [long]$drive.Free
+        $freeBytes = [long](New-Object System.IO.DriveInfo($targetQualifier.Substring(0, 1))).AvailableFreeSpace
     } catch {
-        Write-Warn2 ('не вдалося визначити вільне місце на ' + $targetQualifier + ': ' + $_.Exception.Message)
+        $freeBytes = $null
+        Write-Warn2 ('не вдалося визначити вільне місце на ' + $targetQualifier + ': ' + $_.Exception.Message +
+            '. Перевірку пропущено; переконайтеся, що місця вистачає.')
     }
 } else {
     Write-Warn2 ('цільовий шлях не на локальному томі з літерою (' + $targetQualifier +

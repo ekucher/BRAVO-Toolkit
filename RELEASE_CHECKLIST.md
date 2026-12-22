@@ -32,7 +32,9 @@
 - [ ] `README.md`/`SECURITY.md` оновлені, якщо змінилась поведінка,
       конфігурація, модель безпеки чи підтримувані версії ОС.
 - [ ] `BRAVO_SELF_TEST.ps1` пройдено повністю на Windows PowerShell 5.1
-      (`SELF-TEST PASSED`, без жодного `[FAIL]`).
+      (`SELF-TEST PASSED`, без жодного `[FAIL]`, 0 рядків `[НЕДОСТУПНО]` і 0
+      перерваних секцій; дві останні умови перевіряються вручну за логом:
+      `SELF-TEST PASSED` і код 0 друкуються й з `[НЕДОСТУПНО]`).
 - [ ] `BRAVO_DRY_RUN.ps1 -TestAccess` пройдено під production task account
       (`SYSTEM`): source enumerate/metadata read, VSS capability та real
       create/write/read/delete probes для RuntimeRoot\LOGS, SystemLogRoot,
@@ -42,6 +44,17 @@
       overwrite попереднього valid generation.
 - [ ] Restore drill виконано з explicit `-GenerationId`; MODEL/BLOG/
       BRAVOEXCH взяті з одного `COMPLETE` manifest, а не independently newest.
+- [ ] Приймання T1–T5 (`RELEASE_POLICY.md` §9.5) виконано на **фінальному
+      zip з DRAFT Release після тега, до публікації**, на Windows Server 2022
+      + PS 5.1 і на окремому Windows 11 + PS 5.1 (повний T1–T5 на обох).
+      T2 — реальне оновлення шляхом лінії релізу (`deploy\Update-BRAVOServer.ps1`
+      для developer/5.3 — з винятком, поки відкриті P0 за MD-10; ручна
+      процедура runbook для master/5.2.x), а не лише `-PreflightOnly`. Кожен
+      статус, відмінний від `PASS`, закрито винятком (`RELEASE_POLICY.md`
+      §9.6). Інструмент цього не перевіряє — звірте вручну.
+- [ ] Evidence-документ `docs/BRAVO_<ver>_ACCEPTANCE_EVIDENCE_<date>.md`
+      (`RELEASE_POLICY.md` §9.7) закомічено, у ньому SHA-256 zip і `sourceCommit`; release
+      notes посилаються на нього.
 - [ ] Кожен новий self-test підтверджено регресійно: тимчасово зламати
       відповідну логіку, переконатися що самотест червоніє саме на новому
       тесті, відновити, переконатися що знову зелено. (Практика цієї
@@ -49,12 +62,11 @@
       вручну.)
 - [ ] GitHub Actions CI (`.github/workflows/ci.yml`) зелений на коміті
       релізу — перевірте вкладку Actions перед тегуванням. Цей пункт —
-      обов'язкова ручна звірка, а не формальність: за live-перевіркою
-      через GitHub REST API 2026-09-30 `master` захищено шістьма
-      required checks, а `developer` **не захищено взагалі** — merge у
-      `developer` з червоним CI технічно нічим не заблоковано. Перед
-      рішенням стан перечитати заново; бажана політика, live-стан і
-      дія власника — `RELEASE_POLICY.md`, розділи 13.3 і 13.4.
+      обов'язкова ручна звірка: required checks (live 2026-12-22 — ті
+      самі шість на `master` і `developer`) блокують merge PR, але не
+      створення тега і не охоплюють push-прогін на коміті релізу. Перед
+      рішенням стан захисту перечитати заново; бажана політика й
+      live-стан — `RELEASE_POLICY.md`, розділи 13.3 і 13.4.
 - [ ] `RUNTIME_MANIFEST.json` перегенеровано **після останньої зміни
       коду**: `ci\Update-BRAVORuntimeManifest.ps1 -Apply`. Без цього
       свіжо розгорнутий комплект заблокує сам себе на першому ж запуску
@@ -122,13 +134,12 @@ stdin, чи будь-яку іншу поведінку, що впливає н�
 - CI (аудит AUD-001) — тепер існує: `.github/workflows/ci.yml`
   (`windows-latest`, парсинг, BOM, JSON, `PSScriptAnalyzer`, повний
   `BRAVO_SELF_TEST.ps1`, `gitleaks`), запускається на кожен push/PR.
-  Branch protection (перевірено через GitHub REST API 2026-09-30,
-  мусить бути перечитано перед рішенням): `master` — protected, шість
-  required checks з канону `RELEASE_POLICY.md` §13.3; його `strict`,
-  `enforce_admins`, вимогу PR і заборону force push/видалення токеном
-  без admin-прав не перевірено (HTTP 403). `developer` — **не
-  protected** (ні правила, ні ruleset); бажана політика і процедура
-  власника — `RELEASE_POLICY.md` §13.4 (OWNER ACTION REQUIRED).
+  Branch protection (перевірено через GitHub REST API 2026-12-22,
+  мусить бути перечитано перед рішенням): `master` і `developer` —
+  protected, шість required checks з канону `RELEASE_POLICY.md` §13.3,
+  `strict`, `enforce_admins`, вимога PR, заборона force push і видалення.
+  Захист не налаштовувати повторно: розбіжності з бажаною політикою —
+  рішення власника, `RELEASE_POLICY.md` §13.4.
 - Tools hashes (`TOOLS_INTEGRITY.json`) — TOFU, не еталонний release
   manifest; оновлюються самі при першому запуску на кожному сервері, а
   не публікуються разом з релізом (аудит P0.2).
@@ -141,11 +152,15 @@ stdin, чи будь-яку іншу поведінку, що впливає н�
   на push тега `v*` збирає через `ci/New-BRAVOReleaseArtifact.ps1`
   `BRAVO-Toolkit-X.Y.Z.zip`, `.zip.sha256` і `release-manifest.json` та
   прикріплює їх до DRAFT Release лише після integrity-маніфестів,
-  `BRAVO_RUNTIME_GUARD.ps1` і повного `BRAVO_SELF_TEST.ps1` (деталі —
+  `BRAVO_RUNTIME_GUARD.ps1` і повного `BRAVO_SELF_TEST.ps1`, який проходить
+  двічі (OD-36): на checkout того самого коміта (потрібен `.git`) і в
+  розпакованому комплекті без `.git` (розкладка оператора) (деталі —
   `BRAVO_SETUP.md`). Архів і маніфест не підписані (див. пункт вище).
-- Перевірка clean installation / update installation / rollback на
-  реальному сервері перед релізом — не формалізована як обов'язковий
-  крок; `BRAVO_SETUP.ps1 -ValidateOnly` і `BRAVO_DRY_RUN.ps1` дають
+- Перевірка update installation / rollback на реальному сервері перед
+  stable- і hotfix-релізом формалізована як ручний крок T2 у
+  `RELEASE_POLICY.md` §9.5 (розділ 1 цього чек-листа); інструмент її не
+  перевіряє. Clean installation як окремий обов'язковий крок не
+  формалізована; `BRAVO_SETUP.ps1 -ValidateOnly` і `BRAVO_DRY_RUN.ps1` дають
   часткову впевненість, але не замінюють реальний прогін.
 - Restore drill (`BRAVO_RESTORE_TEST.ps1`, аудит AUD-004/P0.4) — існує
   (розділ 6.1 README.md) і з 5.3.0 входить до типового набору завдань

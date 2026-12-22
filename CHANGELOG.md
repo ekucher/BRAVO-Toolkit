@@ -2,6 +2,90 @@
 
 ## Не випущено (developer)
 
+- **CI: гейти `TOOLS_MANIFEST.json` і `RUNTIME_MANIFEST.json` не падали за розбіжності.** Скрипти маніфестів без `-Apply` завжди завершувались кодом 0. Новий ключ `-FailOnDrift` повертає код 2; його використовують `ci.yml` і `ci/New-BRAVOReleaseArtifact.ps1`. Без ключа поведінка та сама. У `ci.yml` невдала перевірка додає анотацію `::error::` із назвою маніфесту й кодом. Self-test: `ReleasePolicy/ManifestDriftExitCode[*]`, `ReleasePolicy/ManifestGatesFailOnDrift`.
+- **Fix: `Documentation/InlineReferencesResolve` завжди падала в комплекті без `.git` (#575).** Self-test створює `LOGS\HELPERS` ще до цієї перевірки, а гілка без git вважала `LOGS` каталогом комплекту, тож згадка runtime-шляху в README давала хибний FAIL, і `deploy/Install-BRAVOServer.ps1` зупинявся на кроці self-test. Перелік файлів без git тепер пропускає runtime-каталоги кореня з `.gitignore`, як це робить `git ls-files`.
+- **CI: у `release-artifact.yml` право запису має лише окрема задача прикріплення до Release.** Складання й self-test працюють із `contents: read`; паралельні прогони одного тега не перетинаються.
+- **CI: `release-artifact.yml` запускає повний `BRAVO_SELF_TEST.ps1` у двох розкладках (OD-36, #556).** Перший
+  прогін — на checkout того самого коміта: guard-и `Framework/AffectedChangedPath.RealScenariosRunOnCi` і
+  `Framework/AffectedRunner.RealScenariosRunOnCi` на GitHub Actions вимагають `.git`. Другий — у
+  `artifacts\release\staging` без `.git`, тобто в розкладці, яку отримує оператор: дефекти на кшталт #575 видно
+  лише там. Порядок: checkout, перевірки (HEAD — 40-символьний SHA, чисте дерево разом з untracked, немає
+  `artifacts`), self-test на checkout і його лог, збирання, звірка `archiveCommit` у `release-manifest.json` з
+  комітом, що пройшов self-test (порожнє значення — помилка), self-test комплекту і його лог (обидва логи
+  вивантажуються завжди), upload-artifact, attach. Задача `attach` перед прикріпленням звіряє SHA-256 архіву з
+  `.sha256` і `release-manifest.json`, а тег і коміт — з подією запуску (fail closed). Integrity-маніфести,
+  `BRAVO_RUNTIME_GUARD.ps1`, `AGENT_FILES_IN_ARTIFACT` і cutover-гейти лишаються на staging у builder-і.
+  Guard-и self-test не змінено. Зміну ще не перевірено прогоном workflow: `workflow_dispatch` потребує
+  окремого дозволу власника, а на `developer` крок збирання падає з `PROVENANCE_STALE`, якщо HEAD не є
+  комітом-штампом, тож повний конвеєр перевіряється лише на ref підготовки релізу.
+- **CI: `config-parity.yml` і `config-v2-pilot-artifact.yml` отримали `permissions: contents: read` і `timeout-minutes: 30`.** Раніше права залежали від налаштування репозиторію, а межа часу була 360 хв.
+- **Test: завантаження архіву з SFTP під час відновлення даних.** Функція завантаження архіву й sidecar у `BRAVO.DataRestore` не мала жодного поведінкового тесту; додано сценарії успіху й відмов зі стабом WinSCP. Runtime-код не змінено.
+- **Fix: запис dead-letter Operations падав на MAX_PATH (#574).** Тимчасове ім'я атомарного запису містило ім'я цілі й було на 38 символів довшим за неї, тож на хості без `LongPathsEnabled` подія лишалась в outbox. Тепер ім'я завжди має 37 символів. Self-test: `Operations/AtomicWriteTemporaryNameIndependentOfTargetLength`.
+- **Fix: черга Operations губила події через помилки адреси, проксі чи зайнятий файл.** HTTP 403/404/405/407 більше не переносять усю чергу в dead-letter: подія лишається в outbox до наступного дренажу, а журнал називає HTTP-код і радить перевірити `ApiBaseUrl` або проксі. Файл outbox, який зараз не читається, не видаляється й не рахується втраченим. Self-test: `Operations/EndpointError*KeepsQueueInOutbox`, `Operations/EndpointError*LogNamesStatus`, `Operations/UnreadableOutboxFileIsKeptAndNotCountedAsLost`.
+- **Fix: недоставлене сповіщення змінювало результат `BRAVO_RESTORE_TEST.ps1`.** Успішний drill завершувався кодом `10` із хибним поясненням «немає верифікованого backup». Тепер збій доставки лише попереджає в консолі й журналі `LOGS\HELPERS`; з `-AsJson` попередження йдуть тільки в журнал, а stdout лишається чистим JSON. Self-test: `RestoreDrill/NotificationFailureDoesNotChangeResult`, `RestoreDrill/DeliveryFailureKeepsJsonStdoutClean`, `RestoreDrill/DeliveryFailureIsVisibleInConsole`.
+- **Fix: `BRAVO_MAINTENANCE -RecoverServices` не відновлював служби без webhook (#314).** Відсутній webhook завершував профіль кодом `31` ще до роботи зі службами. Тепер профіль виконується, а недоставлені сповіщення потрапляють у журнал прогону як `ERROR` (або як `WARNING` у `RECOVER_PAUSE.log`, якщо lock тримає `BRAVO_ARCHIV`). Звичайний Maintenance поведінки не змінює. Self-test: `Maintenance/MissingWebhookDoesNotBlockServiceRecovery`.
+- **Perf: перший аудит BAZA з порожньою хмарою будує перелік через `List` замість `+=`.** Час більше не росте квадратично з кількістю файлів.
+- **Perf: перевірка аномалії розміру не хешує старі архіви, коли рішення від цього не залежить (#573).** Спершу порівнюються розміри архівів із коректним sidecar; повне хешування історії лишається, коли новий архів замалий або відсутність аномалії не доведено. Рішення про аномалію не змінюються.
+- **Perf: Health рахує SHA-512 канонічним `Get-BRAVOFileHash` (#498).** Власна копія обходила буфер 1 MiB.
+- **Fix: `BRAVO.DataRestore` звільняв lock `BRAVO_WINSCP` до завершення WinSCP після таймауту (#290).** Застосовано той самий інваріант, що в Archive і Health.
+- **Fix: відновлення даних мовчки чекало операційний lock.** `BRAVO.DataRestore` мав стару копію коду lock: до `OperationLockWaitMinutes` (типово 360 хв) консоль була порожня, а сам він не показував себе як власника. Тепер виводиться одне повідомлення з власником lock і межею очікування.
+- **Fix: `deploy/Install-BRAVOServer.ps1` хибно відмовляв «Недостатньо місця».** Для диска, про який `Get-PSDrive` не дає вільного місця, `[long]$null` перетворювалось на 0. Тепер місце читається через `System.IO.DriveInfo`, а невідоме значення дає попередження. Те саме джерело — у preflight `deploy/BRAVOConfigV2Pilot.Runtime.ps1`. Self-test: `Install/UnknownFreeSpaceIsNotZero`, `Install/InsufficientFreeSpaceStillRefused`.
+- **Docs: рівні підтримки в README, SECURITY і матриці приймання 5.3 узгоджено з `BRAVO.Compatibility`.** Додано Windows Server 2012, Windows 8/8.1 і PowerShell 4.0 (Legacy best-effort) та PowerShell 5.0 (Unsupported); виправлено опис CI.
+- **Fix: інсталятор пропускав PowerShell 5.0, а оновлювач не перевіряв версію.** Runtime блокує 5.0 кодом `30`, тож інсталяція проходила, а завдання не працювали. Тепер `deploy/Install-BRAVOServer.ps1` вимагає 5.1, а `deploy/Update-BRAVOServer.ps1` зупиняється до будь-яких дій на версіях, старіших за 5.1 (зокрема 5.0).
+- **Feat: `deploy/Update-BRAVOServer.ps1` зупиняє перехід з 5.2.x на 5.3, якщо налаштування `BRAVO.config` не перенесено в `BRAVO.local.config` (#154, #281).** Завдання 5.2.x передають `-ConfigPath`, а після оновлення ні, тож неперенесені значення мовчки ставали дефолтами. До backup і першої зміни runtime скрипт кодом нового комплекту перевіряє три речі й показує всі результати разом. (1) Завдання: інший `-ConfigPath`, інший каталог комплекту, нечитабельна дія або власна дія під іменем, яке перезапише інсталятор, зупиняють оновлення; так само завдання з `BRAVO.config`, яке через інше ім'я або папку лишилося б поруч з новими; завдання без видимого зв'язку з комплектом і нечитабельні сторонні лише попереджають. (2) `BRAVO.local.config`: файл, який 5.3 відхилить, зупиняє завжди. (3) `BRAVO.config`, якщо він ще діє (за завданнями й завантажувачем встановленого комплекту, а не за номером версії, тож і для 5.3.0-rc.1): неперенесені ключі, ключі, заборонені в `BRAVO.local.config`, і неприйнятні значення названо окремо й без значень; змінені поза каноном обчислювані змінні, за якими 5.2.x вирішує, що і куди копіювати (`archiveDefinitions`, `archiveDirs`, `stateRoot` тощо), теж зупиняють. П'ять заводських значень 5.2.6, змінених у 5.3, і ключі, яких 5.3 не читає, лише попереджають. `-AcceptConfigDefaults` — свідоме рішення лише для (3). `deploy/Get-BRAVOConfigSiteDelta.ps1` розпізнає вкладену форму `BRAVO.local.config`, коментує заборонені й похідні ключі, працює, коли `BackupRoot`/`LIMSRoot` задано лише в `BRAVO.local.config`, і має `-ValidateLocalConfigOnly`. Self-test: `Deploy/LegacyConfig*`, `Update/LegacyConfigGateBeforeFirstChange`.
+- **Test/CI: гейт `LEGACY_READER_ISOLATION` фіксує форму guard'а канонічного завантажувача (#239, прогалини 2 і 5).**
+  У `ci/BRAVOConfigV2CutoverGates.ps1` для кореневого `BRAVO_CONFIG_LOADER.ps1` додано структурний pin (правила
+  R0-R6): рівно один санкціонований виклик кожної пари (зникнення виклику тепер провалює гейт), виклик
+  `Import-BravoLegacyPrimaryConfiguration` лише в `if ($legacyConfigFileExists)`, незмінні присвоєння
+  `$legacyConfigFileExists` і `$legacyPrimaryAutoDetectBlocked` та параметр `-DisallowLegacyPrimaryAutoDetect`
+  (switch, без перепризначень). Це не control-flow/dataflow-аналіз; рефакторинг цієї форми навмисно провалює
+  гейт (fail closed). Матриця `docs/design/BRAVO_LEGACY_READER_GATE_THREAT_MATRIX.md` тепер має 153 рядки
+  (раніше 122). Поведінка runtime не змінюється; прогалини 1, 4, 6, 7 лишаються відомими лімітами.
+- **Test: залишок follow-up self-test (#484; з PR #494).** Maintenance: `ArchivesKeepCount` 0 і -1 за відсутності
+  придатної точки відновлення мають зберігати діагностику цілісності (`criticalErrorOccurred`,
+  `restoreIntegrityFailed`, exit 41) і нічого не видаляти —
+  `Maintenance/RetentionKeepCountBelowOneKeepsIntegrityFailure.K0`/`.K-1`; тест
+  `RetentionKeepCountBelowOneRefusesToDeleteAnything` тепер вимагає й перевірки SHA512/7-Zip. Пропозицію #484
+  перенести guard `KeepCount < 1` на початок `Remove-OldRestoreArchives` відхилено: зникав би exit 41 (причину
+  записано коментарем біля guard). Configurator: `Configurator/QuoteChildArgument/*` — подвоєння кінцевих `\`
+  перед закривальною лапкою, звірка з `CommandLineToArgvW` (#473). `Archive/LiteralExitCodesAreCanonical` збирає
+  літеральні `exit` через AST, а не regex (#470); фікстура `Archive/LiteralExitCodesAstIgnoresStringsAndComments`.
+  Runtime-поведінка не змінилась.
+
+- **Docs: виправлено твердження, що розійшлися з кодом і релізами.** Дефолт `AutoArchiveMutationThreshold` (`25`), модель каналу релізу, стан перевірок і напрямів у ROADMAP, SECURITY, THREAT_MODEL, OPERATIONS і TODO_FEATURES; фактичний захист гілки `developer` у RELEASE_POLICY, RELEASE_CHECKLIST і SECURITY; у CHANGELOG повернуто розділи `5.2.6` і `5.2.6-rc.1` зі `master`.
+- **Perf/docs: пришвидшення SELF_TEST OPT-01…12 (PR #534, злито в `developer` 2026-10-30) і виправлення застарілих чисел (#555).**
+  Додано baseline (OPT-01) та opt-in профіль секцій `BRAVO_SELFTEST_PROFILE=1` (OPT-02); окремі перевірки
+  пришвидшено без видалення тестових ID (OPT-03/06/07: parse-memo, AST-перевірки без scriptblock на вузол,
+  розбір Markdown; OPT-08: health- і maintenance-проби в одному child-процесі); OPT-11 — лише аналіз
+  паралелізму (`docs/engineering/selftest-performance/parallelism-inventory.md`). Результат OPT-12 за
+  `results.md`: медіана повного прогону −7,8 % (−81,8 с; 17:25,5 → 16:03,7; 3 пари на гілці
+  `perf/selftest-optimization`, база `1c45476c`, не вимір на поточному `developer`); ціль плану −20–30 % не
+  досягнута; вибірка мала, P95 не оцінювався. **Виправлення:** запис нижче про «961 з 2107 перевірок і 188.6 с
+  із 477.5 с» застарів; такі числа більше не фіксуються в `README.md`, коментарі `BRAVO_SELF_TEST.ps1` і
+  `parallelism-inventory.md` — актуальний вимір дає Timing summary (або профіль) на потрібному SHA. Також
+  уточнено документацію: умова приймання Full (0 `[НЕДОСТУПНО]`, 0 перерваних секцій) перевіряється вручну, CI
+  enforce-ить лише код завершення 0; Credential Manager `BRAVO_SELF_TEST_SECURESTRING` у корені self-test
+  реальний, а не заглушка; станом на 2026-11-16 workflow `host-11-selftest.yml` не зареєстрований у GitHub
+  Actions; live-стан branch protection перевірено 2026-11-16 (`master`: 6 required checks, `strict` і
+  `enforce_admins` увімкнено; `developer` не захищено); P1.5 у `ROADMAP.md` позначено частково виконаним.
+- **Docs: приймання T1–T5 на Windows закріплено в `RELEASE_POLICY.md` §9.5–§9.7 і `RELEASE_CHECKLIST.md` (#554, лише документація).**
+  Для кожного stable- і hotfix-релізу T1–T5 виконуються вручну на фінальному zip із DRAFT Release після тега, до
+  публікації, на Windows Server 2022 + PS 5.1 і на окремому Windows 11 + PS 5.1; T2 — шлях оновлення лінії релізу
+  (`deploy\Update-BRAVOServer.ps1` з явним винятком, поки відкриті P0 за MD-10, або ручна процедура runbook для
+  5.2.x). Додано підрозділ «Виняток із приймання» і формат `docs/BRAVO_<ver>_ACCEPTANCE_EVIDENCE_<date>.md`.
+  Інструмент вимогу не перевіряє. Не вирішено власником: Server 2019 для 5.3.0, хто ухвалює виняток, evidence
+  для 5.2.5/5.2.6, посилання з §12. Коду, скриптів і маніфестів не змінено.
+- **Docs: Upgrade notes 5.2.6 → 5.3.0** (`docs/BRAVO_526_TO_530_UPGRADE_NOTES.md`). Перенесення налаштувань у `BRAVO.local.config` до оновлення, п'ять змінених дефолтів, перевірки до й після, нові завдання Планувальника, змінені коди завершення, автоматичний і покроковий ручний відкат на 5.2.6. Посилання — у README, розділ 10.
+- **CI: ранні гейти файлів агентів і AI-атрибуції в комітах (AUD-08, AUD-12).**
+  У `static-checks` до парсера додано два кроки. `Agent files policy` (`ci/Test-BRAVOAgentFilePolicy.ps1`)
+  за секунди відхиляє повернення `.claude/`, `.codex/`, `AGENTS.md`, `CLAUDE.md`, `.mcp.json` у дерево; раніше
+  це ловив лише повний self-test у кінці прогону. Скан дерева перенесено з self-test у
+  `ci/BRAVOAgentFilePolicy.ps1` (`Get-BRAVOAgentFileScan`), тож self-test і крок CI користуються одним кодом.
+  `Commit attribution policy` (`ci/Test-BRAVOCommitAttribution.ps1`) перевіряє повідомлення й адреси авторів
+  нових комітів PR чи push. Він відхиляє трейлери співавторства AI-інструментів, сесійні трейлери, футери
+  «Generated with/by» AI-інструментів, посилання на сесії й чати та службову адресу AI-провайдера. Історія до
+  гейту виключена фіксованою базовою лінією; невизначений діапазон чи відсутня базова лінія — помилка (fail
+  closed). Self-test `Governance/CommitAttribution.*`, `Governance/NoAgentFilesInTree.EarlyCiStep*`.
 - **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
 - **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
   site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не
@@ -576,11 +660,17 @@
   `Write-BRAVOLog`). #452 п. 1: INFO-початок, SUCCESS і headline збою
   перевірки цілісності 7-Zip форматують шлях архіву одним хелпером
   `Format-BRAVOSevenZipLogPath` (маскування пароля, CR/LF -> пробіл); п. 2
-  (політика коротких паролів) лишається відкритим рішенням власника. Тести:
+  (політика коротких паролів): рішення власника (2026-10-19) — лишити суворе
+  маскування, `Protect-BRAVOLogSecret -KnownSecret` маскує кожне входження
+  відомого секрету незалежно від довжини і в локальному журналі, і в копії
+  для SFTP; зміни коду немає, політику задокументовано (`OPERATIONS.md`,
+  `THREAT_MODEL.md`), оператору рекомендовано довший пароль архіву. Тести:
   `Egress/*`, `Operations/OutboxItemOnDiskHasNoSecret*`,
   `Operations/ModuleImportsLogging`, `Maintenance/SendSlackAlertMasksBeforeQueue`,
   `Maintenance/CommandRunnerMasksOutputAndCatch`,
-  `SevenZipDiagnostics/AllRecordsFormatPathIdentically`.
+  `SevenZipDiagnostics/AllRecordsFormatPathIdentically`,
+  `SevenZipDiagnostics/ShortKnownSecretMaskedEverywhereIncludingPath`,
+  `SevenZipDiagnostics/RemoteLogCopyKeepsStrictShortSecretMasking`.
 - **Виправлено (Maintenance, реставрація): рішення про реставрацію перераховується після отримання lock і перед `bravocmd.exe` (#476).**
   `$shouldRestore` і `$missedRestoreDue` обчислювалися один раз до очікування
   lock (до `OperationLockWaitMinutes`, типово 360 хв). Якщо інший прогін за
@@ -4956,6 +5046,49 @@ VersionState + fixture-банери в `BRAVO_SELF_TEST.ps1`). Три нові s
 `RUNTIME_MANIFEST.json` перегенеровано для злитого дерева: 126 записів.
 
 ---
+## 5.2.6 — 2026-10-27
+
+Stable promotion від прийнятого `5.2.6-rc.1` (тег `v5.2.6-rc.1`, коміт-stamp `51c179c`, sourceCommit `bc6a2df`) —
+hotfix від stable `5.2.5` (RELEASE_POLICY §12) за рішенням власника D7. Промоція лише метаданих: функціональних
+runtime-змін відносно `5.2.6-rc.1` немає; `.ps1`/`.psm1`/`.psd1` не змінювались, `ModuleVersion` модулів уже
+дорівнює базовій версії `5.2.6`, `configSchemaVersion` і `stateSchemaVersion` не змінено.
+
+Зміст 5.2.6 відносно 5.2.5 — розділ `5.2.6-rc.1` нижче: знеособлення реальних ідентифікаторів майданчиків у
+документах, коментарях і fixture self-test, а також CI-guard їх повторного потрапляння. Поведінка комплекту не
+змінюється.
+
+### Результат acceptance `5.2.6-rc.1`
+
+Скорочений обсяг (T1, T2) за рішенням власника, бо runtime-код не змінювався. Тестовий хост (Windows Server 2022,
+Windows PowerShell 5.1, .NET release 528449), production не задіяно, кроки з правами адміністратора — вручну.
+
+| Перевірка | Результат |
+|---|---|
+| T1: `BRAVO_SETUP -ValidateOnly`, `BRAVO_DRY_RUN` (зокрема `-TestAccess`), `BRAVO_SELF_TEST` — на `5.2.5` і на rc.1 | PASS |
+| T2: оновлення `5.2.5` → rc.1 зі збереженням `BRAVO.config` і `BRAVO.local.config`; відкат на `5.2.5` блокується кодом `35`; свідомий відкат (`BRAVO_ALLOW_DOWNGRADE=1`) і повторне оновлення на rc.1 | PASS |
+| Assets `v5.2.6-rc.1`: SHA-256, provenance (`git archive` = zip), відсутність реальних ідентифікаторів (guard пакета) | PASS |
+
+### Межі доказу
+
+- T3–T5 для rc.1 не виконувались (обсяг за рішенням власника); runtime-код збігається з прийнятим `5.2.5`, для
+  якого T1–T5 пройдено.
+
+**Відомі проблеми (не виправлено в 5.2.6):** ті самі, що для `5.2.5` (див. розділ нижче), зокрема код `10` у
+Maintenance в режимі лише локальних копій — його відтворено й під час acceptance rc.1.
+
+## 5.2.6-rc.1 — 2026-10-27
+
+Hotfix від stable `5.2.5` (RELEASE_POLICY §12) за рішенням власника D7: лише знеособлення реальних ідентифікаторів
+майданчиків у пакеті. Функціональних runtime-змін немає: у `modules/*`, `BRAVO.config`, `BRAVO_CONFIG_LOADER.ps1`
+змінено лише коментарі; `ModuleVersion` модулів піднято до базової версії `5.2.6`; `configSchemaVersion` і
+`stateSchemaVersion` не змінено.
+
+- Документи пакета, коментарі коду, fixture і перевірки self-test: назви установ замінено на `SITE-A`…`SITE-F`,
+  імена хостів — на `HOST-11`…`HOST-15`, код ЄДРПОУ — на `00000000`, IP-адреси — на приватні та RFC 5737.
+- `ci/Test-BRAVOForbiddenPattern.ps1`: guard повторного потрапляння знеособлених значень (за SHA-256 токенів, зокрема
+  всередині складених токенів і в UTF-16-файлах); self-test `StaticAnalysis/SiteIdentifierGuard[*]`.
+- Опубліковані теги й Release `5.2.4`, `5.2.5` не змінювались.
+
 ## 5.2.5 — 2026-10-26
 
 Stable promotion від прийнятого `5.2.5-rc.8` (тег `v5.2.5-rc.8`, коміт-stamp `8aacaac`, sourceCommit `36541ea`) —

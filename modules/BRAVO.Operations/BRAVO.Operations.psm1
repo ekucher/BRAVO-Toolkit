@@ -154,6 +154,17 @@ function Get-BRAVOOperationsOutboxRedrainStatePath {
     return (Join-Path (Get-BRAVOOperationsStateDirectory) 'BRAVO_OPERATIONS_OUTBOX_REDRAIN.json')
 }
 
+function Get-BRAVOOperationsAtomicSiblingPath {
+    # Унікальне коротке ім'я (37 символів) у каталозі цілі: `.<guid>.<ext>`.
+    # Не `*.json`, тож ні дренаж, ні ретенція dead-letter його не бачать.
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][ValidateSet('tmp', 'bak')][string]$Extension
+    )
+
+    return (Join-Path $Directory ('.{0}.{1}' -f [guid]::NewGuid().ToString('N'), $Extension))
+}
+
 function Write-BRAVOOperationsAtomicJsonFile {
     # Спільний write-to-temp-then-Replace/Move патерн — той самий, що
     # Get-BRAVOOperationsServerId нижче використовував локально; винесено
@@ -174,8 +185,12 @@ function Write-BRAVOOperationsAtomicJsonFile {
         [void](New-Item -ItemType Directory -Path $directory -Force)
     }
 
-    $temporaryPath = Join-Path $directory ('.{0}_{1}.tmp' -f (Split-Path -Path $Path -Leaf), [guid]::NewGuid().ToString('N'))
-    $backupPath = Join-Path $directory ('.{0}_{1}.bak' -f (Split-Path -Path $Path -Leaf), [guid]::NewGuid().ToString('N'))
+    # #574: тимчасове ім'я НЕ містить імені цільового файлу. Раніше воно було
+    # на 38 символів довшим за ціль, тож на хості без LongPathsEnabled запис
+    # падав на MAX_PATH, хоча сама ціль у межу вміщалася: перший dead-letter
+    # записувався, а наступний (ім'я з GUID-суфіксом) лишався в outbox.
+    $temporaryPath = Get-BRAVOOperationsAtomicSiblingPath -Directory $directory -Extension 'tmp'
+    $backupPath = Get-BRAVOOperationsAtomicSiblingPath -Directory $directory -Extension 'bak'
     $wasReplaced = $false
     try {
         $json = $Object | ConvertTo-Json -Depth 8
@@ -1592,8 +1607,21 @@ function Get-BRAVOOperationsOutboxItems {
         return $items.ToArray()
     }
     foreach ($file in @(Get-ChildItem -LiteralPath $directory -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+        # Помилка ЧИТАННЯ (файл тримає інший процес чи антивірус, немає прав,
+        # його щойно прибрав паралельний дренаж) — не пошкодження: подія не
+        # видаляється й не рахується втраченою, її прочитає наступний дренаж.
+        $itemText = $null
         try {
-            $parsed = ([IO.File]::ReadAllText($file.FullName, (New-Object Text.UTF8Encoding($false))) | ConvertFrom-Json -ErrorAction Stop)
+            $itemText = [IO.File]::ReadAllText($file.FullName, (New-Object Text.UTF8Encoding($false)))
+        } catch {
+            if ([IO.File]::Exists($file.FullName)) {
+                Write-BRAVOOperationsLog -Level 'WARNING' `
+                    -Message "Outbox-файл Operations $($file.Name) зараз не читається ($($_.Exception.Message)) — лишається в outbox до наступного дренажу"
+            }
+            continue
+        }
+        try {
+            $parsed = ($itemText | ConvertFrom-Json -ErrorAction Stop)
             $parsed | Add-Member -MemberType NoteProperty -Name '__Path' -Value $file.FullName -Force
             [void]$items.Add($parsed)
         } catch {
@@ -1756,10 +1784,37 @@ function Clear-BRAVOOperationsInvalidCredential {
     }
 }
 
+function Test-BRAVOOperationsEventRejectedStatus {
+    # Єдиний предикат «бекенд відхилив саме ЦЮ подію» для негайної відправки
+    # й дренажу. 403/404/405/407 описують адресу, проксі чи доступ, а не
+    # вміст події: одна помилка ApiBaseUrl чи розгортання проксі інакше
+    # переносила б у dead-letter усю чергу (до 200 подій за дренаж, без
+    # автоматичного повернення). 408/429 — transient (див. виклики).
+    param([AllowNull()]$StatusCode)
+
+    if ($null -eq $StatusCode) { return $false }
+    return ($StatusCode -ge 400 -and $StatusCode -lt 500 -and
+        @(403, 404, 405, 407, 408, 429) -notcontains [int]$StatusCode)
+}
+
+function Get-BRAVOOperationsDrainFailureText {
+    # Причина зупинки дренажу для журналу: HTTP-код, а для 403/404/405/407 —
+    # що перевірити. Лише код, без адреси, ключа й тексту винятку: ApiBaseUrl
+    # може містити облікові дані.
+    param([AllowNull()]$StatusCode)
+
+    if ($null -eq $StatusCode) { return 'немає HTTP-відповіді: мережа або таймаут' }
+    if (@(403, 404, 405, 407) -contains [int]$StatusCode) {
+        return "HTTP $StatusCode — перевірте operationsReportingSettings.ApiBaseUrl або проксі"
+    }
+    return "HTTP $StatusCode — API зараз недоступний"
+}
+
 function Send-BRAVOOperationsEnvelope {
     # Спільна логіка "спробувати негайно; на transient збій -> outbox; на
-    # 401 -> інвалідизація credential; на іншу 4xx -> dead-letter" для
-    # event і heartbeat. Never-throw.
+    # 401 -> інвалідизація credential; на відхилення самої події
+    # (Test-BRAVOOperationsEventRejectedStatus) -> dead-letter" для event і
+    # heartbeat. Never-throw.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$ApiBaseUrl,
@@ -1806,7 +1861,7 @@ function Send-BRAVOOperationsEnvelope {
         # події. Ретрай із ТИМ САМИМ eventId ідемпотентний на стороні API
         # (UNIQUE(server_id, event_id)), тож 408 виключено з
         # dead-letter-предикату так само, як 429.
-        if ($null -ne $statusCode -and $statusCode -ge 400 -and $statusCode -lt 500 -and $statusCode -ne 429 -and $statusCode -ne 408) {
+        if (Test-BRAVOOperationsEventRejectedStatus -StatusCode $statusCode) {
             # Справжня помилка валідації (напр. 400) — не транзиєнтна,
             # ретрай нічого не змінить. Dead-letter, не тісний retry-цикл.
             $item = [pscustomobject]@{
@@ -1828,7 +1883,8 @@ function Send-BRAVOOperationsEnvelope {
             }
             return $false
         }
-        # Мережевий збій / timeout / 5xx / 429 — transient, у durable outbox.
+        # Мережевий збій / timeout / 5xx / 408 / 429 — transient; 403/404/405/407 —
+        # помилка адреси, проксі чи доступу, а не події. Усе — у durable outbox.
         Add-BRAVOOperationsOutboxItem -Kind $Kind -EventId $EventId -OccurredAtUtc $OccurredAtUtc `
             -SchemaVersion $SchemaVersion -ApiPath $ApiPath -RequestBody $RequestBody `
             -AttemptCount 1 -LastError $_.Exception.Message
@@ -2011,13 +2067,13 @@ function Invoke-BRAVOOperationsOutboxDrain {
                 # (review thread 8: "apply the same correction to the
                 # equivalent drain predicate") — інакше предикати дренажу
                 # й негайної відправки розійшлися б у семантиці.
-                if ($null -ne $statusCode -and $statusCode -ge 400 -and $statusCode -lt 500 -and $statusCode -ne 429 -and $statusCode -ne 408) {
+                if (Test-BRAVOOperationsEventRejectedStatus -StatusCode $statusCode) {
                     [void](Move-BRAVOOperationsOutboxItemToDeadLetter -Item $item -Reason "HTTP $statusCode при дренажі: $($_.Exception.Message)")
                     continue
                 }
                 # Review finding (thread 3, unbounded stall on a dead API):
-                # transient збій цього item означає, що транспорт/сервер
-                # зараз недоступний — решта items у цій пачці впадуть так
+                # transient збій цього item (або 403/404/405/407) означає, що
+                # транспорт/сервер/адреса зараз недоступні — решта items у цій пачці впадуть так
                 # само, кожен по повному TimeoutSeconds. Раніше дренаж
                 # ішов далі й з'їдав увесь MaxDrainDurationSeconds-бюджет
                 # (плюс overshoot на останній таймаут) у КОЖНОМУ прогоні
@@ -2029,7 +2085,7 @@ function Invoke-BRAVOOperationsOutboxDrain {
                 Update-BRAVOOperationsOutboxItemAfterFailure -Item $item -LastError $_.Exception.Message
                 $remainingAfterTransient = @($items).Count - $processedCount
                 Write-BRAVOOperationsLog -Level 'WARNING' `
-                    -Message "Дренаж Operations outbox зупинено після першого transient збою (транспорт/таймаут/5xx/429) — API зараз недоступний, решта items не перевірялась цим прогоном: $remainingAfterTransient. Спроба повториться на наступній події/heartbeat."
+                    -Message "Дренаж Operations outbox зупинено після першого збою ($(Get-BRAVOOperationsDrainFailureText -StatusCode $statusCode)); решта items не перевірялась цим прогоном: $remainingAfterTransient. Спроба повториться на наступній події/heartbeat."
                 return 'transient'
             }
         }

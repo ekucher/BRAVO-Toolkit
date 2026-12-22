@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 # Застарілі прогони PR скасовуються новим пушем у ту саму гілку (кожен
-# повний прогін ~19 хв). Скасування ЛИШЕ для pull_request: push у
+# повний прогін ~23 хв за медіаною wall-clock push-прогонів developer, n=20,
+# діапазон 14-36 хв, перевірено 2026-11-16; це число застаріває). Скасування ЛИШЕ для pull_request: push у
 # developer/master і workflow_dispatch ніколи не скасовуються, щоб не
 # губити результат на інтеграційних гілках. Для не-PR подій ключ групи —
 # run_id (кожен прогін у власній групі): спільна група за ref навіть із
@@ -61,6 +62,25 @@ jobs:
           # Governance/ReleasePolicyJobFetchesFullHistory тримає цю опцію
           # на місці.
           fetch-depth: 0
+
+      # Fail-fast: AI agent files (.claude/, .codex/, AGENTS.md, CLAUDE.md,
+      # .mcp.json) must not return to the product tree. The full self-test
+      # checks the same policy (Governance/NoAgentFilesInTree), but only at
+      # the end of a long run; this step fails in seconds. Same policy code:
+      # ci\BRAVOAgentFilePolicy.ps1. Keep `run:` ASCII (see below).
+      - name: Agent files policy
+        shell: powershell
+        run: .\ci\Test-BRAVOAgentFilePolicy.ps1
+
+      # AI attribution (Co-Authored-By an AI tool, session trailers,
+      # "Generated with" footers, session/chat links, AI noreply identity)
+      # is forbidden in commit messages. Only the commits of this PR or push
+      # are scanned (fetch-depth: 0 above makes the range resolvable); an
+      # unresolvable range fails closed. History before the gate is excluded
+      # by a fixed baseline inside the script.
+      - name: Commit attribution policy
+        shell: powershell
+        run: .\ci\Test-BRAVOCommitAttribution.ps1
 
       - name: PowerShell parser (усі .ps1/.psm1/.psd1)
         shell: powershell
@@ -152,10 +172,18 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\ci\Update-BRAVOToolsManifest.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          .\ci\Update-BRAVORuntimeManifest.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Code 2 = drift (list printed above); any other non-zero code is
+          # a precondition failure, for example LF line endings.
+          .\ci\Update-BRAVOToolsManifest.ps1 -FailOnDrift
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Tools\TOOLS_MANIFEST.json check failed with code $LASTEXITCODE (2 = out of date: review the change, then run ci\Update-BRAVOToolsManifest.ps1 -Apply)"
+              exit 1
+          }
+          .\ci\Update-BRAVORuntimeManifest.ps1 -FailOnDrift
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::RUNTIME_MANIFEST.json check failed with code $LASTEXITCODE (2 = out of date: review the change, then run ci\Update-BRAVORuntimeManifest.ps1 -Apply)"
+              exit 1
+          }
           .\BRAVO_RUNTIME_GUARD.ps1
           if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::RUNTIME_MANIFEST.json is out of date - run ci\Update-BRAVORuntimeManifest.ps1 -Apply"

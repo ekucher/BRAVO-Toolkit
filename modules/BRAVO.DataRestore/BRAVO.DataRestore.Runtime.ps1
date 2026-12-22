@@ -879,17 +879,33 @@ function Enter-BRAVODataRestoreOperationLock {
         $deadline = (Get-Date).AddMinutes($waitMinutes)
         $stream = $null
         $lastLockError = $null
+        $lockWaitStartedAt = $null
         do {
             try {
                 $stream = [System.IO.File]::Open(
                     $lockPath,
                     [System.IO.FileMode]::OpenOrCreate,
                     [System.IO.FileAccess]::ReadWrite,
-                    [System.IO.FileShare]::None
+                    # Read, а не None — як в Archive/Maintenance: другого
+                    # записувача lock так само не пускає, але метадані власника
+                    # лишаються читабельними (Read-BRAVOOperationLockHolder).
+                    [System.IO.FileShare]::Read
                 )
             } catch {
                 $lastLockError = $_.Exception.Message
                 if ((Get-Date) -lt $deadline) {
+                    # Одне повідомлення на все очікування: без нього оператор
+                    # аварійного відновлення бачив би порожню консоль до
+                    # OperationLockWaitMinutes (типово 360 хв).
+                    if ($null -eq $lockWaitStartedAt) {
+                        $lockWaitStartedAt = Get-Date
+                        $holderDescription = 'невідомо (lock ще не опубліковано або читання наразі неможливе)'
+                        $holderInfo = Read-BRAVOOperationLockHolder -Path $lockPath
+                        if ($null -ne $holderInfo) { $holderDescription = [string]$holderInfo.Description }
+                        $lockWaitMessage = "Очікую звільнення операційного lock ($lockPath); тримає: $holderDescription; максимум очікування $waitMinutes хв."
+                        Write-Host $lockWaitMessage -ForegroundColor Yellow
+                        Write-DataRestoreLog -Message $lockWaitMessage -Level 'INFO'
+                    }
                     Start-Sleep -Seconds 30
                 }
             }
@@ -2590,6 +2606,22 @@ function Invoke-BRAVODataRestoreWinSCPScript {
             try { $process.Kill(); [void]$process.WaitForExit(5000) } catch {
                 # Kill процесу, що вже завершився сам, кидає InvalidOperation —
                 # результат той самий (процес мертвий), логувати нічого.
+            }
+            # Lock BRAVO_WINSCP звільняється лише після ПІДТВЕРДЖЕНОГО завершення
+            # WinSCP — той самий інваріант, що в Archive і Health (#290).
+            $winSCPExited = $false
+            try {
+                $winSCPExited = [bool]$process.HasExited
+            } catch {
+                $winSCPExited = $false
+            }
+            if (-not $winSCPExited) {
+                # Тримаємо capture (з lock-потоком) у script scope, щоб ні GC, ні
+                # finally нижче не звільнили lock, поки WinSCP ще працює.
+                $script:dataRestoreWinSCPLockHeldForLiveProcess = $outputCapture
+                $outputCapture = $null
+                Write-DataRestoreLog -Message "Перевищено таймаут SFTP-операції, але WinSCP не завершився; BRAVO_WINSCP lock не звільняється" -Level 'ERROR'
+                throw "перевищено таймаут SFTP-операції ($TimeoutSeconds сек.); WinSCP не завершився"
             }
             if ($null -ne $outputCapture) {
                 [void](Complete-BRAVOProcessOutputCapture -Capture $outputCapture)

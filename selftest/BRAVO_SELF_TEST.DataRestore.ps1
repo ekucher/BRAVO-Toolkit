@@ -1502,6 +1502,117 @@ function Invoke-BRAVODataRestoreWinSCPScript {
         }
     }
 
+    # --- 6.6b. Завантаження архіву й sidecar з SFTP (аудит BT-DUET-004):
+    # РЕАЛЬНА Invoke-BRAVODataRestoreSftpArchiveFetch з реальними парсером
+    # WinSCP-XML і перевіркою ArchiveSize; test double — лише транспорт.
+    # Раніше функція не мала жодного посилання в тестах: захист від
+    # обрізаного архіву, чужого шляху в manifest-і й відмови передачі не
+    # перевірявся. Дочірня область — за конвенцією #163.
+    & {
+        $fetchStubs = @'
+function Write-DataRestoreLog { param([string]$Message, [string]$Level) }
+function Invoke-BRAVODataRestoreWinSCPScript {
+    param([string[]]$Commands, [int]$TimeoutSeconds)
+    $script:FetchCalls.Add([string]::Join("`n", $Commands))
+    if ($script:FetchMode -eq 'SessionFailed') { return [pscustomobject]@{ Success = $false; Xml = $null; Error = 'session-failed' } }
+    $namespaceUri = 'http://winscp.net/schema/session/1.0'
+    $document = New-Object System.Xml.XmlDocument
+    $session = $document.CreateElement('session', $namespaceUri)
+    [void]$document.AppendChild($session)
+    foreach ($command in $Commands) {
+        $paths = [regex]::Matches($command, '"([^"]+)"')
+        $remotePath = $paths[0].Groups[1].Value
+        $localPath = $paths[1].Groups[1].Value
+        $isSidecar = $localPath.EndsWith('.sha512')
+        if (-not ($isSidecar -and $script:FetchMode -eq 'SidecarMissing')) {
+            $length = if ($isSidecar) { 10 } elseif ($script:FetchMode -eq 'Truncated') { 63 } else { 64 }
+            [IO.File]::WriteAllBytes($localPath, (New-Object byte[] $length))
+        }
+        $download = $document.CreateElement('download', $namespaceUri)
+        $fileName = $document.CreateElement('filename', $namespaceUri)
+        [void]$fileName.SetAttribute('value', $remotePath)
+        [void]$download.AppendChild($fileName)
+        $result = $document.CreateElement('result', $namespaceUri)
+        $isRefused = ($script:FetchMode -eq 'FileRefused' -and -not $isSidecar)
+        [void]$result.SetAttribute('success', $(if ($isRefused) { 'false' } else { 'true' }))
+        [void]$download.AppendChild($result)
+        [void]$session.AppendChild($download)
+    }
+    return [pscustomobject]@{ Success = $true; Xml = $document; Error = $null }
+}
+'@
+        $fetchModule = New-BRAVOSelfTestRuntimeModule `
+            -SourceText ($dataRestoreRuntimeTextForTests + [Environment]::NewLine + $fetchStubs) `
+            -PreferLastDefinitionOnDuplicate `
+            -FunctionNames @('Write-DataRestoreLog', 'Invoke-BRAVODataRestoreWinSCPScript',
+                'Invoke-BRAVODataRestoreSftpArchiveFetch', 'Get-BRAVODataRestoreSftpDirectoryForComponent',
+                'Get-BRAVODataRestoreSftpTransferTimeoutSeconds', 'Get-BRAVODataRestoreWinSCPDownloads',
+                'New-BRAVODataRestoreWinSCPNamespaceManager', 'Test-BRAVODataRestoreArchiveSize')
+        $fetchRoot = Join-Path ([IO.Path]::GetTempPath()) ('bravo_dr_fetch_' + [guid]::NewGuid().ToString('N'))
+        $invokeFetch = {
+            param([string]$Case, [string]$Mode, [string]$ManifestArchivePath)
+            $caseRoot = Join-Path $fetchRoot $Case
+            $modelStaging = Join-Path $caseRoot 'MODEL'
+            [void][IO.Directory]::CreateDirectory($modelStaging)
+            [IO.File]::WriteAllText((Join-Path $modelStaging 'old.mdz.filepart'), 'stale')
+            $manifest = [pscustomobject]@{ components = [pscustomobject]@{
+                    MODEL = [pscustomobject]@{ ArchivePath = $ManifestArchivePath; ArchiveSize = 64 } } }
+            $outcome = & $fetchModule {
+                param($Manifest, $StagingRoot, $Mode)
+                $script:FetchMode = $Mode
+                $script:FetchCalls = New-Object System.Collections.Generic.List[string]
+                $script:hashFileExtension = '.sha512'
+                $script:sftpDirectories = @{ MODEL = '/remote/model'; Blog = '/remote/blog'; BravoExch = '/remote/exch' }
+                $script:backupMonitoring = $null
+                $staged = $null
+                $message = ''
+                try {
+                    $staged = Invoke-BRAVODataRestoreSftpArchiveFetch -Manifest $Manifest -ComponentTypes @('MODEL') -StagingGenerationRoot $StagingRoot
+                } catch { $message = [string]$_.Exception.Message }
+                [pscustomobject]@{ Staged = $staged; Message = $message; Calls = $script:FetchCalls.ToArray() }
+            } $manifest $caseRoot $Mode
+            $outcome | Add-Member -MemberType NoteProperty -Name ModelStaging -Value $modelStaging
+            return $outcome
+        }
+        try {
+            $fetchOk = & $invokeFetch 'ok' 'Ok' 'lab_20260808_154300.mdz'
+            Test-BRAVOCondition -Condition (
+                $fetchOk.Message -eq '' -and $null -ne $fetchOk.Staged -and
+                [string]$fetchOk.Staged['MODEL'].ArchivePath -eq (Join-Path $fetchOk.ModelStaging 'lab_20260808_154300.mdz') -and
+                [string]$fetchOk.Staged['MODEL'].HashPath -eq (Join-Path $fetchOk.ModelStaging 'lab_20260808_154300.mdz.sha512') -and
+                @($fetchOk.Calls).Count -eq 1 -and
+                ([string]$fetchOk.Calls[0]).Contains('get -resumesupport=on "/remote/model/lab_20260808_154300.mdz"') -and
+                -not (Test-Path -LiteralPath (Join-Path $fetchOk.ModelStaging 'old.mdz.filepart'))
+            ) -Name 'DataRestore/SftpArchiveFetchStagesArchiveAndSidecar' `
+                -Failure "архів і sidecar мають потрапити в staging компонента, а застарілий .filepart — зникнути; помилка='$($fetchOk.Message)' виклики=$(@($fetchOk.Calls) -join ' | ')"
+
+            $fetchTruncated = & $invokeFetch 'truncated' 'Truncated' 'lab_20260808_154300.mdz'
+            Test-BRAVOCondition -Condition (
+                $null -eq $fetchTruncated.Staged -and $fetchTruncated.Message.Contains('63 байт') -and $fetchTruncated.Message.Contains('64 байт')
+            ) -Name 'DataRestore/SftpArchiveFetchRejectsTruncatedArchive' `
+                -Failure "архів, коротший за ArchiveSize у manifest-і, має бути відхилений, навіть якщо WinSCP повідомив успіх; помилка='$($fetchTruncated.Message)'"
+
+            $fetchProblems = @(foreach ($fetchMode in @('SessionFailed', 'FileRefused', 'SidecarMissing')) {
+                    $fetchFailed = & $invokeFetch $fetchMode $fetchMode 'lab_20260808_154300.mdz'
+                    if ($null -ne $fetchFailed.Staged -or $fetchFailed.Message -eq '') { $fetchMode }
+                })
+            Test-BRAVOCondition -Condition ($fetchProblems.Count -eq 0) `
+                -Name 'DataRestore/SftpArchiveFetchFailsClosedOnTransferProblems' `
+                -Failure "відмова сеансу, відмова окремого файлу й відсутній sidecar мають зупиняти відновлення; пропущено: $($fetchProblems -join ', ')"
+
+            $fetchTraversal = & $invokeFetch 'traversal' 'Ok' '../../outside/evil.mdz'
+            $fetchNotArchive = & $invokeFetch 'notarchive' 'Ok' 'evil.exe'
+            Test-BRAVOCondition -Condition (
+                $null -ne $fetchTraversal.Staged -and
+                [string]$fetchTraversal.Staged['MODEL'].ArchivePath -eq (Join-Path $fetchTraversal.ModelStaging 'evil.mdz') -and
+                $null -eq $fetchNotArchive.Staged -and $fetchNotArchive.Message -ne '' -and @($fetchNotArchive.Calls).Count -eq 0
+            ) -Name 'DataRestore/SftpArchiveFetchUsesOnlySafeBasenameFromManifest' `
+                -Failure "шлях origin-сервера з manifest-а має зводитися до basename у staging, а не-.mdz — відхилятися ДО передачі; traversal='$($fetchTraversal.Message)' notArchive='$($fetchNotArchive.Message)'"
+        } finally {
+            if (Test-Path -LiteralPath $fetchRoot) { Remove-Item -LiteralPath $fetchRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
     # --- 6.7. Second restore safety review (PR #40): SFTP batch identity +
     # fail-closed on partial download failure. Той самий ізольований
     # $sftpFetchModule (реальна Invoke-BRAVODataRestoreSftpManifestFetch),
@@ -5516,3 +5627,214 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
         }
     }
     } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'DataRestore/NotificationCriticalRoutesToAlerts' } }
+
+    if (Enter-BRAVOSelfTestSection -Name 'DataRestore/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive') { try {
+    # #290: поведінковий аналог Health/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive.
+    # Справжні Invoke-BRAVODataRestoreWinSCPScript, Start-BRAVOProcessOutputCapture
+    # і BRAVO_WINSCP lock; WinSCP.com — стаб, що висне. Невбивний процес
+    # імітується заміною $process.Kill() на throw у тексті функції.
+    # Test-BRAVOWinSCPAvailable навмисно каже "вільно": другий запуск має
+    # зупинити саме lock, а не перелік процесів.
+    & {
+        $keepLockOwnedStart = $script:BRAVOSelfTestOwnedRuntimeModules.Count
+        $keepLockRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVOSelfTest_DrKeepLock_{0}" -f [guid]::NewGuid().ToString('N'))
+        $keepLockStubPath = Join-Path $keepLockRoot 'WinSCP.com'
+        $keepLockHadLogPath = Test-Path -LiteralPath 'Variable:global:logPath'
+        $keepLockPreviousLogPath = if ($keepLockHadLogPath) { $global:logPath } else { $null }
+        $keepLockModule = $null
+        # Стаби затіняють однойменні експорти BRAVO.ArchiveRuntime: оригінали
+        # повертає Clear-BRAVOSelfTestOwnedRuntimeModules у finally.
+        $keepLockFunctionNames = @(
+            'Write-DataRestoreLog', 'Get-BRAVODataRestoreTemporaryRoot', 'New-BRAVOWinSCPTemporaryScriptPath',
+            'Remove-BRAVOWinSCPSensitiveTemporaryScript', 'ConvertTo-BRAVOSshHostKeyFingerprint',
+            'Test-BRAVOWinSCPAvailable', 'Invoke-BRAVODataRestoreWinSCPScript')
+        $keepLockFunctionBaseline = @{}
+        # [Diagnostics.Process], а не Get-Process: його затіняє стаб
+        # $dataRestoreModule цього ж suite. Власний процес розпізнається за
+        # унікальним каталогом фікстури у шляху.
+        $keepLockRootName = Split-Path -Leaf $keepLockRoot
+        $keepLockGetStubProcesses = {
+            @([Diagnostics.Process]::GetProcessesByName('WinSCP.com') | Where-Object {
+                    try { $_.MainModule.FileName.Contains($keepLockRootName) } catch { $false }
+                })
+        }
+        try {
+            Import-Module -Name (Join-Path $root 'modules\BRAVO.Compatibility\BRAVO.Compatibility.psd1') -Force -ErrorAction Stop
+            Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveRuntime\BRAVO.ArchiveRuntime.psd1') -Force -ErrorAction Stop
+            [void](New-Item -ItemType Directory -Path (Join-Path $keepLockRoot 'logs') -Force -ErrorAction Stop)
+            $global:logPath = Join-Path $keepLockRoot 'logs'
+
+            $keepLockCompilerParameters = New-Object System.CodeDom.Compiler.CompilerParameters
+            $keepLockCompilerParameters.GenerateExecutable = $true
+            $keepLockCompilerParameters.OutputAssembly = Join-Path $keepLockRoot 'stub.exe'
+            [void](New-Object Microsoft.CSharp.CSharpCodeProvider).CompileAssemblyFromSource(
+                $keepLockCompilerParameters,
+                'public static class BRAVODrHangStub { public static void Main() { System.Threading.Thread.Sleep(120000); } }')
+            Copy-Item -LiteralPath $keepLockCompilerParameters.OutputAssembly -Destination $keepLockStubPath -Force -ErrorAction Stop
+
+            $keepLockRuntimeText = [IO.File]::ReadAllText(
+                (Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1'), [Text.Encoding]::UTF8)
+            $keepLockKillCall = '$process.Kill();'
+            $keepLockAnchor = [regex]::Match($keepLockRuntimeText,
+                '(?s)function Invoke-BRAVODataRestoreWinSCPScript \{.*?(?=\r?\nfunction )').Value
+            if (-not $keepLockAnchor.Contains($keepLockKillCall)) { throw "у функції немає '$keepLockKillCall'" }
+            $keepLockStubs = @'
+function Write-DataRestoreLog { param([string]$Message, [string]$Level = 'INFO', [switch]$Console) }
+function Get-BRAVODataRestoreTemporaryRoot { $script:keepLockRoot }
+function New-BRAVOWinSCPTemporaryScriptPath { Join-Path $script:keepLockRoot ([guid]::NewGuid().ToString('N') + '.txt') }
+function Remove-BRAVOWinSCPSensitiveTemporaryScript { param($Path) Remove-Item -LiteralPath $Path -Force }
+function ConvertTo-BRAVOSshHostKeyFingerprint { param($Value) $Value }
+function Test-BRAVOWinSCPAvailable { param($WinSCPPath) [pscustomobject]@{ Available = $true } }
+'@
+            foreach ($keepLockFunctionName in $keepLockFunctionNames) {
+                $keepLockPriorFunction = Get-Item -LiteralPath "function:$keepLockFunctionName" -ErrorAction SilentlyContinue
+                if ($null -ne $keepLockPriorFunction) { $keepLockFunctionBaseline[$keepLockFunctionName] = $keepLockPriorFunction.ScriptBlock }
+            }
+            $keepLockModule = New-BRAVOSelfTestRuntimeModule `
+                -SourceText ($keepLockStubs + "`n" + $keepLockAnchor.Replace($keepLockKillCall, "throw 'self-test: Kill failed';")) `
+                -FunctionNames $keepLockFunctionNames
+            $keepLockInvoke = {
+                param($TestRoot, $StubPath)
+                $script:keepLockRoot = $TestRoot
+                $script:winSCPPath = $StubPath
+                $script:winSCPIniPath = 'nul'
+                $script:winSCPScriptEncoding = 'utf-8'
+                $script:sftpHostKey = 'self-test'
+                $script:sftpConnectionTimeoutSeconds = 1
+                $script:dataRestoreSftpUrl = 'sftp://selftest@127.0.0.1/'
+                Invoke-BRAVODataRestoreWinSCPScript -Commands @('ls') -TimeoutSeconds 1
+            }
+            $keepLockFirst = & $keepLockModule $keepLockInvoke $keepLockRoot $keepLockStubPath
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+            $keepLockAliveAfterFirst = @(& $keepLockGetStubProcesses).Count
+            $keepLockProbe = Enter-BRAVOWinSCPProcessLock -LogPath $global:logPath
+            if ($keepLockProbe.Success) { $keepLockProbe.Stream.Dispose() }
+            $keepLockSecond = & $keepLockModule $keepLockInvoke $keepLockRoot $keepLockStubPath
+            $keepLockAliveAfterSecond = @(& $keepLockGetStubProcesses).Count
+
+            Test-BRAVOCondition `
+                -Condition (
+                    -not $keepLockFirst.Success -and
+                    $keepLockAliveAfterFirst -eq 1 -and
+                    -not $keepLockProbe.Success -and
+                    -not $keepLockSecond.Success -and
+                    [string]$keepLockSecond.Error -like '*атомарним lock*' -and
+                    $keepLockAliveAfterSecond -eq 1
+                ) `
+                -Name 'DataRestore/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive' `
+                -Failure "якщо після таймауту WinSCP не завершився, BRAVO_WINSCP lock лишається захопленим і другий сеанс не стартує; перший: $($keepLockFirst.Error); lock вільний: $($keepLockProbe.Success); другий: $($keepLockSecond.Error); процесів після першого/другого: $keepLockAliveAfterFirst/$keepLockAliveAfterSecond"
+        } finally {
+            foreach ($keepLockProcess in @(& $keepLockGetStubProcesses)) {
+                try { $keepLockProcess.Kill(); [void]$keepLockProcess.WaitForExit(5000) } catch { Write-Host "self-test cleanup: не вдалося завершити стаб WinSCP: $($_.Exception.Message)" }
+            }
+            if ($null -ne $keepLockModule) {
+                & $keepLockModule {
+                    $held = Get-Variable -Name dataRestoreWinSCPLockHeldForLiveProcess -Scope Script -ErrorAction SilentlyContinue
+                    if ($null -ne $held -and $null -ne $held.Value) { $held.Value.WinSCPProcessLock.Dispose() }
+                }
+            }
+            Clear-BRAVOSelfTestOwnedRuntimeModules -StartIndex $keepLockOwnedStart -FunctionBaseline $keepLockFunctionBaseline
+            if ($keepLockHadLogPath) { $global:logPath = $keepLockPreviousLogPath }
+            else { Remove-Variable -Name logPath -Scope Global -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $keepLockRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'DataRestore/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive' } }
+
+    if (Enter-BRAVOSelfTestSection -Name 'DataRestore/OperationLockWaitLogsOnceWithHolder') { try {
+    # Очікування операційного lock: одне повідомлення з власником (консоль і
+    # журнал), а власні метадані читаються, поки lock утримується. Start-Sleep
+    # підмінено: на 3-му опитуванні holder відпускає lock.
+    & {
+        $opLockOwnedStart = $script:BRAVOSelfTestOwnedRuntimeModules.Count
+        $opLockRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVOSelfTest_DrOpLock_{0}" -f [guid]::NewGuid().ToString('N'))
+        $opLockHolder = $null
+        $opLockFunctionNames = @('Start-Sleep', 'Write-DataRestoreLog', 'Enter-BRAVODataRestoreOperationLock', 'Read-BRAVOOperationLockHolder')
+        $opLockFunctionBaseline = @{}
+        foreach ($opLockFunctionName in $opLockFunctionNames) {
+            $opLockPriorFunction = Get-Item -LiteralPath "function:$opLockFunctionName" -ErrorAction SilentlyContinue
+            if ($null -ne $opLockPriorFunction) { $opLockFunctionBaseline[$opLockFunctionName] = $opLockPriorFunction.ScriptBlock }
+        }
+        try {
+            [void](New-Item -ItemType Directory -Path $opLockRoot -Force -ErrorAction Stop)
+            $opLockPath = Join-Path $opLockRoot 'BRAVO_OPERATION.lock'
+            $opLockStubs = @'
+function Start-Sleep {
+    param([int]$Seconds)
+    $script:opLockSleepCalls++
+    if ($script:opLockSleepCalls -ge 3) { $script:opLockHolder.Dispose() }
+}
+function Write-DataRestoreLog { param([string]$Message, [string]$Level = 'INFO', [switch]$Console) $script:opLockEntries.Add("$Level|$Message") }
+'@
+            $opLockModule = New-BRAVOSelfTestRuntimeModule `
+                -SourceText (
+                    [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1'), [Text.Encoding]::UTF8) + "`n" +
+                    [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.System\BRAVO.System.psm1'), [Text.Encoding]::UTF8) + "`n" +
+                    $opLockStubs) `
+                -FunctionNames $opLockFunctionNames `
+                -PreferLastDefinitionOnDuplicate
+            $opLockHolder = [IO.File]::Open($opLockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+            $opLockBytes = [Text.Encoding]::UTF8.GetBytes('{"pid":4242,"operation":"Archive","startedAt":"2026-09-30T23:00:00.0000000+03:00"}')
+            $opLockHolder.Write($opLockBytes, 0, $opLockBytes.Length)
+            $opLockHolder.Flush()
+
+            $opLockRun = & $opLockModule {
+                param($LockPath, $Holder)
+                $script:opLockHolder = $Holder
+                $script:opLockSleepCalls = 0
+                $script:opLockEntries = New-Object 'System.Collections.Generic.List[string]'
+                $script:operationLockSettings = @{ Path = $LockPath }
+                $script:schedulerSettings = @{ OperationLockWaitMinutes = 360 }
+                $script:ScriptVersion = 'self-test'
+                $script:ConfigPath = 'self-test'
+                $output = @(Enter-BRAVODataRestoreOperationLock 6>&1)
+                $result = @($output | Where-Object { $_ -isnot [Management.Automation.InformationRecord] })[0]
+                try {
+                    $held = Read-BRAVOOperationLockHolder -Path $LockPath
+                    $secondWriterBlocked = $false
+                    try {
+                        ([IO.File]::Open($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite)).Dispose()
+                    } catch {
+                        $secondWriterBlocked = $true
+                    }
+                } finally {
+                    if ($null -ne $result.Stream) { $result.Stream.Dispose() }
+                }
+                [pscustomobject]@{
+                    Success = [bool]$result.Success
+                    SleepCalls = $script:opLockSleepCalls
+                    Console = @($output | Where-Object { $_ -is [Management.Automation.InformationRecord] } | ForEach-Object { [string]$_.MessageData })
+                    Entries = @($script:opLockEntries)
+                    Held = $held
+                    SecondWriterBlocked = $secondWriterBlocked
+                }
+            } $opLockPath $opLockHolder
+
+            Test-BRAVOCondition `
+                -Condition (
+                    $opLockRun.Success -and $opLockRun.SleepCalls -ge 3 -and
+                    $opLockRun.Console.Count -eq 1 -and
+                    $opLockRun.Console[0].Contains('operation=Archive') -and
+                    $opLockRun.Console[0].Contains('pid=4242') -and
+                    $opLockRun.Entries.Count -eq 1 -and
+                    $opLockRun.Entries[0] -ceq ('INFO|' + $opLockRun.Console[0])
+                ) `
+                -Name 'DataRestore/OperationLockWaitLogsOnceWithHolder' `
+                -Failure "очікування операційного lock має давати рівно одне повідомлення з власником (консоль і INFO); опитувань: $($opLockRun.SleepCalls); консоль: $($opLockRun.Console -join ' | '); журнал: $($opLockRun.Entries -join ' | ')"
+            Test-BRAVOCondition `
+                -Condition (
+                    $null -ne $opLockRun.Held -and
+                    $opLockRun.Held.Operation -ceq 'DataRestore' -and
+                    $opLockRun.Held.Pid -eq $PID -and
+                    $opLockRun.SecondWriterBlocked
+                ) `
+                -Name 'DataRestore/OperationLockHolderReadableWhileHeld' `
+                -Failure "поки DataRestore тримає lock, метадані власника мають читатися, а другий записувач — не проходити; власник: $($opLockRun.Held | ConvertTo-Json -Compress); другий записувач заблокований: $($opLockRun.SecondWriterBlocked)"
+        } finally {
+            if ($null -ne $opLockHolder) { $opLockHolder.Dispose() }
+            Clear-BRAVOSelfTestOwnedRuntimeModules -StartIndex $opLockOwnedStart -FunctionBaseline $opLockFunctionBaseline
+            Remove-Item -LiteralPath $opLockRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'DataRestore/OperationLockWaitLogsOnceWithHolder' } }

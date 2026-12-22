@@ -48,7 +48,8 @@ runbook за кожним кодом завершення, із розділом
 
 ## 1. Системні вимоги
 
-- 64-бітна Windows для повного сценарію обслуговування;
+- 64-бітна Windows (вбудований `7za.exe` — лише x64, тому на 32-бітній
+  Windows не працюють ні архівація, ні обслуговування);
 - локальні права адміністратора для встановлення завдань і керування службами;
 - доступний VSS на локальних томах із `MODEL`, `BLOG` і `BRAVOEXCH` (див.
   застереження щодо `diskshadow.exe` нижче, якщо ці компоненти на різних
@@ -62,8 +63,8 @@ runbook за кожним кодом завершення, із розділом
 | Рівень | Системи |
 |---|---|
 | **Supported** | Windows Server 2019+, Windows 10/11, Windows PowerShell 5.1 |
-| **Legacy best-effort** | Windows Server 2012 R2, Windows Server 2016 (без гарантій) |
-| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.0 |
+| **Legacy best-effort** | Windows Server 2012, Windows Server 2012 R2, Windows Server 2016, Windows 8/8.1 або PowerShell 4.0 (без гарантій) |
+| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.x і старіше, PowerShell 5.0 (оновіть до WMF 5.1) |
 
 > **Застереження (Windows 10/11, підтверджено 2026-09-01):** `diskshadow.exe`
 > — компонент, гарантовано доступний на Windows Server, але на клієнтських
@@ -269,7 +270,8 @@ $global:pathSettings = @{
 > розділ 4, підрозділ «Джерела конфігурації та секретів у 5.3».
 
 Рекомендований спосіб — `.\BRAVO_CONFIGURATOR.ps1`: інтерактивний GUI поверх
-`BRAVO.local.config` — schema-driven форма з усіма 138 override-ключами,
+`BRAVO.local.config` — schema-driven форма з усіма ключами каталогу
+`BRAVO.local.config.example`,
 presets, керуванням Credential Manager, попереднім переглядом ефективної
 конфігурації і атомарним застосуванням (backup + перевірка хешу +
 автоматичний rollback при помилці). Ручне редагування `BRAVO.local.config`
@@ -278,8 +280,10 @@ presets, керуванням Credential Manager, попереднім пере�
 
 Перед першим запуском перевірте, чи потрібні override для таких секцій
 (ключі задаються в `BRAVO.local.config` через dot-path, наприклад
-`'pathSettings.BackupRoot' = 'E:\ARCHIV'`; повний канонічний перелік і
-значення за замовчуванням — `BRAVO.local.config.example`):
+`'pathSettings.BackupRoot' = 'E:\ARCHIV'`; каталог ключів із прикладами —
+`BRAVO.local.config.example`; значення в ньому — приклади, не обов'язково
+дефолти; канонічні дефолти — `Get-BRAVODefaultConfiguration`,
+`modules\BRAVO.Configuration`):
 
 | Секція | Що перевірити |
 |---|---|
@@ -802,11 +806,13 @@ Manager зупиняють запуск. Placeholder формально валі
 | `BRAVO_ARCHIV` | параметри установи (некоректні або Credential Manager недоступний) | запуск зупиняється | `1` (поза контрактом `BRAVO.ExitCodes`) |
 | `BRAVO_MAINTENANCE` | пароль архівів | запуск зупиняється до будь-яких дій | `31` |
 | `BRAVO_MAINTENANCE` | webhook потрібного каналу (режим сповіщень не `none`) | запуск зупиняється | `31` |
+| `BRAVO_MAINTENANCE -RecoverServices` | webhook потрібного каналу | служби відновлюються; сповіщення не надходять лише в канал без webhook; недоставка — `ERROR` у журналі прогону або, якщо lock тримає `BRAVO_ARCHIV`, `WARNING` у `BRAVO_MAINTENANCE_<дата>_RECOVER_PAUSE.log` | — |
 | `BRAVO_MAINTENANCE` | SFTP-логін/пароль | SFTP-частина trace-архівації й вивантаження власного журналу пропускається з `WARNING` | — |
 | `BRAVO_HEALTH` | webhook потрібного каналу (режим сповіщень не `none`) | перевірки не виконуються | `30` |
 | `BRAVO_HEALTH` | SFTP- або SMB-логін/пароль | відповідна перевірка фіксується як проблема | `70` |
 | `BRAVO_DATA_RESTORE` | пароль архівів; SFTP-логін/пароль для `-Source SFTP` | відновлення не починається | `31` |
 | `BRAVO_RESTORE_TEST` | пароль архівів | drill не виконується | `90` |
+| `BRAVO_RESTORE_TEST` | webhook потрібного каналу | сповіщення не надсилається, причина — у консолі та журналі `LOGS\HELPERS` (з `-AsJson` — лише в журналі); результат drill не змінюється | — |
 | `BRAVO_BAZA_RECONCILE` | SFTP-логін/пароль | перегляд мутацій (`-ListOnly` або запуск без `-Accept`/`-AcceptAll`) облікових даних не читає й завершується `0`; не виконується лише прийняття мутацій (`-Accept`/`-AcceptAll`) | `31` (лише в режимі прийняття) |
 | `BRAVO_NOTIFICATION_TEST` | webhook | тест не пройдено | `31` |
 | BSYSTEM Operations (усі runtime) | API-ключ і bootstrap-секрет | `WARNING` у журналі; події буферизуються в локальному outbox (`%ProgramData%\BRAVO\State\Outbox`) до enrollment, але не більше 500: найстаріші витісняються в `Outbox\DeadLetter` (зберігаються 200 найновіших), звідки після enrollment автоматично не доставляються | — |
@@ -926,8 +932,11 @@ Self-test перевіряє синтаксис усіх PowerShell-файлів
 
 **Що `-Suite` НЕ робить.** Він не пропускає inline-тіло кореневого
 `BRAVO_SELF_TEST.ps1`: фрагменти не самодостатні й споживають фікстури,
-які готує саме воно. Тому економія обмежена зверху — корінь це 961 з 2107
-перевірок і 188.6 с із 477.5 с сумарного часу suite-ів.
+які готує саме воно. Тому економія обмежена зверху — корінь це суттєва частка
+перевірок і часу suite-ів. Точні числа застарівають і тут не фіксуються:
+актуальний вимір дає Timing summary (або профіль
+`BRAVO_SELFTEST_PROFILE=1`) на потрібному SHA, див.
+`docs/engineering/selftest-performance/`.
 
 **Вибірковий прогін не може вважатися доказом.** Він друкує
 `SELF-TEST PARTIAL: <фрагменти>` замість `SELF-TEST PASSED`, а підсумок
@@ -1461,6 +1470,14 @@ legacy `synchronize -mirror` застосовується лише за явно
 запитуються і не перезаписуються. Завдання оновлюються відповідно до поточного
 `schedulerSettings`.
 
+### Оновлення з 5.2.6 до 5.3.0
+
+Перенесіть налаштування сервера в `BRAVO.local.config` **до** оновлення:
+після нього завдання Планувальника більше не читають `BRAVO.config`, тож замість
+неперенесених значень діяли б дефолти. `Update-BRAVOServer.ps1` у такому разі
+зупиняється до будь-яких змін. Кроки, змінені дефолти й нові завдання —
+[`docs/BRAVO_526_TO_530_UPGRADE_NOTES.md`](docs/BRAVO_526_TO_530_UPGRADE_NOTES.md).
+
 ### Оновлення з 5.2.2 і раніше: перевірка `ExcludedDrives` і `MinimumFreeSpaceGB`
 
 5.2.3 перевела перевірку вільного місця (`BRAVO_ARCHIV`/`BRAVO_MAINTENANCE`)
@@ -1834,28 +1851,24 @@ health > лише попередження. Код `90` має найвищий 
 
 ### Гілки та release channel
 
-`VERSION.json.releaseChannel` — це лише **нейтральний fallback**
-(`"stable"`), однаковий на обох гілках у git. Реальний release channel
-визначається динамічно під час завантаження конфігурації
-(`Resolve-BRAVOReleaseChannelFromGit`, `BRAVO_CONFIG_LOADER.ps1`): якщо
-поруч є каталог `.git`, значення читається напряму з `.git/HEAD`
-(без виклику `git.exe`, який може бути відсутній на production-сервері):
+Канал релізу зберігається в самому пакеті: `VERSION.json.releaseChannel` —
+єдине джерело значення (`RELEASE_POLICY.md`, розділи 5.3 і 5.4), на гілках
+він різний:
 
-| Гілка | Ефективний `releaseChannel` | Призначення |
+| Гілка / комплект | `releaseChannel` у `VERSION.json` | Призначення |
 |---|---|---|
-| `developer` | `development` | Поточна розробка; може містити ще не повністю перевірені зміни |
-| `master`/`main` | `stable` | Стабільний стан для production-розгортання |
-| інша гілка / detached HEAD | статичне значення з `VERSION.json` (`stable`) | fallback, коли гілку не вдалося однозначно визначити |
-| без `.git` (розгорнутий production-сервер) | статичне значення з `VERSION.json` (`stable`) | дистрибутив копіюється файлами, не клонується |
+| `developer` | `development` (`X.Y.Z-dev.N`) або `prerelease` (`X.Y.Z-rc.N`) | Поточна розробка й кандидати; може містити ще не повністю перевірені зміни |
+| `master` | `stable` (`X.Y.Z`) | Стабільний стан для production-розгортання |
+| без `.git` (розгорнутий сервер) | значення з `VERSION.json` розгорнутого комплекту | комплект із `developer` лишається `development`/`prerelease`, а не `stable` |
 
-Раніше `releaseChannel` зберігався як буквальне значення, що вручну
-різнилося між гілками — кожен merge `developer` → `master` вимагав
-окремого follow-up commit, а fast-forward-мержі могли мовчки протягнути
-значення в неправильний бік і в той, і в інший бік (AUD-016). Тепер
-джерело не потребує ручного редагування цього поля взагалі:
-`BRAVO_SELF_TEST.ps1` перевіряє, що на `developer` ефективний channel —
-`development` (з `ReleaseChannelSource=git-branch`), а на `master`/`main`
-— ніколи не `development`.
+`Resolve-BRAVOReleaseChannelFromGit` (`BRAVO_CONFIG_LOADER.ps1`) каналу не
+визначає: якщо поруч є `.git`, вона лише дає перехресну перевірку
+(`ReleaseChannelMatchesGit`) — чи не суперечить записаний канал гілці.
+Відповідність гілки, версії й каналу механічно перевіряє
+`ci\Test-BRAVOReleasePolicy.ps1` у CI, а `BRAVO_SELF_TEST.ps1` — що канал
+узято саме з `VERSION.json` (поле `ReleaseChannelSource`). Скрипти
+`deploy\` розгортають лише `stable`, якщо оператор не дозволив інший канал
+явно (`-AllowPrereleaseChannel`).
 
 Повний перелік вимог до релізу (версіонування, CI-ворота, required
 checks, acceptance) — у `RELEASE_POLICY.md` у корені репозиторію.

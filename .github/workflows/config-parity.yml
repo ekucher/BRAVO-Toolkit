@@ -63,9 +63,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Least privilege: the job only reads the repository.
+permissions:
+  contents: read
+
 jobs:
   config-parity:
     name: ${{ github.event_name == 'pull_request' && 'Config parity (BRAVO_CONFIG_LOADER)' || 'Config parity (BRAVO_CONFIG_LOADER) (push)' }}
+    timeout-minutes: 30
     runs-on: windows-latest
     steps:
       # fetch-depth: 0 ОБОВ'ЯЗКОВИЙ, і тепер із двох причин.
