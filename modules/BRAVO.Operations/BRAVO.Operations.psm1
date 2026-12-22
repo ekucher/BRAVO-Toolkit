@@ -1782,10 +1782,24 @@ function Test-BRAVOOperationsEventRejectedStatus {
         @(403, 404, 405, 407, 408, 429) -notcontains [int]$StatusCode)
 }
 
+function Get-BRAVOOperationsDrainFailureText {
+    # Причина зупинки дренажу для журналу: HTTP-код, а для 403/404/405/407 —
+    # що перевірити. Лише код, без адреси, ключа й тексту винятку: ApiBaseUrl
+    # може містити облікові дані.
+    param([AllowNull()]$StatusCode)
+
+    if ($null -eq $StatusCode) { return 'немає HTTP-відповіді: мережа або таймаут' }
+    if (@(403, 404, 405, 407) -contains [int]$StatusCode) {
+        return "HTTP $StatusCode — перевірте operationsReportingSettings.ApiBaseUrl або проксі"
+    }
+    return "HTTP $StatusCode — API зараз недоступний"
+}
+
 function Send-BRAVOOperationsEnvelope {
     # Спільна логіка "спробувати негайно; на transient збій -> outbox; на
-    # 401 -> інвалідизація credential; на іншу 4xx -> dead-letter" для
-    # event і heartbeat. Never-throw.
+    # 401 -> інвалідизація credential; на відхилення самої події
+    # (Test-BRAVOOperationsEventRejectedStatus) -> dead-letter" для event і
+    # heartbeat. Never-throw.
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$ApiBaseUrl,
@@ -1854,7 +1868,8 @@ function Send-BRAVOOperationsEnvelope {
             }
             return $false
         }
-        # Мережевий збій / timeout / 5xx / 429 — transient, у durable outbox.
+        # Мережевий збій / timeout / 5xx / 408 / 429 — transient; 403/404/405/407 —
+        # помилка адреси, проксі чи доступу, а не події. Усе — у durable outbox.
         Add-BRAVOOperationsOutboxItem -Kind $Kind -EventId $EventId -OccurredAtUtc $OccurredAtUtc `
             -SchemaVersion $SchemaVersion -ApiPath $ApiPath -RequestBody $RequestBody `
             -AttemptCount 1 -LastError $_.Exception.Message
@@ -2042,8 +2057,8 @@ function Invoke-BRAVOOperationsOutboxDrain {
                     continue
                 }
                 # Review finding (thread 3, unbounded stall on a dead API):
-                # transient збій цього item означає, що транспорт/сервер
-                # зараз недоступний — решта items у цій пачці впадуть так
+                # transient збій цього item (або 403/404/405/407) означає, що
+                # транспорт/сервер/адреса зараз недоступні — решта items у цій пачці впадуть так
                 # само, кожен по повному TimeoutSeconds. Раніше дренаж
                 # ішов далі й з'їдав увесь MaxDrainDurationSeconds-бюджет
                 # (плюс overshoot на останній таймаут) у КОЖНОМУ прогоні
@@ -2055,7 +2070,7 @@ function Invoke-BRAVOOperationsOutboxDrain {
                 Update-BRAVOOperationsOutboxItemAfterFailure -Item $item -LastError $_.Exception.Message
                 $remainingAfterTransient = @($items).Count - $processedCount
                 Write-BRAVOOperationsLog -Level 'WARNING' `
-                    -Message "Дренаж Operations outbox зупинено після першого transient збою (транспорт/таймаут/5xx/429) — API зараз недоступний, решта items не перевірялась цим прогоном: $remainingAfterTransient. Спроба повториться на наступній події/heartbeat."
+                    -Message "Дренаж Operations outbox зупинено після першого збою ($(Get-BRAVOOperationsDrainFailureText -StatusCode $statusCode)); решта items не перевірялась цим прогоном: $remainingAfterTransient. Спроба повториться на наступній події/heartbeat."
                 return 'transient'
             }
         }

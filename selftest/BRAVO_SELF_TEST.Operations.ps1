@@ -446,7 +446,11 @@
     # 403/404/405/407 при дренажі описують адресу, проксі чи доступ, а не
     # вміст події: черга має лишитися в outbox, а дренаж -- зупинитися після
     # першої спроби, як при 503. 400 лишається відхиленням події (dead-letter).
-    foreach ($endpointStatus in @(403, 404, 405, 407)) {
+    # Журнал називає код і підказує перевірити адресу чи проксі, а не пише
+    # про недоступний API; ключ і облікові дані з ApiBaseUrl туди не йдуть.
+    # 503 -- контроль: код є, підказки про адресу немає.
+    $endpointCredentialBaseUrl = 'https://opsuser:OpsUrlSecret@ops.example.invalid'
+    foreach ($endpointStatus in @(403, 404, 405, 407, 503)) {
         $endpointErrorDir = Join-Path $opsSelfTestRoot "EndpointError$endpointStatus"
         Set-BRAVOOpsSelfTestStateDirectory -Directory $endpointErrorDir
         $global:BRAVOOpsSelfTestHttpQueue.Clear()
@@ -462,7 +466,8 @@
                     -AttemptCount 0
             } $endpointSeedIndex
         }
-        $endpointOutcome = Invoke-BRAVOOperationsOutboxDrain -ApiBaseUrl $opsSettings.ApiBaseUrl -ApiKey 'test-api-key' `
+        $endpointLogPath = Start-BRAVOOpsSelfTestLogCapture
+        $endpointOutcome = Invoke-BRAVOOperationsOutboxDrain -ApiBaseUrl $endpointCredentialBaseUrl -ApiKey 'test-api-key' `
             -CredentialTargets $opsCredentialTargets -TimeoutSeconds 5
         $endpointOutbox = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue)
         $endpointDeadLetter = @(Get-ChildItem -LiteralPath (Join-Path $endpointErrorDir 'Outbox\DeadLetter') -Filter '*.json' -File -ErrorAction SilentlyContinue)
@@ -472,6 +477,17 @@
             $global:BRAVOOpsSelfTestHttpCalls.Count -eq 1
         ) -Name "Operations/EndpointError${endpointStatus}KeepsQueueInOutbox" `
           -Failure "HTTP $endpointStatus -- помилка адреси/проксі/доступу: черга лишається в outbox, дренаж зупиняється після першої спроби; outcome=$endpointOutcome outbox=$($endpointOutbox.Count) deadLetter=$($endpointDeadLetter.Count) http=$($global:BRAVOOpsSelfTestHttpCalls.Count)"
+        $endpointLogMessages = @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $endpointLogPath)
+        $endpointLogText = $endpointLogMessages -join "`n"
+        Test-BRAVOCondition -Condition (
+            $endpointLogMessages.Count -eq 1 -and
+            $endpointLogText.Contains("HTTP $endpointStatus") -and
+            $endpointLogText.Contains('ApiBaseUrl') -eq ($endpointStatus -ne 503) -and
+            $endpointLogText.Contains('недоступний') -eq ($endpointStatus -eq 503) -and
+            -not $endpointLogText.Contains('test-api-key') -and
+            -not $endpointLogText.Contains('OpsUrlSecret')
+        ) -Name "Operations/EndpointError${endpointStatus}LogNamesStatus" `
+          -Failure "WARNING дренажу має містити HTTP $endpointStatus, підказку про ApiBaseUrl/проксі лише для 403/404/405/407 і жодних секретів; журнал: $endpointLogText"
     }
 
     # Файл outbox, який зараз не читається (тримає інший процес), -- не
