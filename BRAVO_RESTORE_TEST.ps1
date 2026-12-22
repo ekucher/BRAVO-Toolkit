@@ -678,7 +678,15 @@ try {
                     -RoutingTable $notificationRoutingTable `
                     -CredentialTargets $credentialSettings.Targets)
             } catch {
-                Add-RestoreDrillResult WARN "Сповіщення" $null $null 0 0 $_.Exception.Message
+                # Збій доставки — вторинний ефект (docs/engineering/
+                # runtime-invariants.md): він не є результатом перевірки
+                # відновлюваності. Раніше тут додавався WARN-результат, і
+                # успішний drill завершувався кодом 10 з хибним поясненням
+                # «немає верифікованого backup», а status-файл лишався 0.
+                Write-Warning (
+                    "Не вдалося надіслати сповіщення restore drill (результат перевірки не змінено): " +
+                    (Protect-BRAVOLogSecret -Text ([string]$_.Exception.Message))
+                )
             }
         }
     }

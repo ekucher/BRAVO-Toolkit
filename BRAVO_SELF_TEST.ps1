@@ -7320,6 +7320,40 @@ Import-Module -Name (Join-Path $Dir 'Host.psm1') -ErrorAction Stop
         ) `
         -Name 'RestoreDrill/UsesCanonicalNotificationPipeline' `
         -Failure 'BRAVO_RESTORE_TEST.ps1 мусить надсилати WARN/FAIL через канонічний конвеєр BRAVO.Notifications (Send-BRAVONotification: route за severity -> route-специфічний credential -> payload-guard -> chunks), без legacy targets і без прямого transport-виклику'
+    # Збій доставки сповіщення не є результатом перевірки: справжній блок
+    # сповіщення з BRAVO_RESTORE_TEST.ps1 виконується з канонічною відправкою,
+    # що кидає виняток; перелік результатів drill мусить лишитися незмінним.
+    $restoreDrillAst = [System.Management.Automation.Language.Parser]::ParseInput($restoreTestScriptText, [ref]$null, [ref]$null)
+    $restoreDrillNotificationBlock = $restoreDrillAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.IfStatementAst] -and
+        $node.Clauses[0].Item1.Extent.Text -eq '-not $SkipNotification'
+    }, $true)
+    $restoreDrillDeliveryProbe = & {
+        param([string]$BlockText)
+        $script:restoreDrillResults = New-Object 'System.Collections.Generic.List[object]'
+        $script:restoreDrillResults.Add([pscustomobject]@{ Status = 'PASS'; Component = 'MODEL'; Detail = 'ok' })
+        $script:selectedRestoreGenerationId = 'SELFTEST'
+        $script:restoreDrillSendAttempts = 0
+        $SkipNotification = $false
+        $NotifyOnSuccess = $true
+        $bravoSettings = @{ NotificationMode = 'all'; NotificationProvider = 'discord'; InstitutionName = 'X'; InstitutionCode = '00000000' }
+        $credentialSettings = @{ Targets = @{} }
+        function Get-HostInformation { return $null }
+        function New-BRAVOOperatorNotificationMessage { return 'message' }
+        function Send-BRAVONotification { $script:restoreDrillSendAttempts++; throw 'webhook недоступний' }
+        function Add-RestoreDrillResult { param($Status, $Component) $script:restoreDrillResults.Add([pscustomobject]@{ Status = $Status; Component = $Component; Detail = '' }) }
+        $null = $SkipNotification; $null = $NotifyOnSuccess; $null = $bravoSettings; $null = $credentialSettings
+        . ([scriptblock]::Create($BlockText)) 3>$null
+        [pscustomobject]@{
+            Attempts = $script:restoreDrillSendAttempts
+            Statuses = (@($script:restoreDrillResults | ForEach-Object { [string]$_.Status }) -join ',')
+        }
+    } $restoreDrillNotificationBlock.Extent.Text
+    Test-BRAVOCondition `
+        -Condition ($restoreDrillDeliveryProbe.Attempts -eq 1 -and $restoreDrillDeliveryProbe.Statuses -eq 'PASS') `
+        -Name 'RestoreDrill/NotificationFailureDoesNotChangeResult' `
+        -Failure "збій доставки сповіщення не повинен додавати результат перевірки (код 10 і хибне «немає верифікованого backup»); спроб=$($restoreDrillDeliveryProbe.Attempts), статуси=$($restoreDrillDeliveryProbe.Statuses)"
     # (2) Credential Setup: групи Slack/Discord розгортаються рівно в
     # канальні General+Alerts дескриптори; legacy літерали відсутні в
     # активному коді Setup.
