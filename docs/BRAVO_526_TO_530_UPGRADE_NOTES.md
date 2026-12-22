@@ -180,13 +180,18 @@ Unblock-File -LiteralPath '<шлях до BRAVO-Toolkit-5.3.0.zip>'
 `BRAVO.local.config` містить ключі 5.3 (розділ 1). У такому разі виконайте
 ручний відкат нижче.
 
-Трьох нових завдань із розділу 4 версія 5.2.6 не знає й не прибирає. Після
-автоматичного відкату видаліть ті, що лишилися:
+Трьох нових завдань із розділу 4 версія 5.2.6 не знає й не прибирає. Знайдіть ті,
+що лишилися після автоматичного відкату:
 
 ```powershell
-Get-ScheduledTask -TaskPath '\BRAVO\' |
-    Where-Object { @('BRAVO_RESTORE_VERIFY', 'BRAVO_SERVICE_RECOVERY', 'BRAVO_ARCHIV_CATCHUP') -contains $_.TaskName } |
-    Unregister-ScheduledTask -Confirm:$false
+$old = @(Get-ScheduledTask | Where-Object { @('BRAVO_RESTORE_VERIFY', 'BRAVO_SERVICE_RECOVERY', 'BRAVO_ARCHIV_CATCHUP') -contains $_.TaskName })
+$old | Select-Object TaskPath, TaskName, State
+```
+
+Якщо у списку лише завдання BRAVO, видаліть їх:
+
+```powershell
+$old | Unregister-ScheduledTask -Confirm:$false
 ```
 
 Автоматичний відкат повертає й синхронізацію BAZA 5.2.6, яка перезаписує файли у
@@ -217,11 +222,35 @@ Get-ScheduledTask -TaskPath '\BRAVO\' |
 
 | Зупинилися | Стан сервера | Що робити |
 |---|---|---|
-| після кроку 0 або 1 | працює 5.3 | можна відкласти. Якщо прибирали ключі 5.3, поверніть їх із `BRAVO.local.config.5.3` |
-| після кроку 2 | файли 5.3, **завдань і копій немає** | продовжте з кроку 3 або залиште 5.3: виконайте команду кроку 5, вона поверне завдання 5.3 |
-| під час кроку 3 | суміш версій, **завдань і копій немає** | не запускайте скрипти BRAVO; крок 0, потім крок 3 до результату `True` |
+| після кроку 0 або 1 | працює 5.3 | продовжте або відкладіть, виконавши пункт 2 «Повернення на 5.3» |
+| після кроку 2 | файли 5.3, **завдань і копій немає** | крок 0, потім крок 3 — або «Повернення на 5.3», пункти 2–4 |
+| під час кроку 3 | суміш версій, **завдань і копій немає** | не запускайте скрипти BRAVO; крок 0, потім крок 3 до `True` — або «Повернення на 5.3» |
 | після кроку 3 або 4 | файли 5.2.6, **завдань і копій немає** | крок 0, потім кроки 4 і 5 |
 | після кроку 5 | завдання є, але можуть завершуватися з кодом `35` | обов'язково крок 6 |
+
+**Повернення на 5.3**, якщо відкат вирішили не завершувати. Спершу крок 0.
+
+1. Файли (лише якщо починали крок 3):
+
+   ```powershell
+   $back = Invoke-BRAVODeployExactRestore -RuntimeRoot $runtime -BackupRoot $kit53 -StagedRoot $kit53 -ExcludeFiles $excludeFiles -ExcludeDirs $excludeDirs
+   $check = Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $runtime -ManifestPath "$kit53\RUNTIME_MANIFEST.json" -ExcludeDirs $excludeDirs
+   $back.Errors
+   $check.Problems
+   'Комплект 5.3 цілий: ' + ($check.IsMatch -and @($back.Errors).Count -eq 0)
+   ```
+
+   Очікувано: лише `Комплект 5.3 цілий: True`. Якщо файл зайнятий, закрийте програму,
+   що його тримає, або перезавантажте Windows і повторіть.
+2. Конфігурація 5.3:
+
+   ```powershell
+   if (Test-Path -LiteralPath $saved) { Copy-Item -LiteralPath $saved -Destination "$runtime\BRAVO.local.config" -Force }
+   ```
+
+3. Завдання (якщо виконували крок 2): команди кроку 5. Очікувано `0`, а у списку є й
+   `BRAVO BAZA Synchronization` та три нові завдання з розділу 4.
+4. Якщо виконували крок 4, зніміть дозвіл командою з кроку 7.
 
 #### Крок 0. Шляхи й перевірка комплектів
 
@@ -234,6 +263,9 @@ $runtime = 'C:\Program Files\BRAVO-Toolkit'
 $backup  = 'C:\Program Files\BRAVO-Toolkit.old_5.2.6_<дата_час>'
 $kit53   = '<розпакований комплект 5.3.0>'
 $copy    = "$runtime.before_rollback"
+$saved   = "$runtime\BRAVO.local.config.5.3"
+$names   = @('BRAVO_ARCHIV', 'BRAVO_MAINTENANCE', 'BRAVO_ARCHIV_HEALTH', 'BRAVO_RESTORE_RECOVERY',
+    'BRAVO BAZA Synchronization', 'BRAVO_RESTORE_VERIFY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_SERVICE_RECOVERY')
 $excludeFiles = @('BRAVO.config', 'BRAVO.local.config', 'TOOLS_INTEGRITY.json', 'WinSCP.ini', 'BRAVO_OPERATION.lock')
 $excludeDirs  = @('LOGS', 'MODEL', 'BLOG', 'BRAVOEXCH', 'BAZA', 'BAZA_WWW', 'artifacts')
 . "$kit53\deploy\BRAVO.Deploy.Rollback.ps1"
@@ -263,6 +295,14 @@ foreach ($d in @($backup, $kit53)) {
 
 #### Крок 1. Конфігурація, яку прочитає 5.2.6
 
+Спершу збережіть файл 5.3. Наявну копію повтор не перезапише:
+
+```powershell
+if ((Test-Path -LiteralPath "$runtime\BRAVO.local.config") -and -not (Test-Path -LiteralPath $saved)) {
+    Copy-Item -LiteralPath "$runtime\BRAVO.local.config" -Destination $saved
+}
+```
+
 Відкрийте файл:
 
 ```powershell
@@ -283,45 +323,51 @@ BAZA у хмару й перезаписує там кожен файл, що в
 або розміром. Файли, які 5.3 заблокувала з кодом `50`, щоб не зіпсувати справну
 копію, перший же запуск перезаписав би без збереження старої версії. Рядок
 вимикає лише це завдання. BAZA й далі передають нічна архівація та health-check;
-за типового режиму `backupMonitoring.SFTP.BAZA.Mode = 'IncrementalAppendOnly'`
-вони змінені файли наосліп не перезаписують (якщо на сервері задано інший режим,
-зупиніться й спершу узгодьте це з адміністратором BRAVO). Заблоковані файли розберіть за
-`OPERATIONS.md` («Розв'язання мутацій»). Не запускайте на 5.2.6 вручну
-`BRAVO_ARCHIV.ps1 -SyncBAZA`.
+у режимі `IncrementalAppendOnly` вони змінені файли наосліп не перезаписують.
+Заблоковані файли розберіть за `OPERATIONS.md` («Розв'язання мутацій»). Не
+запускайте на 5.2.6 вручну `BRAVO_ARCHIV.ps1 -SyncBAZA`.
 
 Перевірте файл завантажувачем 5.2.6 (команда нічого не змінює):
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; . '$backup\BRAVO_CONFIG_LOADER.ps1'; Import-BravoConfiguration -ConfigRoot '$runtime' -ConfigPath '$runtime\BRAVO.config' -RuntimeRoot '$backup'; 'BAZASync.Enabled = ' + `$global:schedulerSettings.BAZASync.Enabled"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "`$ErrorActionPreference = 'Stop'; . '$backup\BRAVO_CONFIG_LOADER.ps1'; Import-BravoConfiguration -ConfigRoot '$runtime' -ConfigPath '$runtime\BRAVO.config' -RuntimeRoot '$backup'; Import-Module '$backup\modules\BRAVO.ArchiveRuntime\BRAVO.ArchiveRuntime.psd1'; 'BAZASync.Enabled = ' + `$global:schedulerSettings.BAZASync.Enabled; 'BAZA.Mode = ' + (Get-BRAVOBazaSyncModeEffective)"
 ```
 
-Очікувано: `BAZASync.Enabled = False`. `True` — рядок не додано. Якщо помилка називає
-ключі `BRAVO.local.config`, збережіть копію:
+Очікувано: `BAZASync.Enabled = False` і `BAZA.Mode = IncrementalAppendOnly`.
 
-```powershell
-Copy-Item -LiteralPath "$runtime\BRAVO.local.config" -Destination "$runtime\BRAVO.local.config.5.3"
-```
+- `BAZASync.Enabled = True` — рядок не додано.
+- Інший `BAZA.Mode` (наприклад, `Legacy`) — 5.3 цього значення з `BRAVO.config` не
+  читала, а в 5.2.6 воно поверне перезапис у хмарі й у нічну архівацію. Виправте
+  `Mode` у блоці `BAZA` файлу `BRAVO.config` на `"IncrementalAppendOnly"`. Не
+  додавайте цей ключ до `BRAVO.local.config`: 5.3 з ним не запуститься.
+- Помилка називає ключі `BRAVO.local.config` — приберіть їх і
+  `configSchemaVersion`.
 
-Потім приберіть названі ключі й `configSchemaVersion` і повторіть перевірку.
+Після правки повторіть перевірку.
 
 #### Крок 2. Видалити завдання
 
+Знайдіть завдання за назвами: шлях у Планувальнику на сервері міг бути змінений.
+
 ```powershell
-$names = @('BRAVO_ARCHIV', 'BRAVO_MAINTENANCE', 'BRAVO_ARCHIV_HEALTH', 'BRAVO_RESTORE_RECOVERY',
-    'BRAVO BAZA Synchronization', 'BRAVO_RESTORE_VERIFY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_SERVICE_RECOVERY')
-$tasks = @(Get-ScheduledTask -TaskPath '\BRAVO\' -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.TaskName })
-if (@($tasks | Where-Object { $_.State -eq 'Running' }).Count -gt 0) {
+$tasks = @(Get-ScheduledTask | Where-Object { $names -contains $_.TaskName })
+$tasks | Select-Object TaskPath, TaskName, State
+```
+
+Очікувано: завдання BRAVO з одним шляхом, типово `\BRAVO\`. Якщо є чуже завдання з
+такою самою назвою, лишіть лише свої:
+`$tasks = @($tasks | Where-Object { $_.TaskPath -eq '<шлях BRAVO>' })`. Порожній
+список на сервері, де завдання ще не видаляли, — зупиніться.
+
+```powershell
+if (@($tasks | Get-ScheduledTask | Where-Object { $_.State -eq 'Running' }).Count -gt 0) {
     'СТОП: завдання виконується. Нічого не видалено, дочекайтеся завершення й повторіть.'
 } else {
     $tasks | Unregister-ScheduledTask -Confirm:$false
 }
 ```
 
-```powershell
-Get-ScheduledTask -TaskPath '\BRAVO\' -ErrorAction SilentlyContinue | Select-Object TaskName, State
-```
-
-Очікувано: у списку немає жодного завдання BRAVO.
+Повторіть перший блок. Очікувано: завдань BRAVO немає.
 
 #### Крок 3. Повернути файли 5.2.6
 
@@ -366,7 +412,7 @@ if ($copyOk) {
 Очікувано: лише рядок `Комплект 5.2.6 цілий: True`. `False` — рядки вище називають
 причину (наприклад, відкритий файл): усуньте її й повторіть цей блок. Немає
 `True` або `False` — функція не спрацювала: крок 0 і знову цей крок. Без `True`
-далі не йдіть.
+далі не йдіть; якщо повтори не допомагають — «Повернення на 5.3».
 
 #### Крок 4. Дозволити старішу версію
 
@@ -410,7 +456,7 @@ $LASTEXITCODE
 виводу й повторіть.
 
 ```powershell
-Get-ScheduledTask -TaskPath '\BRAVO\' | Select-Object TaskName, State
+Get-ScheduledTask | Where-Object { $names -contains $_.TaskName } | Select-Object TaskPath, TaskName, State
 ```
 
 | Завдання | Очікувано |
@@ -420,7 +466,7 @@ Get-ScheduledTask -TaskPath '\BRAVO\' | Select-Object TaskName, State
 | `BRAVO BAZA Synchronization` | **немає**. Якщо є, одразу вимкніть командою нижче й перевірте крок 1 |
 
 ```powershell
-Disable-ScheduledTask -TaskPath '\BRAVO\' -TaskName 'BRAVO BAZA Synchronization'
+Get-ScheduledTask -TaskName 'BRAVO BAZA Synchronization' | Disable-ScheduledTask
 ```
 
 Не використовуйте тут `BRAVO_SETUP.ps1`: він починає з `BRAVO_DRY_RUN.ps1`, а той у
@@ -432,13 +478,20 @@ Disable-ScheduledTask -TaskPath '\BRAVO\' -TaskName 'BRAVO BAZA Synchronization'
 #### Крок 6. Перевірити завдання `SYSTEM` і служби
 
 ```powershell
-Start-ScheduledTask -TaskPath '\BRAVO\' -TaskName 'BRAVO_ARCHIV_HEALTH'
+$health = @(Get-ScheduledTask -TaskName 'BRAVO_ARCHIV_HEALTH')
+$health | Select-Object TaskPath, TaskName, State
+```
+
+Очікувано: один рядок зі шляхом BRAVO.
+
+```powershell
+$health | Start-ScheduledTask
 ```
 
 Повторюйте, доки `LastTaskResult` не перестане бути `267009` («ще виконується»):
 
 ```powershell
-(Get-ScheduledTaskInfo -TaskPath '\BRAVO\' -TaskName 'BRAVO_ARCHIV_HEALTH').LastTaskResult
+($health | Get-ScheduledTaskInfo).LastTaskResult
 ```
 
 | Результат | Що робити |
@@ -474,5 +527,5 @@ $env:BRAVO_ALLOW_DOWNGRADE = $null
 ```
 
 Потім приберіть рядок `schedulerSettings.BAZASync.Enabled` з `BRAVO.local.config`,
-поверніть потрібні ключі з `BRAVO.local.config.5.3` і перезавантажте Windows, щоб
-змінну не бачили й процеси, запущені раніше.
+поверніть потрібні ключі з `BRAVO.local.config.5.3`, видаліть цю копію й
+перезавантажте Windows, щоб змінну не бачили й процеси, запущені раніше.
