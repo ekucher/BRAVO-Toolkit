@@ -1140,21 +1140,10 @@ function Format-BackupAge {
 function Get-FileSHA512 {
     param([string]$Path)
 
-    $stream = $null
-    $hasher = $null
-    try {
-        $stream = [System.IO.File]::OpenRead($Path)
-        $hasher = [System.Security.Cryptography.SHA512]::Create()
-        $hashBytes = $hasher.ComputeHash($stream)
-        return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
-    } finally {
-        if ($stream) {
-            $stream.Dispose()
-        }
-        if ($hasher) {
-            $hasher.Dispose()
-        }
-    }
+    # Канонічний Get-BRAVOFileHash (BRAVO.Compatibility, #498): буфер 1 MiB і
+    # та сама фабрика хешера, що в Archive/retention. Нижній регістр
+    # результату лишається контрактом цієї функції.
+    return (Get-BRAVOFileHash -Path $Path -Algorithm SHA512).Hash.ToLowerInvariant()
 }
 
 function Get-ExpectedArchiveSHA512 {
