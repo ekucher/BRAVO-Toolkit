@@ -5538,9 +5538,13 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
             'Remove-BRAVOWinSCPSensitiveTemporaryScript', 'ConvertTo-BRAVOSshHostKeyFingerprint',
             'Test-BRAVOWinSCPAvailable', 'Invoke-BRAVODataRestoreWinSCPScript')
         $keepLockFunctionBaseline = @{}
+        # [Diagnostics.Process], а не Get-Process: його затіняє стаб
+        # $dataRestoreModule цього ж suite. Власний процес розпізнається за
+        # унікальним каталогом фікстури у шляху.
+        $keepLockRootName = Split-Path -Leaf $keepLockRoot
         $keepLockGetStubProcesses = {
-            @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-                    try { $_.Path -eq $keepLockStubPath } catch { $false }
+            @([Diagnostics.Process]::GetProcessesByName('WinSCP.com') | Where-Object {
+                    try { $_.MainModule.FileName.Contains($keepLockRootName) } catch { $false }
                 })
         }
         try {
