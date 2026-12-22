@@ -32,7 +32,9 @@
 - [ ] `README.md`/`SECURITY.md` оновлені, якщо змінилась поведінка,
       конфігурація, модель безпеки чи підтримувані версії ОС.
 - [ ] `BRAVO_SELF_TEST.ps1` пройдено повністю на Windows PowerShell 5.1
-      (`SELF-TEST PASSED`, без жодного `[FAIL]`).
+      (`SELF-TEST PASSED`, без жодного `[FAIL]`, 0 рядків `[НЕДОСТУПНО]` і 0
+      перерваних секцій; дві останні умови перевіряються вручну за логом:
+      `SELF-TEST PASSED` і код 0 друкуються й з `[НЕДОСТУПНО]`).
 - [ ] `BRAVO_DRY_RUN.ps1 -TestAccess` пройдено під production task account
       (`SYSTEM`): source enumerate/metadata read, VSS capability та real
       create/write/read/delete probes для RuntimeRoot\LOGS, SystemLogRoot,

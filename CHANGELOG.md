@@ -53,6 +53,21 @@
   Runtime-поведінка не змінилась.
 
 - **Docs: виправлено твердження, що розійшлися з кодом і релізами.** Дефолт `AutoArchiveMutationThreshold` (`25`), модель каналу релізу, стан перевірок і напрямів у ROADMAP, SECURITY, THREAT_MODEL, OPERATIONS і TODO_FEATURES; фактичний захист гілки `developer` у RELEASE_POLICY, RELEASE_CHECKLIST і SECURITY; у CHANGELOG повернуто розділи `5.2.6` і `5.2.6-rc.1` зі `master`.
+- **Perf/docs: пришвидшення SELF_TEST OPT-01…12 (PR #534, злито в `developer` 2026-10-30) і виправлення застарілих чисел (#555).**
+  Додано baseline (OPT-01) та opt-in профіль секцій `BRAVO_SELFTEST_PROFILE=1` (OPT-02); окремі перевірки
+  пришвидшено без видалення тестових ID (OPT-03/06/07: parse-memo, AST-перевірки без scriptblock на вузол,
+  розбір Markdown; OPT-08: health- і maintenance-проби в одному child-процесі); OPT-11 — лише аналіз
+  паралелізму (`docs/engineering/selftest-performance/parallelism-inventory.md`). Результат OPT-12 за
+  `results.md`: медіана повного прогону −7,8 % (−81,8 с; 17:25,5 → 16:03,7; 3 пари на гілці
+  `perf/selftest-optimization`, база `1c45476c`, не вимір на поточному `developer`); ціль плану −20–30 % не
+  досягнута; вибірка мала, P95 не оцінювався. **Виправлення:** запис нижче про «961 з 2107 перевірок і 188.6 с
+  із 477.5 с» застарів; такі числа більше не фіксуються в `README.md`, коментарі `BRAVO_SELF_TEST.ps1` і
+  `parallelism-inventory.md` — актуальний вимір дає Timing summary (або профіль) на потрібному SHA. Також
+  уточнено документацію: умова приймання Full (0 `[НЕДОСТУПНО]`, 0 перерваних секцій) перевіряється вручну, CI
+  enforce-ить лише код завершення 0; Credential Manager `BRAVO_SELF_TEST_SECURESTRING` у корені self-test
+  реальний, а не заглушка; станом на 2026-11-16 workflow `host-11-selftest.yml` не зареєстрований у GitHub
+  Actions; live-стан branch protection перевірено 2026-11-16 (`master`: 6 required checks, `strict` і
+  `enforce_admins` увімкнено; `developer` не захищено); P1.5 у `ROADMAP.md` позначено частково виконаним.
 - **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
 - **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
   site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не

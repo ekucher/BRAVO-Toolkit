@@ -995,7 +995,8 @@ production-реліз може повторно повернути вже вип
 ### 13.3. Перелік required checks
 
 Канонічний перелік імен, які мусять бути налаштовані як required для
-`master` і `developer`:
+`master` і `developer` (бажана політика; перевірений live-стан і дата
+перевірки — нижче в цьому розділі та в §13.4):
 
 - `Parser / BOM / JSON`
 - `PSScriptAnalyzer`
@@ -1112,7 +1113,7 @@ GitHub UI і команду `PUT` нижче повторно:** вони опи
 | Параметр | Значення | Підстава |
 | --- | --- | --- |
 | Вимога Pull Request | так, без обов'язкових схвалень (`required_approving_review_count: 0`) | §13.2 вимагає CI для PR; кількості схвалень ця політика не встановлює, а автор PR і власник репозиторію — один обліковий запис (GitHub не дозволяє схвалити власний PR). Інше число — окреме рішення власника |
-| Required checks | 6 канонічних (§13.3) + `Config parity (BRAVO_CONFIG_LOADER)` | §13.3, §14.4; передумову «check створюється на кожному PR» перевірено live |
+| Required checks | 6 канонічних (§13.3) + `Config parity (BRAVO_CONFIG_LOADER)` | Config parity входить лише в ЦІЛЬОВИЙ перелік `developer`; до канонічного переліку §13.3 (що вже мусить бути налаштоване) її переносять після застосування цього налаштування й live-перевірки, як сказано в примітці §13.3. §14.4; передумову «check створюється на кожному PR» перевірено live |
 | `strict` (гілка мусить бути актуальною) | `false` | §13.2 — на відміну від `master` (§13.1) |
 | `enforce_admins` | `true` | прецедент PR #61 (§13.3): обхід адміністратором не повинен бути можливим |
 | force push | заборонено | §13.2 |
@@ -1127,7 +1128,8 @@ GitHub UI і команду `PUT` нижче повторно:** вони опи
    лишити вимкненим.
 4. Увімкнути Require status checks to pass before merging;
    Require branches to be up to date before merging лишити
-   **вимкненим**; у пошуку додати рівно сім перевірок:
+   **вимкненим**; у пошуку додати рівно сім перевірок (шість канонічних
+   з §13.3 і `Config parity` як цільову, ще не канонічну):
    `Parser / BOM / JSON`, `PSScriptAnalyzer`, `BRAVO_SELF_TEST.ps1`,
    `BRAVO_DATA_RESTORE_MATRIX_TEST.ps1`, `Secret scanning (gitleaks)`,
    `GitGuardian Security Checks`, `Config parity (BRAVO_CONFIG_LOADER)`
