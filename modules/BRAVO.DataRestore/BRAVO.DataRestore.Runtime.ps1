@@ -879,17 +879,33 @@ function Enter-BRAVODataRestoreOperationLock {
         $deadline = (Get-Date).AddMinutes($waitMinutes)
         $stream = $null
         $lastLockError = $null
+        $lockWaitStartedAt = $null
         do {
             try {
                 $stream = [System.IO.File]::Open(
                     $lockPath,
                     [System.IO.FileMode]::OpenOrCreate,
                     [System.IO.FileAccess]::ReadWrite,
-                    [System.IO.FileShare]::None
+                    # Read, а не None — як в Archive/Maintenance: другого
+                    # записувача lock так само не пускає, але метадані власника
+                    # лишаються читабельними (Read-BRAVOOperationLockHolder).
+                    [System.IO.FileShare]::Read
                 )
             } catch {
                 $lastLockError = $_.Exception.Message
                 if ((Get-Date) -lt $deadline) {
+                    # Одне повідомлення на все очікування: без нього оператор
+                    # аварійного відновлення бачив би порожню консоль до
+                    # OperationLockWaitMinutes (типово 360 хв).
+                    if ($null -eq $lockWaitStartedAt) {
+                        $lockWaitStartedAt = Get-Date
+                        $holderDescription = 'невідомо (lock ще не опубліковано або читання наразі неможливе)'
+                        $holderInfo = Read-BRAVOOperationLockHolder -Path $lockPath
+                        if ($null -ne $holderInfo) { $holderDescription = [string]$holderInfo.Description }
+                        $lockWaitMessage = "Очікую звільнення операційного lock ($lockPath); тримає: $holderDescription; максимум очікування $waitMinutes хв."
+                        Write-Host $lockWaitMessage -ForegroundColor Yellow
+                        Write-DataRestoreLog -Message $lockWaitMessage -Level 'INFO'
+                    }
                     Start-Sleep -Seconds 30
                 }
             }
