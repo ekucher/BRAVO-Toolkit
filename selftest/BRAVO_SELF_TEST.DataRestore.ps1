@@ -1502,6 +1502,117 @@ function Invoke-BRAVODataRestoreWinSCPScript {
         }
     }
 
+    # --- 6.6b. Завантаження архіву й sidecar з SFTP (аудит BT-DUET-004):
+    # РЕАЛЬНА Invoke-BRAVODataRestoreSftpArchiveFetch з реальними парсером
+    # WinSCP-XML і перевіркою ArchiveSize; test double — лише транспорт.
+    # Раніше функція не мала жодного посилання в тестах: захист від
+    # обрізаного архіву, чужого шляху в manifest-і й відмови передачі не
+    # перевірявся. Дочірня область — за конвенцією #163.
+    & {
+        $fetchStubs = @'
+function Write-DataRestoreLog { param([string]$Message, [string]$Level) }
+function Invoke-BRAVODataRestoreWinSCPScript {
+    param([string[]]$Commands, [int]$TimeoutSeconds)
+    $script:FetchCalls.Add([string]::Join("`n", $Commands))
+    if ($script:FetchMode -eq 'SessionFailed') { return [pscustomobject]@{ Success = $false; Xml = $null; Error = 'session-failed' } }
+    $namespaceUri = 'http://winscp.net/schema/session/1.0'
+    $document = New-Object System.Xml.XmlDocument
+    $session = $document.CreateElement('session', $namespaceUri)
+    [void]$document.AppendChild($session)
+    foreach ($command in $Commands) {
+        $paths = [regex]::Matches($command, '"([^"]+)"')
+        $remotePath = $paths[0].Groups[1].Value
+        $localPath = $paths[1].Groups[1].Value
+        $isSidecar = $localPath.EndsWith('.sha512')
+        if (-not ($isSidecar -and $script:FetchMode -eq 'SidecarMissing')) {
+            $length = if ($isSidecar) { 10 } elseif ($script:FetchMode -eq 'Truncated') { 63 } else { 64 }
+            [IO.File]::WriteAllBytes($localPath, (New-Object byte[] $length))
+        }
+        $download = $document.CreateElement('download', $namespaceUri)
+        $fileName = $document.CreateElement('filename', $namespaceUri)
+        [void]$fileName.SetAttribute('value', $remotePath)
+        [void]$download.AppendChild($fileName)
+        $result = $document.CreateElement('result', $namespaceUri)
+        $isRefused = ($script:FetchMode -eq 'FileRefused' -and -not $isSidecar)
+        [void]$result.SetAttribute('success', $(if ($isRefused) { 'false' } else { 'true' }))
+        [void]$download.AppendChild($result)
+        [void]$session.AppendChild($download)
+    }
+    return [pscustomobject]@{ Success = $true; Xml = $document; Error = $null }
+}
+'@
+        $fetchModule = New-BRAVOSelfTestRuntimeModule `
+            -SourceText ($dataRestoreRuntimeTextForTests + [Environment]::NewLine + $fetchStubs) `
+            -PreferLastDefinitionOnDuplicate `
+            -FunctionNames @('Write-DataRestoreLog', 'Invoke-BRAVODataRestoreWinSCPScript',
+                'Invoke-BRAVODataRestoreSftpArchiveFetch', 'Get-BRAVODataRestoreSftpDirectoryForComponent',
+                'Get-BRAVODataRestoreSftpTransferTimeoutSeconds', 'Get-BRAVODataRestoreWinSCPDownloads',
+                'New-BRAVODataRestoreWinSCPNamespaceManager', 'Test-BRAVODataRestoreArchiveSize')
+        $fetchRoot = Join-Path ([IO.Path]::GetTempPath()) ('bravo_dr_fetch_' + [guid]::NewGuid().ToString('N'))
+        $invokeFetch = {
+            param([string]$Case, [string]$Mode, [string]$ManifestArchivePath)
+            $caseRoot = Join-Path $fetchRoot $Case
+            $modelStaging = Join-Path $caseRoot 'MODEL'
+            [void][IO.Directory]::CreateDirectory($modelStaging)
+            [IO.File]::WriteAllText((Join-Path $modelStaging 'old.mdz.filepart'), 'stale')
+            $manifest = [pscustomobject]@{ components = [pscustomobject]@{
+                    MODEL = [pscustomobject]@{ ArchivePath = $ManifestArchivePath; ArchiveSize = 64 } } }
+            $outcome = & $fetchModule {
+                param($Manifest, $StagingRoot, $Mode)
+                $script:FetchMode = $Mode
+                $script:FetchCalls = New-Object System.Collections.Generic.List[string]
+                $script:hashFileExtension = '.sha512'
+                $script:sftpDirectories = @{ MODEL = '/remote/model'; Blog = '/remote/blog'; BravoExch = '/remote/exch' }
+                $script:backupMonitoring = $null
+                $staged = $null
+                $message = ''
+                try {
+                    $staged = Invoke-BRAVODataRestoreSftpArchiveFetch -Manifest $Manifest -ComponentTypes @('MODEL') -StagingGenerationRoot $StagingRoot
+                } catch { $message = [string]$_.Exception.Message }
+                [pscustomobject]@{ Staged = $staged; Message = $message; Calls = $script:FetchCalls.ToArray() }
+            } $manifest $caseRoot $Mode
+            $outcome | Add-Member -MemberType NoteProperty -Name ModelStaging -Value $modelStaging
+            return $outcome
+        }
+        try {
+            $fetchOk = & $invokeFetch 'ok' 'Ok' 'lab_20260808_154300.mdz'
+            Test-BRAVOCondition -Condition (
+                $fetchOk.Message -eq '' -and $null -ne $fetchOk.Staged -and
+                [string]$fetchOk.Staged['MODEL'].ArchivePath -eq (Join-Path $fetchOk.ModelStaging 'lab_20260808_154300.mdz') -and
+                [string]$fetchOk.Staged['MODEL'].HashPath -eq (Join-Path $fetchOk.ModelStaging 'lab_20260808_154300.mdz.sha512') -and
+                @($fetchOk.Calls).Count -eq 1 -and
+                ([string]$fetchOk.Calls[0]).Contains('get -resumesupport=on "/remote/model/lab_20260808_154300.mdz"') -and
+                -not (Test-Path -LiteralPath (Join-Path $fetchOk.ModelStaging 'old.mdz.filepart'))
+            ) -Name 'DataRestore/SftpArchiveFetchStagesArchiveAndSidecar' `
+                -Failure "архів і sidecar мають потрапити в staging компонента, а застарілий .filepart — зникнути; помилка='$($fetchOk.Message)' виклики=$(@($fetchOk.Calls) -join ' | ')"
+
+            $fetchTruncated = & $invokeFetch 'truncated' 'Truncated' 'lab_20260808_154300.mdz'
+            Test-BRAVOCondition -Condition (
+                $null -eq $fetchTruncated.Staged -and $fetchTruncated.Message.Contains('63 байт') -and $fetchTruncated.Message.Contains('64 байт')
+            ) -Name 'DataRestore/SftpArchiveFetchRejectsTruncatedArchive' `
+                -Failure "архів, коротший за ArchiveSize у manifest-і, має бути відхилений, навіть якщо WinSCP повідомив успіх; помилка='$($fetchTruncated.Message)'"
+
+            $fetchProblems = @(foreach ($fetchMode in @('SessionFailed', 'FileRefused', 'SidecarMissing')) {
+                    $fetchFailed = & $invokeFetch $fetchMode $fetchMode 'lab_20260808_154300.mdz'
+                    if ($null -ne $fetchFailed.Staged -or $fetchFailed.Message -eq '') { $fetchMode }
+                })
+            Test-BRAVOCondition -Condition ($fetchProblems.Count -eq 0) `
+                -Name 'DataRestore/SftpArchiveFetchFailsClosedOnTransferProblems' `
+                -Failure "відмова сеансу, відмова окремого файлу й відсутній sidecar мають зупиняти відновлення; пропущено: $($fetchProblems -join ', ')"
+
+            $fetchTraversal = & $invokeFetch 'traversal' 'Ok' '../../outside/evil.mdz'
+            $fetchNotArchive = & $invokeFetch 'notarchive' 'Ok' 'evil.exe'
+            Test-BRAVOCondition -Condition (
+                $null -ne $fetchTraversal.Staged -and
+                [string]$fetchTraversal.Staged['MODEL'].ArchivePath -eq (Join-Path $fetchTraversal.ModelStaging 'evil.mdz') -and
+                $null -eq $fetchNotArchive.Staged -and $fetchNotArchive.Message -ne '' -and @($fetchNotArchive.Calls).Count -eq 0
+            ) -Name 'DataRestore/SftpArchiveFetchUsesOnlySafeBasenameFromManifest' `
+                -Failure "шлях origin-сервера з manifest-а має зводитися до basename у staging, а не-.mdz — відхилятися ДО передачі; traversal='$($fetchTraversal.Message)' notArchive='$($fetchNotArchive.Message)'"
+        } finally {
+            if (Test-Path -LiteralPath $fetchRoot) { Remove-Item -LiteralPath $fetchRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
     # --- 6.7. Second restore safety review (PR #40): SFTP batch identity +
     # fail-closed on partial download failure. Той самий ізольований
     # $sftpFetchModule (реальна Invoke-BRAVODataRestoreSftpManifestFetch),
