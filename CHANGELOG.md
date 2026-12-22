@@ -3,14 +3,15 @@
 ## Не випущено (developer)
 
 - **CI: у `release-artifact.yml` право запису має лише окрема задача прикріплення до Release.** Складання й self-test працюють із `contents: read`; паралельні прогони одного тега не перетинаються.
-- **CI: релізний workflow запускає повний self-test у двох розкладках (#556).** На checkout перевіряються сценарії з `.git`, у розпакованому комплекті — те, що отримує оператор: дефекти на кшталт #575 видно лише там.
-- **CI: `release-artifact.yml` запускає повний `BRAVO_SELF_TEST.ps1` на checkout того самого коміта, а не в
-  `artifacts\release\staging` (OD-36, #556).** Staging — розпакований `git archive` без `.git`, а guard-и
-  `Framework/AffectedChangedPath.RealScenariosRunOnCi` і `Framework/AffectedRunner.RealScenariosRunOnCi` на
-  GitHub Actions вимагають `.git`. Порядок: checkout, перевірки (HEAD — 40-символьний SHA, чисте дерево
-  разом з untracked, немає `artifacts`), повний self-test (виклик як у `ci.yml`), лог self-test (завжди),
-  збирання, звірка `archiveCommit` у `release-manifest.json` з комітом, що пройшов self-test (порожнє
-  значення — помилка), upload-artifact, attach (умова без змін). Integrity-маніфести,
+- **CI: `release-artifact.yml` запускає повний `BRAVO_SELF_TEST.ps1` у двох розкладках (OD-36, #556).** Перший
+  прогін — на checkout того самого коміта: guard-и `Framework/AffectedChangedPath.RealScenariosRunOnCi` і
+  `Framework/AffectedRunner.RealScenariosRunOnCi` на GitHub Actions вимагають `.git`. Другий — у
+  `artifacts\release\staging` без `.git`, тобто в розкладці, яку отримує оператор: дефекти на кшталт #575 видно
+  лише там. Порядок: checkout, перевірки (HEAD — 40-символьний SHA, чисте дерево разом з untracked, немає
+  `artifacts`), self-test на checkout і його лог, збирання, звірка `archiveCommit` у `release-manifest.json` з
+  комітом, що пройшов self-test (порожнє значення — помилка), self-test комплекту і його лог (обидва логи
+  вивантажуються завжди), upload-artifact, attach. Задача `attach` перед прикріпленням звіряє SHA-256 архіву з
+  `.sha256` і `release-manifest.json`, а тег і коміт — з подією запуску (fail closed). Integrity-маніфести,
   `BRAVO_RUNTIME_GUARD.ps1`, `AGENT_FILES_IN_ARTIFACT` і cutover-гейти лишаються на staging у builder-і.
   Guard-и self-test не змінено. Зміну ще не перевірено прогоном workflow: `workflow_dispatch` потребує
   окремого дозволу власника, а на `developer` крок збирання падає з `PROVENANCE_STALE`, якщо HEAD не є

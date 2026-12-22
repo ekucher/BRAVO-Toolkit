@@ -33,9 +33,11 @@ param(
 # тому SHA-256 файлів збігаються з RUNTIME_MANIFEST.json / TOOLS_MANIFEST.json.
 #
 # Скрипт сам перевіряє розпакований комплект (обидва integrity-манифести
-# та BRAVO_RUNTIME_GUARD.ps1) і залишає staging-каталог для release-manifest
-# і ручного огляду; повний self-test workflow запускає на checkout того самого
-# коміта (OD-36), а не в staging (там немає .git).
+# та BRAVO_RUNTIME_GUARD.ps1) і залишає staging-каталог для release-manifest,
+# ручного огляду й self-test. Повний self-test release-artifact workflow
+# запускає окремими кроками двічі (OD-36, #556): на checkout того самого
+# коміта (сценарії, яким потрібен .git) і в цьому staging без .git (розкладка,
+# яку отримує оператор; дефекти на кшталт #575 видно лише там).
 #
 # Повний self-test НЕ запускається тут навмисно: локальний виклик цього
 # скрипта має бути швидким способом зібрати той самий артефакт вручну.
