@@ -2656,6 +2656,7 @@
                     return [pscustomobject]@{
                         Status = $script:StubStatus; Error = $null; Uploaded = 0; AlreadyVerified = 0; Failed = 0
                         IncompatibleFiles = @(); MutationViolations = @(); RemoteConflicts = @(); AuditDriftFiles = @()
+                        FailedFiles = @(); AutoArchivedMutations = $null; HiddenSystemSkipped = 0; HiddenSystemExamples = @()
                     }
                 }
 '@ + "`n" + $sbFunctionAsts['Invoke-BRAVOBazaCanonicalSync'].Extent.Text)
@@ -2687,7 +2688,8 @@
             'Invoke-ManualBAZASFTPSynchronization', 'New-BRAVOTransferOperationResult',
             'Get-BRAVOManualSyncRunOutcomeLabel',
             # #561: диспетчер читає виключення компонента й журналює їх.
-            'Get-BAZAComponentExclusionsFromSettings', 'Write-BAZAExclusionsApplied'
+            'Get-BAZAComponentExclusionsFromSettings', 'Write-BAZAExclusionsApplied',
+            'Send-BAZAAutoArchiveAlert'
         )
         $sbDefinitions = (@($sbNeededFunctions | ForEach-Object { $sbFunctionAsts[$_].Extent.Text }) -join "`n`n")
         $sbSavedBackupMonitoring = $null
@@ -2715,7 +2717,30 @@
                 $bazaWWWPaths = @{ Source = '' }
                 $bazaWWWDetection = @{ Success = $false; Reason = 'не використовується' }
                 $sftpDirectories = @{ BAZA = 'baza_app'; BAZAWWW = 'baza_www' }
-                function Write-BRAVOLog { param($Component, $Message, $Level, [switch]$NoTimestamp) [void]$script:Messages.Add([string]$Message) }
+                $script:Notifications = New-Object System.Collections.Generic.List[object]
+                $script:NotificationShouldFail = $false
+                $script:NoSlack = $false
+                $script:notificationMode = 'all'
+                $script:notificationProvider = 'discord'
+                $script:notificationProviderDisplayName = 'Discord'
+                $script:notificationRequestTimeoutSeconds = 5
+                $script:logFile = 'C:\fake\LOGS\BRAVO_ARCHIV.log'
+                $ScriptBuildId = 'selftest'
+                function Protect-BRAVOLogSecret { param([string]$Text) return $Text }
+                function Protect-BRAVOEgressText {
+                    param($Text, $KnownSecret, $SecretSet, $Channel)
+                    return [pscustomobject]@{ Text = [string]$Text; Masked = $false; Omitted = $false; Reason = ''; Length = ([string]$Text).Length }
+                }
+                function Get-HostInformation { return [pscustomobject]@{ Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
+                # Маршрут, формат і розбиття — справжні з BRAVO.Notifications;
+                # замінено лише Credential Manager і сам webhook-запит.
+                function Get-BRAVOCredentialSecret { param([string]$Target) return "fake-webhook:$Target" }
+                function Send-BRAVOWebhookNotification {
+                    param($Provider, $WebhookUrl, $Message, $TimeoutSeconds)
+                    if ($script:NotificationShouldFail) { throw 'simulated webhook failure' }
+                    [void]$script:Notifications.Add([pscustomobject]@{ WebhookUrl = [string]$WebhookUrl; Message = [string]$Message })
+                }
+                function Write-BRAVOLog { param($Component, $Message, $Level, [switch]$NoTimestamp) [void]$script:Messages.Add("$Level|$Message") }
                 function Show-ScriptProgress { param($Status, $PercentComplete, [switch]$Completed) }
                 function Test-PathWithLog { param($Path, $Description, $CreateIfMissing) return (Test-Path -LiteralPath $Path) }
                 function Test-SFTPConfig { param([switch]$SynchronizationOnly, [switch]$BAZAOnly, [string[]]$NotInstalledComponents) return $true }
@@ -2762,12 +2787,16 @@
                     } finally { $lock.Stream.Dispose() }
                 }
 '@ + "`n" + $sbDefinitions)
+            $sbNotificationsText = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Notifications\BRAVO.Notifications.psm1'), [Text.Encoding]::UTF8)
+            # Без Import-Module на початку файлу: залежності замінено нижче.
+            . $sbModule.NewBoundScriptBlock([scriptblock]::Create($sbNotificationsText.Substring($sbNotificationsText.IndexOf('$script:BRAVODefaultNotificationRouting = @{'))))
             . $sbModule.NewBoundScriptBlock($sbDefinitionScript)
 
             $sbRun = {
                 param($Module, $Local, $State, $Session, $Mode = 'IncrementalAppendOnly', [int]$Threshold = 0, $AuditProvider = $null)
                 $global:stateRoot = $State
                 $global:backupMonitoring = @{
+                    InstitutionName = 'SITE'; InstitutionCode = '000'; NotificationRouting = $null; NotificationCredentialTargets = @{}
                     SFTP = @{
                         SynchronizationTimeoutSeconds = 60; OperationTimeoutSeconds = 60
                         BAZA = @{ Mode = $Mode; MutationPolicy = 'Fail'; StateRoot = $State; FullAuditEnabled = $true; FullAuditEveryDays = 7; AutoArchiveMutationThreshold = $Threshold }
@@ -2785,10 +2814,12 @@
                     $script:AuditProvider = $P
                     $script:LegacyMirrorCalls = 0
                     $script:EngineSessionCalls = 0
+                    $script:Messages.Clear()
+                    $script:Notifications.Clear()
                 } $Local $Session $provider
                 $result = & $Module { Invoke-ManualBAZASFTPSynchronization }
-                $calls = & $Module { [pscustomobject]@{ Legacy = $script:LegacyMirrorCalls; Engine = $script:EngineSessionCalls } }
-                return [pscustomobject]@{ Result = $result; LegacyCalls = $calls.Legacy; EngineCalls = $calls.Engine }
+                $calls = & $Module { [pscustomobject]@{ Legacy = $script:LegacyMirrorCalls; Engine = $script:EngineSessionCalls; Messages = $script:Messages.ToArray(); Notifications = $script:Notifications.ToArray() } }
+                return [pscustomobject]@{ Result = $result; LegacyCalls = $calls.Legacy; EngineCalls = $calls.Engine; Messages = @($calls.Messages); Notifications = @($calls.Notifications) }
             }
             $sbNewCase = {
                 param($Name)
@@ -2876,7 +2907,8 @@
             $sbCase6 = & $sbNewCase 'Incompatible'
             [void](New-BRAVOSelfTestBazaFile -Directory $sbCase6.Local -RelativePath 'seed.txt' -SizeBytes 10)
             [void](& $sbRun $sbModule $sbCase6.Local $sbCase6.State (New-BRAVOSelfTestFakeBazaSession))
-            $sbLongName = ('a' * 250) + '.txt'
+            # Ліміт — у байтах UTF-8 (248 + 4), а шлях лишається коротшим за MAX_PATH.
+            $sbLongName = ('я' * 124) + '.txt'
             [void](New-BRAVOSelfTestBazaFile -Directory $sbCase6.Local -RelativePath $sbLongName -SizeBytes 20)
             [void](New-BRAVOSelfTestBazaFile -Directory $sbCase6.Local -RelativePath 'ok_new.txt' -SizeBytes 30)
             $sbSession6 = New-BRAVOSelfTestFakeBazaSession
@@ -3023,6 +3055,221 @@
                 $sbRun12.Result.Results.SyncOutcomes['BAZA_APP'].Mode -eq 'IncrementalAppendOnly'
             ) -Name 'BazaSync/SyncBazaEmptyModeTreatedAsDefaultIncremental' `
               -Failure "порожній/пробільний BAZA.Mode має означати типовий IncrementalAppendOnly; Mode=$($sbRun12.Result.Results.SyncOutcomes['BAZA_APP'].Mode) Error=$($sbRun12.Result.Results.BAZA_APP.Error)"
+
+            # 20. Стан не записався після авто-архівування: INCOMPLETE з
+            #     причиною двигуна в КОЖНОМУ циклі, а не «нові передасть
+            #     наступний цикл»; після усунення причини файл передається.
+            $sbCase20 = & $sbNewCase 'StateSaveFailure'
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase20.Local -RelativePath 'a.txt' -SizeBytes 100)
+            $sbSession20 = New-BRAVOSelfTestFakeBazaSession
+            [void](& $sbRun $sbModule $sbCase20.Local $sbCase20.State $sbSession20 'IncrementalAppendOnly' 5)
+            [IO.File]::WriteAllBytes((Join-Path $sbCase20.Local 'a.txt'), (New-Object byte[] 150))
+            $sbStatePath20 = Get-BRAVOBazaStatePath -StateRoot $sbCase20.State -Component 'BAZA_APP'
+            # FileShare.Read: стан читається, але File.Replace неможливий.
+            $sbStateHandle20 = [IO.File]::Open($sbStatePath20, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $sbRun20a = & $sbRun $sbModule $sbCase20.Local $sbCase20.State $sbSession20 'IncrementalAppendOnly' 5
+                $sbRun20b = & $sbRun $sbModule $sbCase20.Local $sbCase20.State $sbSession20 'IncrementalAppendOnly' 5
+            } finally { $sbStateHandle20.Dispose() }
+            $sbErrors20 = @(@($sbRun20a, $sbRun20b) | ForEach-Object { [string]$_.Result.Results.BAZA_APP.Error })
+            $sbStatuses20 = @(@($sbRun20a, $sbRun20b) | ForEach-Object { [string]$_.Result.Results.SyncOutcomes['BAZA_APP'].Status })
+            Test-BRAVOCondition -Condition (
+                ($sbStatuses20 -join ',') -eq 'INCOMPLETE,INCOMPLETE' -and
+                $sbRun20a.Result.Success -eq $false -and $sbRun20b.Result.Success -eq $false -and
+                @($sbErrors20 | Where-Object { $_ -match 'не вдалося зберегти стан' -and $_ -match 'a\.txt' -and $_ -notmatch 'наступний цикл' }).Count -eq 2
+            ) -Name 'BazaSync/SyncBazaAutoArchiveStateSaveFailureIsIncompleteEveryCycle' `
+              -Failure "збій запису стану після авто-архівування: INCOMPLETE з причиною двигуна в обох циклах; Status=$($sbStatuses20 -join ',') Error=$($sbErrors20 -join ' / ')"
+            Test-BRAVOCondition -Condition (
+                @($sbRun20a.Notifications).Count -eq 1 -and @($sbRun20b.Notifications).Count -eq 0 -and
+                @($sbSession20.State.MoveFileCalls).Count -eq 1
+            ) -Name 'BazaSync/SyncBazaAutoArchiveStateSaveFailureNotifiesOnce' `
+              -Failure "повторний цикл без нового архівування не має дублювати сповіщення; 1-й=$(@($sbRun20a.Notifications).Count) 2-й=$(@($sbRun20b.Notifications).Count)"
+            [void](& $sbRun $sbModule $sbCase20.Local $sbCase20.State $sbSession20 'IncrementalAppendOnly' 5)
+            $sbRun20d = & $sbRun $sbModule $sbCase20.Local $sbCase20.State $sbSession20 'IncrementalAppendOnly' 5
+            Test-BRAVOCondition -Condition (
+                $sbRun20d.Result.Success -eq $true -and [int64]$sbSession20.State.RemoteSizes['/baza_app/a.txt'] -eq 150
+            ) -Name 'BazaSync/SyncBazaAutoArchiveRecoversAfterStateSaveFailure' `
+              -Failure "після відновлення запису стану нова версія має бути передана; Remote=$($sbSession20.State.RemoteSizes['/baza_app/a.txt'])"
+
+            # 21. Кожне авто-архівування в -SyncBAZA дає рівно одне сповіщення й рядок
+            #     INFO з файлами: код 0 (#285), Operations-подія — SUCCESS без імен
+            #     файлів, а Health уже бачить COMPLETE.
+            Test-BRAVOCondition -Condition (
+                @($sbRun8.Notifications).Count -eq 1 -and @($sbRun8b.Notifications).Count -eq 0 -and
+                $sbRun8.Notifications[0].WebhookUrl -eq 'fake-webhook:BRAVO_DISCORD_ALERTS_URL' -and
+                $sbRun8.Notifications[0].Message -match 'BAZA\\?_APP' -and $sbRun8.Notifications[0].Message -match 'a\.txt' -and
+                $sbRun8.Notifications[0].Message -match 'replaced\\?_' -and
+                @($sbRun1.Notifications).Count -eq 0 -and @($sbRun3.Notifications).Count -eq 0 -and
+                @($sbRun8.Messages | Where-Object { $_ -like 'INFO|BAZA_APP: MUTATION_AUTO_ARCHIVED:*a.txt*replaced_*' }).Count -eq 1 -and
+                @($sbRun1.Messages | Where-Object { $_ -match 'COMPLETE: ' }).Count -eq 0
+            ) -Name 'BazaSync/SyncBazaAutoArchiveSendsOneNotification' `
+              -Failure "авто-архівування: одне сповіщення в циклі події і жодного в наступному; подія=$(@($sbRun8.Notifications).Count) далі=$(@($sbRun8b.Notifications).Count) Messages=$($sbRun8.Messages -join ' / ')"
+            $sbArchiveOnce = {
+                param($Name, $Switches)
+                $case = & $sbNewCase $Name
+                [void](New-BRAVOSelfTestBazaFile -Directory $case.Local -RelativePath 'a.txt' -SizeBytes 100)
+                $session = New-BRAVOSelfTestFakeBazaSession
+                [void](& $sbRun $sbModule $case.Local $case.State $session 'IncrementalAppendOnly' 5)
+                [IO.File]::WriteAllBytes((Join-Path $case.Local 'a.txt'), (New-Object byte[] 150))
+                & $sbModule { param($S) if ($S.ContainsKey('Provider')) { $script:notificationProvider = $S.Provider }; $script:NoSlack = $S.NoSlack; $script:notificationMode = $S.Mode; $script:NotificationShouldFail = $S.Fail } $Switches
+                try { return (& $sbRun $sbModule $case.Local $case.State $session 'IncrementalAppendOnly' 5) }
+                finally { & $sbModule { $script:notificationProvider = 'discord'; $script:NoSlack = $false; $script:notificationMode = 'all'; $script:NotificationShouldFail = $false } }
+            }
+            $sbRun21Fail = & $sbArchiveOnce 'NotifyFail' @{ NoSlack = $false; Mode = 'all'; Fail = $true }
+            Test-BRAVOCondition -Condition (
+                $sbRun21Fail.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'MUTATION_AUTO_ARCHIVED' -and
+                $sbRun21Fail.Result.Success -eq $true -and $sbRun8.Result.Success -eq $true -and
+                [string]::IsNullOrEmpty([string]$sbRun21Fail.Result.Results.BAZA_APP.Error) -and
+                @($sbRun21Fail.Messages | Where-Object { $_ -like 'WARNING|Не вдалося відправити сповіщення*simulated webhook failure*' }).Count -eq 1
+            ) -Name 'BazaSync/SyncBazaNotificationFailureDoesNotChangeResult' `
+              -Failure "збій сповіщення має лишити результат циклу без змін і потрапити в журнал; Status=$($sbRun21Fail.Result.Results.SyncOutcomes['BAZA_APP'].Status) Messages=$($sbRun21Fail.Messages -join ' / ')"
+            $sbRun21Slack = & $sbArchiveOnce 'NotifySlack' @{ NoSlack = $false; Mode = 'errors_only'; Fail = $false; Provider = 'slack' }
+            Test-BRAVOCondition -Condition (
+                @($sbRun21Slack.Notifications).Count -eq 1 -and
+                $sbRun21Slack.Notifications[0].WebhookUrl -eq 'fake-webhook:BRAVO_SLACK_ALERTS_URL' -and
+                $sbRun21Slack.Notifications[0].Message.Contains('*.replaced_&lt;дата&gt;')
+            ) -Name 'BazaSync/SyncBazaAutoArchiveNotifiesSlackInErrorsOnlyMode' `
+              -Failure "NotificationMode=errors_only і Slack: сповіщення WARNING має йти в канал alerts з екранованими < >; Notifications=$(@($sbRun21Slack.Notifications).Count)"
+            $sbRun21NoSlack = & $sbArchiveOnce 'NotifyNoSlack' @{ NoSlack = $true; Mode = 'all'; Fail = $false }
+            $sbRun21None = & $sbArchiveOnce 'NotifyNone' @{ NoSlack = $false; Mode = 'none'; Fail = $false }
+            Test-BRAVOCondition -Condition (
+                @($sbRun21NoSlack.Notifications).Count -eq 0 -and @($sbRun21None.Notifications).Count -eq 0 -and
+                @(@($sbRun21NoSlack.Messages) + @($sbRun21None.Messages) | Where-Object { $_ -like 'INFO|Сповіщення про авто-архівування*вимкнено*' }).Count -eq 2
+            ) -Name 'BazaSync/SyncBazaAutoArchiveRespectsDisabledNotifications' `
+              -Failure "-NoSlack і NotificationMode=none мають вимикати сповіщення про авто-архівування"
+
+            # 22. Приховані/системні файли не передаються, але журнал їх називає
+            #     рівнем INFO (WARNING змінив би код нічного прогону 0 на 10).
+            $sbCase22 = & $sbNewCase 'Hidden'
+            foreach ($sbName22 in @('h1.txt', 'h2.txt', 'h3.txt', 'h4.txt')) {
+                [void](New-BRAVOSelfTestBazaFile -Directory $sbCase22.Local -RelativePath $sbName22 -SizeBytes 10)
+                [IO.File]::SetAttributes((Join-Path $sbCase22.Local $sbName22), $(if ($sbName22 -eq 'h4.txt') { [IO.FileAttributes]::System } else { [IO.FileAttributes]::Hidden }))
+            }
+            $sbSession22 = New-BRAVOSelfTestFakeBazaSession
+            $sbRun22 = & $sbRun $sbModule $sbCase22.Local $sbCase22.State $sbSession22
+            $sbHidden22 = @($sbRun22.Messages | Where-Object { $_ -match 'приховані й системні' })
+            Test-BRAVOCondition -Condition (
+                $sbRun22.Result.Success -eq $true -and $sbSession22.State.PutFilesCallCount -eq 0 -and
+                $sbHidden22.Count -eq 1 -and $sbHidden22[0] -like 'INFO|BAZA_APP*на SFTP: 4 (*' -and
+                ([regex]::Matches($sbHidden22[0], 'h\d\.txt')).Count -eq 3 -and
+                @($sbRun1.Messages | Where-Object { $_ -match 'приховані й системні' }).Count -eq 0
+            ) -Name 'BazaSync/SyncBazaReportsSkippedHiddenAndSystemFiles' `
+              -Failure "пропущені приховані/системні файли: один рядок INFO з кількістю і трьома прикладами, без передачі; Messages=$($sbRun22.Messages -join ' / ')"
+
+            # 23. Кілька категорій в одному циклі + невдале перейменування:
+            #     рядок помилки називає причину й кількість кожної категорії.
+            $sbCase23 = & $sbNewCase 'Combined'
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase23.Local -RelativePath 'a.txt' -SizeBytes 100)
+            $sbSession23 = New-BRAVOSelfTestFakeBazaSession
+            [void](& $sbRun $sbModule $sbCase23.Local $sbCase23.State $sbSession23 'IncrementalAppendOnly' 5)
+            [IO.File]::WriteAllBytes((Join-Path $sbCase23.Local 'a.txt'), (New-Object byte[] 150))
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase23.Local -RelativePath 'conflict.txt' -SizeBytes 100)
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase23.Local -RelativePath $sbLongName -SizeBytes 20)
+            $sbSession23.State.RemoteSizes['/baza_app/conflict.txt'] = [int64]55
+            $sbSession23.State.MoveFileShouldFail = $true
+            $sbRun23 = & $sbRun $sbModule $sbCase23.Local $sbCase23.State $sbSession23 'IncrementalAppendOnly' 5
+            $sbError23 = [string]$sbRun23.Result.Results.BAZA_APP.Error
+            $sbRenameError23 = [string]@($sbRun23.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult.AutoArchivedMutations.Failures)[0].Error
+            Test-BRAVOCondition -Condition (
+                $sbRun23.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'MUTATION_VIOLATION' -and
+                -not [string]::IsNullOrWhiteSpace($sbRenameError23) -and $sbError23.Contains($sbRenameError23) -and
+                $sbError23 -match 'іншого розміру на SFTP: 1' -and $sbError23 -match 'несумісні з SFTP імена: 1' -and
+                @($sbRun23.Notifications).Count -eq 0
+            ) -Name 'BazaSync/SyncBazaCombinedStatusNamesEveryCategoryAndRenameError' `
+              -Failure "рядок помилки має містити причину невдалого rename і кількість інших категорій; Error=$sbError23"
+
+            # 23b. Часткове архівування (другий rename не вдався): статус
+            #      MUTATION_VIOLATION, але вже заархівоване теж сповіщається.
+            $sbCase23b = & $sbNewCase 'PartialArchive'
+            foreach ($sbName23 in @('a.txt', 'b.txt')) { [void](New-BRAVOSelfTestBazaFile -Directory $sbCase23b.Local -RelativePath $sbName23 -SizeBytes 100) }
+            $sbSession23b = New-BRAVOSelfTestFakeBazaSession
+            [void](& $sbRun $sbModule $sbCase23b.Local $sbCase23b.State $sbSession23b 'IncrementalAppendOnly' 5)
+            foreach ($sbName23 in @('a.txt', 'b.txt')) { [IO.File]::WriteAllBytes((Join-Path $sbCase23b.Local $sbName23), (New-Object byte[] 150)) }
+            $sbSession23b | Add-Member -Force -MemberType ScriptMethod -Name MoveFile -Value {
+                param($sourcePath, $targetPath)
+                if ($this.State.MoveFileCalls.Count -gt 0) { throw 'simulated second rename failure' }
+                [void]$this.State.MoveFileCalls.Add("$sourcePath -> $targetPath")
+                $this.State.RemoteSizes[$targetPath] = $this.State.RemoteSizes[$sourcePath]
+                $this.State.RemoteSizes.Remove($sourcePath)
+            }
+            $sbRun23b = & $sbRun $sbModule $sbCase23b.Local $sbCase23b.State $sbSession23b 'IncrementalAppendOnly' 5
+            Test-BRAVOCondition -Condition (
+                $sbRun23b.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'MUTATION_VIOLATION' -and
+                @($sbRun23b.Notifications).Count -eq 1 -and
+                [string]$sbRun23b.Result.Results.BAZA_APP.Error -match 'replaced_<дата>: 1; .*simulated second rename failure'
+            ) -Name 'BazaSync/SyncBazaPartialAutoArchiveIsNotified' `
+              -Failure "часткове авто-архівування має дати сповіщення; Status=$($sbRun23b.Result.Results.SyncOutcomes['BAZA_APP'].Status) Notifications=$(@($sbRun23b.Notifications).Count) Error=$($sbRun23b.Result.Results.BAZA_APP.Error)"
+
+            # 24. #293: авто-архівування разом із конфліктом — статус
+            #     REMOTE_CONFLICT, але архівування теж сповіщається, а збій запису
+            #     стану не витісняє з Error шлях конфлікту.
+            $sbCase24 = & $sbNewCase 'ArchivedWithConflict'
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase24.Local -RelativePath 'a.txt' -SizeBytes 100)
+            $sbSession24 = New-BRAVOSelfTestFakeBazaSession
+            [void](& $sbRun $sbModule $sbCase24.Local $sbCase24.State $sbSession24 'IncrementalAppendOnly' 5)
+            [IO.File]::WriteAllBytes((Join-Path $sbCase24.Local 'a.txt'), (New-Object byte[] 150))
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase24.Local -RelativePath 'conflict.txt' -SizeBytes 100)
+            $sbSession24.State.RemoteSizes['/baza_app/conflict.txt'] = [int64]55
+            $sbStateHandle24 = [IO.File]::Open((Get-BRAVOBazaStatePath -StateRoot $sbCase24.State -Component 'BAZA_APP'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $sbRun24 = & $sbRun $sbModule $sbCase24.Local $sbCase24.State $sbSession24 'IncrementalAppendOnly' 5
+            } finally { $sbStateHandle24.Dispose() }
+            $sbError24 = [string]$sbRun24.Result.Results.BAZA_APP.Error
+            Test-BRAVOCondition -Condition (
+                $sbRun24.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'REMOTE_CONFLICT' -and
+                @($sbRun24.Notifications).Count -eq 1 -and $sbRun24.Notifications[0].Message -match 'a\.txt' -and
+                $sbError24 -match 'conflict\.txt \(local 100' -and $sbError24 -match 'не вдалося зберегти стан' -and
+                $sbError24 -match 'replaced_<дата>: 1'
+            ) -Name 'BazaSync/SyncBazaArchivedAlongsideConflictIsNotifiedAndErrorKept' `
+              -Failure "архівування разом із REMOTE_CONFLICT: одне сповіщення, обидві причини в Error; Notifications=$(@($sbRun24.Notifications).Count) Error=$sbError24"
+
+            # 25. Файл, змінений перед циклом із Full Audit: AUDIT_DRIFT, а не
+            #     архівування, щоцикла; RECONCILE його не показує; після ручного
+            #     перейменування копії на SFTP цикл передає файл (OPERATIONS.md).
+            $sbCase25 = & $sbNewCase 'AuditCycleMutation'
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase25.Local -RelativePath 'a.txt' -SizeBytes 100)
+            $sbSession25 = New-BRAVOSelfTestFakeBazaSession
+            [void](& $sbRun $sbModule $sbCase25.Local $sbCase25.State $sbSession25 'IncrementalAppendOnly' 5)
+            [IO.File]::WriteAllBytes((Join-Path $sbCase25.Local 'a.txt'), (New-Object byte[] 150))
+            $sbStatePath25 = Get-BRAVOBazaStatePath -StateRoot $sbCase25.State -Component 'BAZA_APP'
+            $sbStateObject25 = (Read-BRAVOBazaState -Path $sbStatePath25).State
+            $sbStateObject25.LastFullAuditUtc = (Get-Date).ToUniversalTime().AddDays(-30).ToString('o')
+            Save-BRAVOBazaState -Path $sbStatePath25 -State $sbStateObject25
+            $sbLocal25 = $sbCase25.Local
+            $sbProvider25 = {
+                param($Snapshot)
+                $pending = [pscustomobject]@{ IsDirectory = $false; Path = (Join-Path $sbLocal25 'a.txt'); Action = 'UploadUpdate'; Reason = 'інший розмір' }
+                return ConvertTo-BRAVOBazaFullAuditResult -ComparisonSuccess $true -ComparisonError $null -PendingFiles @($pending) -LocalDirectory $sbLocal25 -LocalSnapshot $Snapshot
+            }.GetNewClosure()
+            $sbRun25a = & $sbRun $sbModule $sbCase25.Local $sbCase25.State $sbSession25 'IncrementalAppendOnly' 5 $sbProvider25
+            $sbRun25b = & $sbRun $sbModule $sbCase25.Local $sbCase25.State $sbSession25 'IncrementalAppendOnly' 5
+            $sbReport25 = Get-BRAVOBazaMutationReport -Component 'BAZA_APP' -LocalDirectory $sbCase25.Local -StateRoot $sbCase25.State
+            $sbMoves25 = @($sbSession25.State.MoveFileCalls).Count
+            $sbRemote25 = [int64]$sbSession25.State.RemoteSizes['/baza_app/a.txt']
+            $sbSession25.State.RemoteSizes['/baza_app/a.txt.replaced_manual'] = $sbRemote25
+            $sbSession25.State.RemoteSizes.Remove('/baza_app/a.txt')
+            $sbRun25c = & $sbRun $sbModule $sbCase25.Local $sbCase25.State $sbSession25 'IncrementalAppendOnly' 5
+            Test-BRAVOCondition -Condition (
+                $sbRun25a.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'AUDIT_DRIFT' -and
+                $sbRun25b.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'AUDIT_DRIFT' -and
+                $sbMoves25 -eq 0 -and $sbRemote25 -eq 100 -and
+                [bool]$sbReport25.Success -and @($sbReport25.Mutations).Count -eq 0 -and
+                $sbRun25c.Result.Results.SyncOutcomes['BAZA_APP'].Status -eq 'COMPLETE' -and
+                [int64]$sbSession25.State.RemoteSizes['/baza_app/a.txt'] -eq 150
+            ) -Name 'BazaSync/SyncBazaMutationInAuditCycleIsDriftUntilRemoteRenamed' `
+              -Failure "зміна перед Full Audit: AUDIT_DRIFT щоцикла без rename, поза звітом RECONCILE, розблоковує ручний rename; a=$($sbRun25a.Result.Results.SyncOutcomes['BAZA_APP'].Status) b=$($sbRun25b.Result.Results.SyncOutcomes['BAZA_APP'].Status) c=$($sbRun25c.Result.Results.SyncOutcomes['BAZA_APP'].Status) report=$(@($sbReport25.Mutations).Count)"
+
+            # 26. #561: виключені приховані файли не рахуються як пропущені
+            #     (про виключення журнал повідомляє окремо).
+            $sbCase26 = & $sbNewCase 'HiddenExcluded'
+            foreach ($sbName26 in @('keep.txt', 'h.txt', 'skip.tmp')) { [void](New-BRAVOSelfTestBazaFile -Directory $sbCase26.Local -RelativePath $sbName26 -SizeBytes 10) }
+            foreach ($sbName26 in @('h.txt', 'skip.tmp')) { [IO.File]::SetAttributes((Join-Path $sbCase26.Local $sbName26), [IO.FileAttributes]::Hidden) }
+            $sbSnapshot26 = Get-BRAVOBazaLocalSnapshot -LocalDirectory $sbCase26.Local -Exclusions @('*.tmp')
+            Test-BRAVOCondition -Condition (
+                [bool]$sbSnapshot26.Success -and $sbSnapshot26.HiddenSystemSkipped -eq 1 -and
+                (@($sbSnapshot26.HiddenSystemExamples) -join ',') -eq 'h.txt' -and $sbSnapshot26.Entries.Count -eq 1
+            ) -Name 'BazaSync/HiddenSkippedCountIgnoresExcludedFiles' `
+              -Failure "лічильник прихованих не має містити виключених файлів; count=$($sbSnapshot26.HiddenSystemSkipped) examples=$(@($sbSnapshot26.HiddenSystemExamples) -join ',')"
         } finally {
             Remove-Module -ModuleInfo $sbModule -ErrorAction SilentlyContinue
             if ($sbHadBackupMonitoring) { $global:backupMonitoring = $sbSavedBackupMonitoring } else { Remove-Variable -Name backupMonitoring -Scope Global -ErrorAction SilentlyContinue }

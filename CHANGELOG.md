@@ -2,6 +2,22 @@
 
 ## Не випущено (developer)
 
+- **Fix: Archive: `-SyncBAZA` мовчки архівував змінені файли BAZA.** Цикл `MUTATION_AUTO_ARCHIVED` завершується кодом
+  `0` (#285, не змінено), запис прибирається зі стану, тож пізніший Health нічого не бачить, а подія Operations має
+  рівень `SUCCESS` без імен файлів. `THREAT_MODEL.md` обіцяв повідомлення про кожне архівування. Тепер `-SyncBAZA`
+  надсилає сповіщення `WARNING`, одне на компонент у циклі, який заархівував, також разом зі статусами
+  `REMOTE_CONFLICT`, `AUDIT_DRIFT`, `INCOMPATIBLE_NAME` (#293) і за часткового збою. Збій сповіщення не змінює
+  результат. Нічний прогін пише про архівування рядок `INFO` з файлами.
+- **Fix: Archive: рядок помилки BAZA губив причини.** Для `MUTATION_VIOLATION` текст двигуна (зокрема «не вдалося
+  зберегти стан») і причина невдалого перейменування замінювались загальною фразою. Тепер вони лишаються, а інші
+  категорії циклу (конфлікти, розбіжності аудиту, несумісні імена) додаються кількістю. Збій запису стану більше не
+  витісняє шляхи `REMOTE_CONFLICT`, `AUDIT_DRIFT` та `INCOMPATIBLE_NAME`.
+- **Fix: BazaSync: пропущені приховані й системні файли не лишали сліду.** Їх, як і раніше, не передано, але журнал
+  `BRAVO_ARCHIV` називає кількість і до трьох прикладів рядком `INFO`. Виключені за `Exclusions` не рахуються.
+- **Docs: порядок дій для `AUDIT_DRIFT` після зміни файлу перед Full Audit.** Такий файл не архівується автоматично й
+  не показується в `BRAVO_BAZA_RECONCILE.ps1`; `OPERATIONS.md` описує розблокування. Поведінку двигуна не змінено.
+- **Test: матриця `-SyncBAZA` падала на хості без `LongPathsEnabled`.** Ім'я на 254 символи перевищувало `MAX_PATH`;
+  тепер ліміт у байтах перевіряє коротше ім'я кирилицею.
 - **Fix: файли BAZA з `[` в імені не потрапляли в хмару (регресія #366, PR #403).** WinSCP читає `[...]` як маску лише в remote-шляхах; у локальному шляху `PutFiles` шаблони — тільки `*` і `?`. Екранований `doc[[]1].txt` WinSCP шукав буквально, і передача щоразу падала: цикл BAZA лишався `INCOMPLETE`, Health — `CRITICAL`, код завершення — `50`. Тепер upload BAZA і публікація trace-архівів передають локальний шлях без змін; екранування remote-шляхів `RemoveFiles` і `MoveFile` збережено. Випущені версії цієї регресії не мають. Self-test: `BazaSync/UploadPassesLiteralLocalPathToWinSCP`, `TraceArchive/SftpPublishEscapesWinSCPFileMasks`; тестова модель WinSCP тепер відрізняє локальні шляхи від remote.
 - **CI: гейти `TOOLS_MANIFEST.json` і `RUNTIME_MANIFEST.json` не падали за розбіжності.** Скрипти маніфестів без `-Apply` завжди завершувались кодом 0. Новий ключ `-FailOnDrift` повертає код 2; його використовують `ci.yml` і `ci/New-BRAVOReleaseArtifact.ps1`. Без ключа поведінка та сама. У `ci.yml` невдала перевірка додає анотацію `::error::` із назвою маніфесту й кодом. Self-test: `ReleasePolicy/ManifestDriftExitCode[*]`, `ReleasePolicy/ManifestGatesFailOnDrift`.
 - **Fix: `Documentation/InlineReferencesResolve` завжди падала в комплекті без `.git` (#575).** Self-test створює `LOGS\HELPERS` ще до цієї перевірки, а гілка без git вважала `LOGS` каталогом комплекту, тож згадка runtime-шляху в README давала хибний FAIL, і `deploy/Install-BRAVOServer.ps1` зупинявся на кроці self-test. Перелік файлів без git тепер пропускає runtime-каталоги кореня з `.gitignore`, як це робить `git ls-files`.
