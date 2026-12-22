@@ -901,7 +901,11 @@ UAC — можливий подальший крок, якщо той самий
 і для них.
 
 Додатковий параметр архівації `-SyncBAZA` примусово запитує синхронізацію BAZA,
-якщо її дозволяє конфігурація. Для maintenance доступні службові перемикачі
+якщо її дозволяє конфігурація. Він використовує той самий двигун, що й нічний
+прогін (`IncrementalAppendOnly`: змінені після передачі файли на SFTP не
+перезаписуються); дзеркалення `synchronize -mirror` виконується лише за явного
+`backupMonitoring.SFTP.BAZA.Mode = "Legacy"`. Коди завершення й дії оператора —
+`OPERATIONS.md`, «Планова й ручна синхронізація (`-SyncBAZA`)». Для maintenance доступні службові перемикачі
 `-ForceRestore`, `-DisableSizeCheck`, `-EnableAllSlack`, `-DisableAllSlack`,
 `-AutoShutdown on|off` і `-ArchiveAfterMaintenance on|off`; змінювати їх слід
 лише з розумінням впливу на production.
