@@ -572,12 +572,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
             (@($deltaIntegrity.Problems) -join '; ') + '). Runtime не змінено. Візьміть комплект заново й повторіть запуск.')
     }
 
+    # Результати всіх трьох перевірок показуються разом, і лише потім — зупинка:
+    # інакше оператор дізнавався б про них по одній за запуск.
+    # -AcceptConfigDefaults стосується тільки третьої.
+    $configDecisions = @()
+
     # 1) Файли конфігурації, з якими насправді працюють завдання.
     $taskConfigReport = Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged -RuntimeRoot $RuntimeRoot -TaskPath $taskPath
     $taskConfigDecision = Get-BRAVODeployTaskConfigPathDecision -Items $taskConfigReport.Items `
-        -Problems $taskConfigReport.Problems -RuntimeRoot $RuntimeRoot -AcceptConfigDefaults:$AcceptConfigDefaults
-    if (-not $taskConfigDecision.Allowed) { throw $taskConfigDecision.Message }
-    if ($taskConfigDecision.Severity -eq 'Warning') { Write-Warn2 $taskConfigDecision.Message } else { Write-Ok $taskConfigDecision.Message }
+        -Problems $taskConfigReport.Problems -RuntimeRoot $RuntimeRoot
+    $configDecisions += $taskConfigDecision
 
     # 2) BRAVO.local.config сервера за правилами нового комплекту.
     # Дочірній процес: завантажувач змінює глобальний стан. Його stderr може
@@ -594,9 +598,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
     if (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'BRAVO.local.config') -PathType Leaf) {
         $localConfigReport = (& $invokeSiteDeltaTool @('-ValidateLocalConfigOnly')) -join "`n"
         $localConfigError = $(if ($LASTEXITCODE -ne 0) { Get-BRAVODeployConfigDeltaFailureText -ExitCode $LASTEXITCODE } else { '' })
-        $localConfigDecision = Get-BRAVODeployLocalConfigDecision -ReportText $localConfigReport -ReportError $localConfigError
-        if (-not $localConfigDecision.Allowed) { throw $localConfigDecision.Message }
-        Write-Ok $localConfigDecision.Message
+        $configDecisions += Get-BRAVODeployLocalConfigDecision -ReportText $localConfigReport -ReportError $localConfigError
     }
 
     # 3) Неперенесені налаштування BRAVO.config, якщо він ще діє.
@@ -617,13 +619,21 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
         }
         $configDecision = Get-BRAVODeployLegacyConfigDecision -DeltaText $deltaText -DeltaError $deltaError `
             -AcceptConfigDefaults:$AcceptConfigDefaults
-        if (-not $configDecision.Allowed) {
-            if (@($configDecision.PendingPaths).Count -gt 0) {
-                Write-Note ('готові рядки для BRAVO.local.config: ' + $deltaPath)
-            }
-            throw $configDecision.Message
+        $configDecisions += $configDecision
+        if (-not $configDecision.Allowed -and @($configDecision.PendingPaths).Count -gt 0) {
+            Write-Note ('готові рядки для BRAVO.local.config: ' + $deltaPath)
         }
-        if ($configDecision.Severity -eq 'Warning') { Write-Warn2 $configDecision.Message } else { Write-Ok $configDecision.Message }
+    }
+
+    foreach ($decision in $configDecisions) {
+        if (-not $decision.Allowed) { Write-Bad $decision.Message }
+        elseif ($decision.Severity -eq 'Warning') { Write-Warn2 $decision.Message }
+        else { Write-Ok $decision.Message }
+    }
+    $configStopCount = @($configDecisions | Where-Object { -not $_.Allowed }).Count
+    if ($configStopCount -gt 0) {
+        throw ('Перехід на новий комплект зупинено до backup, runtime не змінено. Не пройдено перевірок конфігурації: ' +
+            $configStopCount + ' (див. рядки вище). Усуньте всі причини й повторіть запуск.')
     }
 }
 

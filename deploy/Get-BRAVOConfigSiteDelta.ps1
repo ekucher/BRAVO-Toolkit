@@ -38,6 +38,76 @@ $ErrorActionPreference = 'Stop'
 # причину за кодом: текст помилки може містити значення з файлу.
 $failureExitCode = 1
 
+# Обчислювані значення, за якими комплект 5.2.x вирішує, що копіювати, звідки,
+# куди і де тримати стан. 5.3 обчислює їх сам, тож правка в BRAVO.config зникла б
+# мовчки. Споживачі в 5.2.6: BRAVO.Archive.Runtime (набір архівів, джерела,
+# імена, BAZA, SFTP/SMB, стан), BRAVO.Maintenance.Runtime (archiveDirs,
+# effectiveLimsRoot, systemLogRoot, стан відновлення), BRAVO.Health.Runtime,
+# BRAVO.DataRestore.Runtime (backupRootPath, bravoDiscoveryResult),
+# BRAVO.BazaSync (StateRoot), BRAVO_TASKS_INSTALL (BAZASync.Enabled).
+$script:BRAVOSiteDeltaBackupScopePath = @(
+    'archiveDefinitions', 'archiveDirs', 'archivePrefix', 'sourcePaths',
+    'bazaAppPaths', 'bazaWWWPaths', 'bazaWWWDetection', 'bazaSyncEffective',
+    'storageEffective', 'backupRootPath', 'bravoDiscoveryResult',
+    'effectiveLimsRoot', 'systemLogRoot', 'stateRoot',
+    'backupMonitoring.SFTP.BAZA.StateRoot', 'schedulerSettings.BAZASync.Enabled'
+)
+
+# У цих об'єктах комплекти різних версій мають різні пояснювальні поля, тому
+# звіряються лише ті, які 5.2.6 справді читає.
+$script:BRAVOSiteDeltaComparedMember = @{
+    bazaWWWDetection = @('Success', 'Source', 'ServiceName')
+    bravoDiscoveryResult = @('BRAVO_ROOT', 'MODEL_SOURCE', 'MODEL_PROJECT_FILE', 'BLOG_SOURCE', 'BRAVOEXCH_SOURCE', 'BAZA_APP', 'BAZA_WWW')
+}
+
+function Get-BRAVOSiteDeltaGlobalStatus {
+    # Same — комплект обчислює те саме; Changed — інше; NotComputed — такої
+    # змінної після розрахунку комплекту немає. Декларовані в BRAVO.config
+    # значення прибрано до розрахунку, тож порівняння з самим собою неможливе.
+    param([Parameter(Mandatory = $true)][string]$Name, [AllowNull()]$Value)
+    $variable = Get-Variable -Name $Name -Scope Global -ErrorAction SilentlyContinue
+    if ($null -eq $variable) { return 'NotComputed' }
+    $computed = ConvertTo-BRAVOSiteDeltaComparable -Value $variable.Value
+    if ($script:BRAVOSiteDeltaComparedMember.ContainsKey($Name) -and $computed -is [hashtable] -and $Value -is [hashtable]) {
+        $computedPart = @{}
+        $declaredPart = @{}
+        foreach ($member in $script:BRAVOSiteDeltaComparedMember[$Name]) {
+            $computedPart[$member] = [string]$computed[$member]
+            $declaredPart[$member] = [string]$Value[$member]
+        }
+        $computed = $computedPart
+        $Value = $declaredPart
+    }
+    $differences = @(Compare-BRAVOConfigurationGraph -ReferenceConfiguration @{ v = $computed } `
+        -CandidateConfiguration @{ v = $Value } -IncludeMissingInCandidate)
+    if ($differences.Count -eq 0) { return 'Same' }
+    return 'Changed'
+}
+
+function ConvertTo-BRAVOSiteDeltaComparable {
+    # Об'єкти й словники -> hashtable, щоб порівнювати вміст, а не посилання.
+    # Заодно це знімок: наступний розрахунок комплекту його не змінить.
+    param([AllowNull()]$Value, [int]$Depth = 0)
+    if ($null -eq $Value -or $Value -is [string] -or $Value -is [ValueType]) { return $Value }
+    if ($Depth -ge 10) { return [string]$Value }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $copy = @{}
+        foreach ($key in @($Value.Keys)) { $copy[[string]$key] = ConvertTo-BRAVOSiteDeltaComparable -Value $Value[$key] -Depth ($Depth + 1) }
+        return $copy
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $items = New-Object System.Collections.Generic.List[object]
+        foreach ($item in $Value) { $items.Add((ConvertTo-BRAVOSiteDeltaComparable -Value $item -Depth ($Depth + 1))) }
+        return , $items.ToArray()
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $copy = @{}
+        foreach ($property in $Value.PSObject.Properties) { $copy[$property.Name] = ConvertTo-BRAVOSiteDeltaComparable -Value $property.Value -Depth ($Depth + 1) }
+        return $copy
+    }
+    return [string]$Value
+}
+
 function Add-BRAVOSiteDeltaLeafValue {
     # Розкладає вкладену форму 'pathSettings' = @{ LIMSRoot = '...' } на
     # dot-шляхи листів: 5.3 приймає її нарівні з пласкою.
@@ -103,7 +173,10 @@ function Test-BRAVOSiteDeltaDerivedValue {
         if ($node -isnot [System.Collections.IDictionary] -or -not $node.Contains($segments[$i])) { return $false }
         $node = $node[$segments[$i]]
     }
-    return @(Compare-BRAVOConfigurationGraph -ReferenceConfiguration @{ v = $node } -CandidateConfiguration @{ v = $Value }).Count -eq 0
+    $computed = ConvertTo-BRAVOSiteDeltaComparable -Value $node
+    $declared = ConvertTo-BRAVOSiteDeltaComparable -Value $Value
+    return @(Compare-BRAVOConfigurationGraph -ReferenceConfiguration @{ v = $computed } `
+        -CandidateConfiguration @{ v = $declared } -IncludeMissingInCandidate).Count -eq 0
 }
 
 function Get-BRAVOLocalConfigProblem {
@@ -244,12 +317,14 @@ try {
     }
 
     $failureExitCode = 2
+    $declaredGlobalNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $global:BravoLocalConfigOverrideState = [pscustomobject]@{ Overrides = $localLeafValues }
     try {
         $primaryRawOverrides = Read-BRAVOLegacyPrimaryRawOverrides `
             -ConfigPath $resolvedConfigPath `
             -ConfigRoot $resolvedConfigRoot `
-            -RuntimeRoot $resolvedRuntimeRoot
+            -RuntimeRoot $resolvedRuntimeRoot `
+            -DeclaredGlobalNameSink $declaredGlobalNames
     } finally {
         $global:BravoLocalConfigOverrideState = $null
     }
@@ -265,8 +340,18 @@ try {
     # комплекту з тих самих первинних налаштувань: збіг означає похідне поле.
     # Якщо розрахунок не вдався, ключ лишається позначеним як невідомий.
     $unknownPaths = @($differences | Where-Object { $null -ne $_ -and $_.Kind -eq 'OnlyInCandidate' } | ForEach-Object { [string]$_.Path })
+    # Змінні верхнього рівня поза каноном до графа вище не потрапляють узагалі,
+    # тому їхні значення знімаються окремо, поки розрахунок їх не перезаписав.
+    $declaredGlobals = @{}
+    foreach ($globalName in $declaredGlobalNames) {
+        if ($defaultConfiguration.Contains($globalName) -or $globalName -eq 'BravoLocalConfigOverrideState') { continue }
+        $globalVariable = Get-Variable -Name $globalName -Scope Global -ErrorAction SilentlyContinue
+        if ($null -eq $globalVariable) { continue }
+        $declaredGlobals[$globalName] = ConvertTo-BRAVOSiteDeltaComparable -Value $globalVariable.Value
+        Remove-Variable -Name $globalName -Scope Global -Force -ErrorAction SilentlyContinue
+    }
     $derivationSucceeded = $false
-    if ($unknownPaths.Count -gt 0) {
+    if ($unknownPaths.Count -gt 0 -or $declaredGlobals.Count -gt 0) {
         try {
             $knownOverrides = Copy-BRAVOSiteDeltaKnownNode -Node $primaryRawOverrides -ExcludedPath $unknownPaths
             # Попередження розрахунку стосуються пробного графа, не сервера.
@@ -310,6 +395,25 @@ try {
     $unrepresentable = 0
     $securityDenied = 0
     $notAccepted = 0
+    $computedChanged = 0
+
+    # Значення цих змінних не друкуються: перенести їх у BRAVO.local.config
+    # однаково не можна. Не обчислена комплектом змінна зі списку означає, що
+    # збіг не доведено, тому це теж зупинка, а не мовчазний пропуск.
+    foreach ($globalName in @($declaredGlobals.Keys | Sort-Object)) {
+        $globalStatus = Get-BRAVOSiteDeltaGlobalStatus -Name $globalName -Value $declaredGlobals[$globalName]
+        if ($globalStatus -eq 'Same') { continue }
+        if ($script:BRAVOSiteDeltaBackupScopePath -notcontains $globalName) {
+            [void]$lines.Add("    # [ЗМІННА НЕ ПЕРЕНОСИТЬСЯ: новий комплект візьме власне значення] '$globalName'")
+            continue
+        }
+        $computedChanged++
+        if ($globalStatus -eq 'Changed') {
+            [void]$lines.Add("    # [ЗМІНЕНО ОБЧИСЛЮВАНЕ: визначає, що і куди копіюється] '$globalName'")
+        } else {
+            [void]$lines.Add("    # [НЕ ЗВІРЕНО ОБЧИСЛЮВАНЕ: комплект не зміг його розрахувати] '$globalName'")
+        }
+    }
 
     foreach ($difference in $differences) {
         # Функція, що повертає порожній масив, у PowerShell не повертає
@@ -338,6 +442,12 @@ try {
             -not $localOverridePaths.Contains($path) -and
             (Test-BRAVOSiteDeltaDerivedValue -Path $path -Value $difference.CandidateValue)) {
             [void]$lines.Add("    # [похідне поле, комплект обчислює його сам] '$path'")
+            continue
+        }
+
+        if ($difference.Kind -eq 'OnlyInCandidate' -and $script:BRAVOSiteDeltaBackupScopePath -contains $path) {
+            [void]$lines.Add("    # [ЗМІНЕНО ОБЧИСЛЮВАНЕ: визначає, що і куди копіюється] '$path'")
+            $computedChanged++
             continue
         }
 
@@ -411,6 +521,9 @@ try {
     Write-Output "[INFO] Уже є в BRAVO.local.config: $skippedLocal"
     if ($notAccepted -gt 0) {
         Write-Output "[WARN] Комплект не прийме в BRAVO.local.config: $notAccepted — причину названо в дельті вище"
+    }
+    if ($computedChanged -gt 0) {
+        Write-Output "[WARN] Обчислювані значення, які визначають, що і куди копіюється, відрізняються від розрахунку комплекту: $computedChanged"
     }
     if ($unrepresentable -gt 0) {
         Write-Output "[WARN] Потребують ручного перенесення: $unrepresentable"

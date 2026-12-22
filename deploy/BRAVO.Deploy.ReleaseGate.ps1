@@ -294,19 +294,45 @@ function Test-BRAVODeployLegacyConfigCheckRequired {
     return ($TasksUseLegacyConfig -or -not $InstalledKitIgnoresLegacyConfig)
 }
 
+function Get-BRAVODeployInstallerTaskName {
+    # Імена завдань, які інсталятор нового комплекту створює або перезаписує.
+    # Беруться з літералів TaskName його модуля BRAVO.Configuration (файли лише
+    # розбираються), щоб тут не було другого переліку.
+    param([Parameter(Mandatory = $true)][string]$StagedRoot)
+
+    $names = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($fileName in @('BRAVO.Configuration.psm1', 'BRAVO.Configuration.Derivation.psm1')) {
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $StagedRoot ('modules\BRAVO.Configuration\' + $fileName)), [ref]$tokens, [ref]$parseErrors)
+        foreach ($table in @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.HashtableAst] }, $true))) {
+            foreach ($pair in $table.KeyValuePairs) {
+                if ([string]$pair.Item1.Extent.Text -ne 'TaskName') { continue }
+                $literal = $pair.Item2.Find({ param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true)
+                if ($null -ne $literal) { [void]$names.Add([string]$literal.Value) }
+            }
+        }
+    }
+    return @($names)
+}
+
 function Get-BRAVODeployTaskConfigPathReport {
     <#
         Який файл конфігурації передають завдання комплекту. Лише читання.
 
         Аргументи завдань розбирає BRAVO.SchedulerDiagnostics з комплекту в
         staging (викликач перед цим звірив його з RUNTIME_MANIFEST.json);
-        другого розбору тут немає. Елемент Items: Task, Kind, ConfigPath, Detail.
+        другого розбору тут немає. Елемент Items: Task, Kind, ConfigPath,
+        Detail, InstallerOwned (ім'я, яке інсталятор перезапише).
 
             Root        -ConfigPath вказує на BRAVO.config цього каталогу
             None        -ConfigPath немає
             Other       -ConfigPath вказує на інший файл
-            OtherKit    завдання з папки комплекту запускає інший каталог
-            Unreadable  дію завдання не розібрано
+            OtherKit    завдання з іменем інсталятора запускає інший каталог
+            Wrapper     завдання з іменем інсталятора запускає не скрипт комплекту
+            Unreadable  дію, пов'язану з цим комплектом, не розібрано
+            Unrelated   зв'язку з цим комплектом не видно: лише попередження
 
         Папка \Microsoft пропускається: завдань BRAVO там немає, а нечитабельне
         системне завдання зупиняло б оновлення без причини.
@@ -322,19 +348,31 @@ function Get-BRAVODeployTaskConfigPathReport {
     $classifier = {
         param($Action, [string]$Root)
 
+        $definition = Get-BRAVOPowerShellActionDefinition -Arguments ([string]$Action.Arguments)
+        # Чи названо в тексті дії каталог цього комплекту: для форм, де ціль не
+        # розібрати, це єдина ознака, що дія стосується його.
+        $actionText = "$($Action.Command) $($Action.Arguments) $($Action.WorkingDirectory) $($definition.CommandText)"
+        $expandedText = ([string](Expand-BRAVOTaskActionVariable -Text $actionText).Text).Replace('/', '\')
+        $namesKit = $expandedText -match ('(?i)' + [regex]::Escape($Root) + '(?![^\\"''\s;,)])')
+        $mentionsKit = $actionText -match '(?i)BRAVO_[A-Za-z0-9_]*\.ps1'
         $describe = {
             param($Kind, $ConfigPath, $TargetDirectory, $Detail)
-            [pscustomobject]@{ Kind = $Kind; ConfigPath = $ConfigPath; TargetDirectory = $TargetDirectory; Detail = $Detail; MentionsKit = $true }
+            [pscustomobject]@{
+                Kind = $Kind; ConfigPath = $ConfigPath; TargetDirectory = $TargetDirectory
+                Detail = $Detail; MentionsKit = $mentionsKit; NamesKit = $namesKit
+            }
         }
         $findings = @(Get-BRAVOTaskConfigPathFinding -Actions @($Action) -LegacyConfigurationValidator { } -TrustedRuntimeRoot $Root)
-        if ($findings.Count -eq 0) { return }
+        if ($findings.Count -eq 0) { return (& $describe 'Wrapper' $null $null 'дія запускає не скрипт BRAVO_*.ps1') }
 
-        $definition = Get-BRAVOPowerShellActionDefinition -Arguments ([string]$Action.Arguments)
-        $mentionsKit = ("$($Action.Command) $($Action.Arguments) $($Action.WorkingDirectory) $($definition.CommandText)" -match '(?i)BRAVO_[A-Za-z0-9_]*\.ps1')
-        if ((Get-BRAVOActionExecutableKind -Command ([string]$Action.Command)) -ne 'PowerShell' -or -not $mentionsKit) {
-            $unreadable = & $describe 'Unreadable' $null $null ([string]$findings[0].Detail)
-            $unreadable.MentionsKit = $mentionsKit
-            return $unreadable
+        # powershell.exe без повного шляху розбирається так само: тут важливо,
+        # куди вказує дія, а не який бінарник знайдеться в PATH. Правила pwsh.exe
+        # інші, тому з нього береться лише каталог скрипта з явного -File.
+        $executableKind = Get-BRAVOActionExecutableKind -Command ([string]$Action.Command)
+        $isWindowsPowerShell = @('PowerShell', 'PowerShellUnverified') -contains $executableKind
+        $isPwshFile = $executableKind -eq 'Pwsh' -and $definition.Mode -eq 'File'
+        if (-not $mentionsKit -or -not ($isWindowsPowerShell -or $isPwshFile)) {
+            return (& $describe 'Unreadable' $null $null ([string]$findings[0].Detail))
         }
 
         # Клас знахідки залежить від ACL і наявності файлу. Тут важливо лише,
@@ -347,6 +385,8 @@ function Get-BRAVODeployTaskConfigPathReport {
             $targetPath = (Resolve-BRAVOTaskActionPath -Path ([string]$analysis.TargetScript) -WorkingDirectory $workingDirectory).Path
             if ($null -ne $targetPath) { $targetDirectory = [IO.Path]::GetDirectoryName($targetPath) }
         }
+
+        if ($isPwshFile) { return (& $describe 'Unreadable' $null $targetDirectory ([string]$findings[0].Detail)) }
 
         $references = @($analysis.References)
         foreach ($reference in $references) {
@@ -380,6 +420,8 @@ function Get-BRAVODeployTaskConfigPathReport {
     $module = $null
     $moduleWasLoaded = $false
     try {
+        $installerNames = @(Get-BRAVODeployInstallerTaskName -StagedRoot $StagedRoot)
+        if ($installerNames.Count -eq 0) { throw 'у новому комплекті не знайдено імен завдань' }
         $modulePath = Join-Path $StagedRoot 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1'
         $moduleBase = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($modulePath))
         $moduleWasLoaded = @(Get-Module -Name 'BRAVO.SchedulerDiagnostics' | Where-Object { $_.ModuleBase -eq $moduleBase }).Count -gt 0
@@ -398,27 +440,37 @@ function Get-BRAVODeployTaskConfigPathReport {
             foreach ($task in @($folder.GetTasks(1))) {
                 $taskName = [string]$task.Path
                 $inKitFolder = $taskName.StartsWith($kitTaskPath, [StringComparison]::OrdinalIgnoreCase)
+                $installerOwned = $inKitFolder -and $installerNames -contains $taskName.Substring($kitTaskPath.Length)
                 try {
                     $taskXml = [string]$task.Xml
                     $actions = @(& $module { param($Xml) ConvertFrom-BRAVOTaskXmlExecAction -TaskXml $Xml } $taskXml)
                     foreach ($action in $actions) {
-                        if ($null -eq $action) { continue }
-                        foreach ($result in @(& $module $classifier $action $root)) {
+                        # $null — дія не Exec (COM-обробник): запускає не скрипт.
+                        $results = $(if ($null -eq $action) {
+                            [pscustomobject]@{ Kind = 'Wrapper'; ConfigPath = $null; TargetDirectory = $null; Detail = 'дія не запускає програму'; MentionsKit = $false; NamesKit = $false }
+                        } else { & $module $classifier $action $root })
+                        foreach ($result in @($results)) {
                             if ($null -eq $result) { continue }
                             $kind = [string]$result.Kind
-                            $otherKit = $null -ne $result.TargetDirectory -and
-                                -not [string]::Equals(([string]$result.TargetDirectory).TrimEnd('\'), $root, [StringComparison]::OrdinalIgnoreCase)
-                            if (-not $inKitFolder) {
-                                # Чуже завдання оновлення не зачіпає.
-                                if ($otherKit -or -not $result.MentionsKit) { continue }
-                            } elseif ($otherKit) {
-                                $kind = 'OtherKit'
+                            $detail = [string]$result.Detail
+                            $targetDirectory = [string]$result.TargetDirectory
+                            $otherKit = $targetDirectory -ne '' -and
+                                -not [string]::Equals($targetDirectory.TrimEnd('\'), $root, [StringComparison]::OrdinalIgnoreCase)
+                            $tied = -not $otherKit -and ($targetDirectory -ne '' -or $kind -eq 'Root' -or $result.NamesKit)
+                            if ($installerOwned) {
+                                if ($otherKit) { $kind = 'OtherKit'; $detail = $targetDirectory }
+                            } else {
+                                # Таке завдання оновлення не перезаписує. Поза папкою
+                                # комплекту чуже завдання не згадується взагалі.
+                                if (-not $inKitFolder -and -not $tied -and ($otherKit -or -not $result.MentionsKit)) { continue }
+                                if (-not $tied -or $kind -eq 'Wrapper') { $kind = 'Unrelated' }
                             }
                             $items.Add([pscustomobject]@{
                                 Task = $taskName
                                 Kind = $kind
                                 ConfigPath = $result.ConfigPath
-                                Detail = $(if ($kind -eq 'OtherKit') { [string]$result.TargetDirectory } else { [string]$result.Detail })
+                                Detail = $detail
+                                InstallerOwned = $installerOwned
                             })
                         }
                     }
@@ -444,61 +496,79 @@ function Get-BRAVODeployTaskConfigPathDecision {
     # Оновлення перереєстровує завдання без -ConfigPath. Завдання, яке працює з
     # іншим файлом або каталогом, мовчки втратило б свої налаштування; дію, яку
     # не вдалося прочитати, вважаємо таким завданням. Немає завдань — немає ризику.
+    # Обходу немає навмисно, тому кожна зупинка називає дію, яка її знімає.
     param(
         [AllowNull()][AllowEmptyCollection()][object[]]$Items,
         [AllowNull()][AllowEmptyCollection()][string[]]$Problems,
-        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
-        [switch]$AcceptConfigDefaults
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot
     )
 
     $known = @($Items | Where-Object { $null -ne $_ })
     $foreign = New-Object System.Collections.Generic.List[string]
+    $foreignManual = New-Object System.Collections.Generic.List[string]
+    $overwritten = New-Object System.Collections.Generic.List[string]
     $unreadable = New-Object System.Collections.Generic.List[string]
+    $unrelated = New-Object System.Collections.Generic.List[string]
     foreach ($item in $known) {
+        $label = "$($item.Task) ($($item.Detail))"
         switch ([string]$item.Kind) {
             'Other' {
                 # Значення, не схоже на файл конфігурації, не друкується.
-                $shown = $(if ([string]$item.ConfigPath -match '(?i)\.config$') { [string]$item.ConfigPath } else { 'шлях не .config' })
-                $foreign.Add("$($item.Task) (-ConfigPath $shown)")
+                $label = "$($item.Task) (-ConfigPath " + $(if ([string]$item.ConfigPath -match '(?i)\.config$') { [string]$item.ConfigPath } else { 'шлях не .config' }) + ')'
+                if ($item.InstallerOwned) { $foreign.Add($label) } else { $foreignManual.Add($label) }
             }
             'OtherKit' { $foreign.Add("$($item.Task) (комплект у $($item.Detail))") }
-            'Unreadable' { $unreadable.Add("$($item.Task) ($($item.Detail))") }
+            'Wrapper' { $overwritten.Add($label) }
+            'Unreadable' { if ($item.InstallerOwned) { $overwritten.Add($label) } else { $unreadable.Add($label) } }
+            'Unrelated' { $unrelated.Add([string]$item.Task) }
         }
     }
-    foreach ($problem in @($Problems)) {
-        if (-not [string]::IsNullOrWhiteSpace($problem)) { $unreadable.Add($problem) }
-    }
+    $broken = @(@($Problems) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
-    $allowed = $foreign.Count -eq 0 -and $unreadable.Count -eq 0
-    $overrideUsed = (-not $allowed) -and [bool]$AcceptConfigDefaults
+    $list = { param($Values) (@($Values | Select-Object -Unique) -join '; ') + '. ' }
     $facts = @()
     if ($foreign.Count -gt 0) {
-        $facts += 'завдання Планувальника працюють не з BRAVO.config каталогу ' + $RuntimeRoot + ': ' +
-            (@($foreign.ToArray() | Select-Object -Unique) -join '; ') + '.'
+        $facts += 'завдання працюють не з BRAVO.config каталогу ' + $RuntimeRoot + ': ' + (& $list $foreign.ToArray()) +
+            'Перенесіть потрібні налаштування звідти в BRAVO.local.config у ' + $RuntimeRoot +
+            ' і перереєструйте завдання встановленим там комплектом: BRAVO_TASKS_INSTALL.ps1 без -ConfigPath. ' +
+            'Завдання, яке й тоді лишиться в переліку, видаліть: потрібне оновлення створить заново.'
+    }
+    if ($foreignManual.Count -gt 0) {
+        $facts += 'власні завдання запускають цей комплект з іншою конфігурацією: ' + (& $list $foreignManual.ToArray()) +
+            'Перенесіть потрібні налаштування в BRAVO.local.config, а в цих завданнях приберіть -ConfigPath або видаліть їх.'
+    }
+    if ($overwritten.Count -gt 0) {
+        $facts += 'оновлення замінить своїми завдання, дію яких не розпізнано як запуск комплекту: ' + (& $list $overwritten.ToArray()) +
+            'Якщо власна дія потрібна, перенесіть її в завдання з іншим іменем (а налаштування, які вона передає, — у BRAVO.local.config), ' +
+            'а ці видаліть: оновлення створить свої.'
     }
     if ($unreadable.Count -gt 0) {
-        $facts += 'не вдалося визначити, яку конфігурацію використовують завдання: ' +
-            (@($unreadable.ToArray() | Select-Object -Unique) -join '; ') + '.'
+        $facts += 'не вдалося визначити, з якою конфігурацією власні завдання запускають цей комплект: ' + (& $list $unreadable.ToArray()) +
+            'Запишіть їхню дію як ' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') +
+            ' -NoProfile -File "' + (Join-Path $RuntimeRoot 'BRAVO_ARCHIV.ps1') + '" (або інший скрипт комплекту) без -ConfigPath, або видаліть їх.'
     }
-    if ($allowed) {
-        $severity = 'Ok'
-        $message = $(if ($known.Count -eq 0) { 'завдань комплекту в Планувальнику немає' }
-            else { 'завдання комплекту не використовують іншого файлу конфігурації' })
-    } elseif ($overrideUsed) {
-        $severity = 'Warning'
-        $message = 'ОНОВЛЕННЯ ТРИВАЄ ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults): ' + ($facts -join ' ') +
-            ' Налаштування, задані лише там, після оновлення не діятимуть.'
-    } else {
+    if ($broken.Count -gt 0) {
+        $facts += 'не вдалося прочитати завдання: ' + (& $list $broken) +
+            'Виправте або видаліть назване завдання; якщо недоступний увесь перелік, перевірте, чи працює служба Schedule.'
+    }
+
+    $allowed = $facts.Count -eq 0
+    if (-not $allowed) {
         $severity = 'Error'
-        $message = ($facts -join ' ') + ' Оновлення перереєстровує завдання без -ConfigPath, і налаштування з іншого ' +
-            'файлу перестали б діяти. Runtime не змінено. Перенесіть їх у BRAVO.local.config у ' + $RuntimeRoot +
-            ', перереєструйте завдання встановленим комплектом (BRAVO_TASKS_INSTALL.ps1 без -ConfigPath) і ' +
-            'повторіть запуск. Свідомо продовжити без них можна з -AcceptConfigDefaults.'
+        $message = 'Планувальник: ' + ($facts -join ' Також: ') + ' Runtime не змінено. -AcceptConfigDefaults цієї перевірки не вимикає.'
+    } else {
+        $severity = 'Ok'
+        $message = $(if ($known.Count -eq $unrelated.Count) { 'завдань комплекту в Планувальнику немає' }
+            else { 'завдання комплекту не використовують іншого файлу конфігурації' })
+    }
+    if ($unrelated.Count -gt 0) {
+        if ($allowed) { $severity = 'Warning'; $message += '.' }
+        $message += " Зв'язку цих завдань з комплектом у " + $RuntimeRoot + ' не встановлено, оновлення їх не змінює: ' +
+            (& $list $unrelated.ToArray()) + 'Якщо вони його запускають, перевірте, яку конфігурацію передають.'
     }
     return [pscustomobject]@{
-        Allowed              = ($allowed -or $overrideUsed)
+        Allowed              = $allowed
         Severity             = $severity
-        OverrideUsed         = $overrideUsed
         TasksUseLegacyConfig = (@($known | Where-Object { [string]$_.Kind -eq 'Root' }).Count -gt 0)
         Message              = $message
     }
@@ -556,7 +626,10 @@ function Get-BRAVODeployLocalConfigDecision {
     return [pscustomobject]@{
         Allowed  = $allowed
         Severity = $(if ($allowed) { 'Ok' } else { 'Error' })
-        Message  = $(if ($allowed) { 'BRAVO.local.config приймає новий комплект' } else {
+        Message  = $(if ($allowed) { 
+            'BRAVO.local.config: синтаксис, ключі, типи значень і правила захисту нового комплекту дотримано; ' +
+            'повне завантаження конфігурації перевіряється лише після заміни файлів'
+         } else {
             'новий комплект не прийме BRAVO.local.config: ' + ($reasons -join '; ') +
             '. Runtime не змінено. Виправте файл і повторіть запуск; -AcceptConfigDefaults цієї перевірки не вимикає.'
         })
@@ -583,6 +656,8 @@ function Get-BRAVODeployLegacyConfigDecision {
             лише заводські значення 5.2.6             -> дозволено, попередження
             порівняння не виконалось                  -> ЗАБОРОНЕНО; той самий
                                                          override, гучний запис
+            змінено обчислюване: що і куди копіюється -> ЗАБОРОНЕНО; той самий
+                                                         override
             змінено лише невідомі дефолтам ключі      -> дозволено, попередження
 
         Ключі, які 5.3 не дозволяє в BRAVO.local.config або чиї значення не
@@ -604,6 +679,7 @@ function Get-BRAVODeployLegacyConfigDecision {
     $unknown = New-Object System.Collections.Generic.List[string]
     $denied = New-Object System.Collections.Generic.List[string]
     $rejected = New-Object System.Collections.Generic.List[string]
+    $computed = New-Object System.Collections.Generic.List[string]
     $isReadable = [string]::IsNullOrWhiteSpace($DeltaError) -and
         -not [string]::IsNullOrWhiteSpace($DeltaText) -and
         [regex]::IsMatch($DeltaText, '(?m)^@\{\s*$') -and [regex]::IsMatch($DeltaText, '(?m)^\}\s*$')
@@ -618,6 +694,10 @@ function Get-BRAVODeployLegacyConfigDecision {
                 else { [void]$rejected.Add($refused.Groups[2].Value) }
                 continue
             }
+            $scope = [regex]::Match($line, "^    # \[(?:ЗМІНЕНО|НЕ ЗВІРЕНО) ОБЧИСЛЮВАНЕ: [^\]]*\] '([^']+)'")
+            if ($scope.Success) { [void]$computed.Add($scope.Groups[1].Value); continue }
+            $ignored = [regex]::Match($line, "^    # \[ЗМІННА НЕ ПЕРЕНОСИТЬСЯ: [^\]]*\] '([^']+)'")
+            if ($ignored.Success) { [void]$unknown.Add($ignored.Groups[1].Value); continue }
             $entry = [regex]::Match($line, "^    '([^']+)' = (.*)$")
             if (-not $entry.Success) { continue }
             $path = $entry.Groups[1].Value
@@ -633,7 +713,7 @@ function Get-BRAVODeployLegacyConfigDecision {
         }
     }
 
-    $lost = @($pending.ToArray()) + @($denied.ToArray()) + @($rejected.ToArray())
+    $lost = @($pending.ToArray()) + @($denied.ToArray()) + @($rejected.ToArray()) + @($computed.ToArray())
     $allowed = $isReadable -and $lost.Count -eq 0
     $overrideUsed = (-not $allowed) -and [bool]$AcceptConfigDefaults
     if ($allowed) {
@@ -648,7 +728,7 @@ function Get-BRAVODeployLegacyConfigDecision {
         if ($unknown.Count -gt 0) { $severity = 'Warning' }
     } elseif ($overrideUsed) {
         $severity = 'Warning'
-        $message = 'BRAVO.config НЕ ПЕРЕНЕСЕНО, ОНОВЛЕННЯ ТРИВАЄ ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults). ' +
+        $message = 'BRAVO.config НЕ ПЕРЕНЕСЕНО, цю перевірку пропущено ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults). ' +
             $(if ($isReadable) { 'На дефолти перейдуть: ' + ($lost -join ', ') + '.' }
               else { 'Порівняти конфігурацію не вдалося, перелік змін невідомий.' })
     } elseif ($isReadable) {
@@ -667,17 +747,23 @@ function Get-BRAVODeployLegacyConfigDecision {
             $message += ' Старе значення новий комплект не прийме: ' + ($rejected.ToArray() -join ', ') +
                 '. Перенесіть їх з допустимим значенням або лишіть дефолт.'
         }
+        if ($computed.Count -gt 0) {
+            $message += ' Змінено обчислювані значення, які визначають, що і куди копіюється: ' + ($computed.ToArray() -join ', ') +
+                '. Новий комплект обчислює їх сам, тож, наприклад, додатковий архів перестав би створюватися. ' +
+                'Приберіть ці зміни з BRAVO.config і задайте потрібне ключами pathSettings, discoverySettings, componentSettings ' +
+                'або bravoSettings.ArchivePrefix; якщо ними цього не виразити, не оновлюйте сервер.'
+        }
         $message += ' Повторіть запуск; якщо для решти дефолти влаштовують, додайте -AcceptConfigDefaults.'
     } else {
         $severity = 'Error'
         $message = 'не вдалося порівняти BRAVO.config з дефолтами нового комплекту' +
             $(if ([string]::IsNullOrWhiteSpace($DeltaError)) { '' } else { ' (' + $DeltaError + ')' }) +
             '. Runtime не змінено. Без порівняння оновлення могло б мовчки перевести сервер на дефолти. ' +
-            'Свідомо продовжити без нього можна з -AcceptConfigDefaults.'
+            'Свідомо продовжити без нього можна з -AcceptConfigDefaults; інших перевірок цей параметр не вимикає.'
     }
     if ($unknown.Count -gt 0) {
         $message += $(if ($message.EndsWith('.')) { ' ' } else { '. ' }) +
-            'У BRAVO.config змінено ключі, яких 5.3 не читає: ' + ($unknown.ToArray() -join ', ') +
+            'У BRAVO.config є змінені або власні значення, яких 5.3 звідти не бере: ' + ($unknown.ToArray() -join ', ') +
             '. Переносити їх марно; перевірте, чи не потрібне інше налаштування.'
     }
 
@@ -689,6 +775,7 @@ function Get-BRAVODeployLegacyConfigDecision {
         FactoryPaths     = $factory.ToArray()
         DeniedPaths      = $denied.ToArray()
         RejectedPaths    = $rejected.ToArray()
+        ComputedPaths    = $computed.ToArray()
         UnknownPaths     = $unknown.ToArray()
         UnknownPathCount = $unknown.Count
         Message          = $message
