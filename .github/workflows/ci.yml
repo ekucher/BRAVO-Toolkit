@@ -152,9 +152,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\ci\Update-BRAVOToolsManifest.ps1
+          .\ci\Update-BRAVOToolsManifest.ps1 -FailOnDrift
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          .\ci\Update-BRAVORuntimeManifest.ps1
+          .\ci\Update-BRAVORuntimeManifest.ps1 -FailOnDrift
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\BRAVO_RUNTIME_GUARD.ps1
           if ($LASTEXITCODE -ne 0) {
