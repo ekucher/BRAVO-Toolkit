@@ -175,6 +175,24 @@ function Add-RestoreDrillResult {
     })
 }
 
+function Write-BRAVORestoreDrillWarning {
+    # Попередження про вторинний ефект (сповіщення, status-файл): не змінює
+    # результат drill. Під powershell.exe -File потік попереджень іде у stdout,
+    # тому з -AsJson рядок WARNING став би перед JSON і зламав би його розбір.
+    # Write-Information із SilentlyContinue пише лише у transcript
+    # (LOGS\HELPERS), stdout лишається чистим JSON.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Message,
+        [switch]$AsJson
+    )
+
+    if ($AsJson) {
+        Write-Information -MessageData "WARNING: $Message" -InformationAction SilentlyContinue
+    } else {
+        Write-Warning $Message
+    }
+}
+
 # Операторська консоль (docs/OPERATOR_CONSOLE_UX.md §4) — суто рендер поверх
 # уже зібраного Add-RestoreDrillResult; -AsJson не викликає цю функцію
 # взагалі, тому JSON-контракт (-ResultPath/stdout) лишається незмінним.
@@ -593,7 +611,7 @@ try {
     # На відміну від Save-BRAVORestoreVerifyState вище, помилка запису
     # status-файла НЕ стає WARN-результатом drill: статус-контракт —
     # телеметрична проєкція і за інваріантом ROADMAP не має впливати на
-    # результат чи exit code операції (fail-soft, лише Write-Warning).
+    # результат чи exit code операції (fail-soft, лише попередження).
     try {
         $restoreVerifyStateAfterRun = Get-BRAVORestoreVerifyState `
             -Path (Get-BRAVORestoreVerifyStatePath -StateRoot $global:stateRoot)
@@ -616,7 +634,8 @@ try {
                 lastVerifiedAt = $lastVerifiedAtForStatus
             }
     } catch {
-        Write-Warning "Не вдалося записати machine-readable status-файл RestoreVerify: $($_.Exception.Message)"
+        Write-BRAVORestoreDrillWarning -AsJson:$AsJson `
+            -Message "Не вдалося записати machine-readable status-файл RestoreVerify: $($_.Exception.Message)"
     }
 
     if (-not $SkipNotification) {
@@ -670,20 +689,24 @@ try {
                 } else {
                     $null
                 }
-                [void](Send-BRAVONotification `
+                # Попередження самого конвеєра (обрізання довгого тексту) теж
+                # не мають потрапити у stdout з -AsJson.
+                Send-BRAVONotification `
                     -Severity $severity `
                     -Message $message `
                     -Provider $notificationProvider `
                     -NotificationMode $notificationMode `
                     -RoutingTable $notificationRoutingTable `
-                    -CredentialTargets $credentialSettings.Targets)
+                    -CredentialTargets $credentialSettings.Targets 3>&1 |
+                    Where-Object { $_ -is [System.Management.Automation.WarningRecord] } |
+                    ForEach-Object { Write-BRAVORestoreDrillWarning -Message $_.Message -AsJson:$AsJson }
             } catch {
                 # Збій доставки — вторинний ефект (docs/engineering/
                 # runtime-invariants.md): він не є результатом перевірки
                 # відновлюваності. Раніше тут додавався WARN-результат, і
                 # успішний drill завершувався кодом 10 з хибним поясненням
                 # «немає верифікованого backup», а status-файл лишався 0.
-                Write-Warning (
+                Write-BRAVORestoreDrillWarning -AsJson:$AsJson -Message (
                     "Не вдалося надіслати сповіщення restore drill (результат перевірки не змінено): " +
                     (Protect-BRAVOLogSecret -Text ([string]$_.Exception.Message))
                 )
