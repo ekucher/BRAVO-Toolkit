@@ -9,7 +9,12 @@ param(
     # Пропускає перевірку EOL (git ls-files --eol) для середовищ без git
     # (наприклад, розпакований артефакт без .git). У CI і на робочій
     # станції розробника перемикач НЕ використовується.
-    [switch]$SkipEolCheck
+    [switch]$SkipEolCheck,
+
+    # Для гейтів (CI, збирання артефакту): розбіжність без -Apply завершує
+    # скрипт кодом 2. Без перемикача код лишається 0, як і раніше: для
+    # розробника перегляд розбіжностей не є помилкою.
+    [switch]$FailOnDrift
 )
 
 # Оновлення RUNTIME_MANIFEST.json — еталонних SHA-256 усього
@@ -160,6 +165,7 @@ $changes | ForEach-Object { Write-Host "  $_" }
 if (-not $Apply) {
     Write-Host ""
     Write-Host "Нічого не записано. Якщо ці зміни свідомі, запустіть з -Apply." -ForegroundColor Yellow
+    if ($FailOnDrift) { exit 2 }
     exit 0
 }
 

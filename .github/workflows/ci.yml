@@ -152,10 +152,18 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\ci\Update-BRAVOToolsManifest.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          .\ci\Update-BRAVORuntimeManifest.ps1
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # Code 2 = drift (list printed above); any other non-zero code is
+          # a precondition failure, for example LF line endings.
+          .\ci\Update-BRAVOToolsManifest.ps1 -FailOnDrift
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::Tools\TOOLS_MANIFEST.json check failed with code $LASTEXITCODE (2 = out of date: review the change, then run ci\Update-BRAVOToolsManifest.ps1 -Apply)"
+              exit 1
+          }
+          .\ci\Update-BRAVORuntimeManifest.ps1 -FailOnDrift
+          if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::RUNTIME_MANIFEST.json check failed with code $LASTEXITCODE (2 = out of date: review the change, then run ci\Update-BRAVORuntimeManifest.ps1 -Apply)"
+              exit 1
+          }
           .\BRAVO_RUNTIME_GUARD.ps1
           if ($LASTEXITCODE -ne 0) {
               Write-Host "::error::RUNTIME_MANIFEST.json is out of date - run ci\Update-BRAVORuntimeManifest.ps1 -Apply"

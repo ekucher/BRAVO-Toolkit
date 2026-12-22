@@ -197,12 +197,12 @@ Write-Host 'Гейт AGENT_FILES_IN_ARTIFACT (AI-агенти): у staged-ком
 
 Push-Location $stagingDir
 try {
-    & .\ci\Update-BRAVOToolsManifest.ps1
+    & .\ci\Update-BRAVOToolsManifest.ps1 -FailOnDrift
     if ($LASTEXITCODE -ne 0) { throw "TOOLS_MANIFEST.json не відповідає комплекту в артефакті (код $LASTEXITCODE)." }
 
     # Staging — не git-робоче дерево (каталог у .gitignore або поза репозиторієм),
     # а кінці рядків у ньому вже канонічні з git archive, тож EOL-перевірку пропускаємо.
-    & .\ci\Update-BRAVORuntimeManifest.ps1 -SkipEolCheck
+    & .\ci\Update-BRAVORuntimeManifest.ps1 -SkipEolCheck -FailOnDrift
     if ($LASTEXITCODE -ne 0) { throw "RUNTIME_MANIFEST.json не відповідає комплекту в артефакті (код $LASTEXITCODE)." }
 
     & .\BRAVO_RUNTIME_GUARD.ps1

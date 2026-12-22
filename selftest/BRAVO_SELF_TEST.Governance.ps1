@@ -1194,6 +1194,92 @@
         -Name "ReleasePolicy/RuntimeManifestGeneratorExcludesArtifacts" `
         -Failure "ci\Update-BRAVORuntimeManifest.ps1 має виключати каталог artifacts\ з enumeration (staging збірки артефакту — повна копія комплекту, її потрапляння в маніфест ламає розгортання кодом 33)"
 
+    # Скрипти маніфестів без -Apply завжди завершувались кодом 0, тож
+    # перевірка $LASTEXITCODE у ci.yml і збірнику артефакту не спрацьовувала
+    # за розбіжності. -FailOnDrift мусить давати 2 саме за дрейфу, 0 — для
+    # актуального маніфесту; без ключа дрейф і далі дає 0 (перегляд
+    # розробником). Справжні скрипти запускаються в дочірньому процесі на
+    # тимчасовому корені; маніфест без -Apply не змінюється.
+    $manifestDriftHost = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $manifestDriftUtf8 = New-Object Text.UTF8Encoding($false)
+    foreach ($manifestDriftKind in @('Tools', 'Runtime')) {
+        $manifestDriftRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_MANIFEST_DRIFT_{0}' -f [guid]::NewGuid().ToString('N'))
+        $manifestDriftOutcomes = New-Object System.Collections.Generic.List[string]
+        $manifestDriftPreviousErrorAction = $ErrorActionPreference
+        try {
+            [void][IO.Directory]::CreateDirectory((Join-Path $manifestDriftRoot 'Tools'))
+            $manifestDriftMarker = Join-Path $manifestDriftRoot 'BRAVO_SELF_TEST.ps1'
+            [IO.File]::WriteAllText($manifestDriftMarker, '# fixture', $manifestDriftUtf8)
+            if ($manifestDriftKind -eq 'Tools') {
+                $manifestDriftScript = Join-Path $root 'ci\Update-BRAVOToolsManifest.ps1'
+                $manifestDriftExtraArguments = @()
+                $manifestDriftTarget = Join-Path $manifestDriftRoot 'Tools\fixture.exe'
+                [IO.File]::WriteAllText($manifestDriftTarget, 'fixture', $manifestDriftUtf8)
+                $manifestDriftPath = Join-Path $manifestDriftRoot 'Tools\TOOLS_MANIFEST.json'
+                $manifestDriftContent = @{ schemaVersion = 1; tools = @{
+                    'fixture.exe' = (Get-FileHash -LiteralPath $manifestDriftTarget -Algorithm SHA256).Hash } }
+            } else {
+                $manifestDriftScript = Join-Path $root 'ci\Update-BRAVORuntimeManifest.ps1'
+                # Тимчасовий корінь — не git-репозиторій.
+                $manifestDriftExtraArguments = @('-SkipEolCheck')
+                $manifestDriftTarget = $manifestDriftMarker
+                $manifestDriftPath = Join-Path $manifestDriftRoot 'RUNTIME_MANIFEST.json'
+                $manifestDriftContent = @{ schemaVersion = 1; files = @{
+                    'BRAVO_SELF_TEST.ps1' = (Get-FileHash -LiteralPath $manifestDriftTarget -Algorithm SHA256).Hash } }
+            }
+            $manifestDriftText = $manifestDriftContent | ConvertTo-Json -Depth 5
+            [IO.File]::WriteAllText($manifestDriftPath, $manifestDriftText, $manifestDriftUtf8)
+            # Stop перетворив би stderr дочірнього процесу на виняток.
+            $ErrorActionPreference = 'Continue'
+            foreach ($manifestDriftScenario in @('Current+Switch', 'Drift', 'Drift+Switch')) {
+                if ($manifestDriftScenario -eq 'Drift') {
+                    [IO.File]::WriteAllText($manifestDriftTarget, '# changed', $manifestDriftUtf8)
+                }
+                $manifestDriftArguments = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                    '-File', $manifestDriftScript, '-Root', $manifestDriftRoot) + $manifestDriftExtraArguments
+                if ($manifestDriftScenario -like '*+Switch') { $manifestDriftArguments += '-FailOnDrift' }
+                $null = & $manifestDriftHost $manifestDriftArguments 2>&1
+                $manifestDriftOutcomes.Add(('{0}={1}' -f $manifestDriftScenario, $LASTEXITCODE))
+            }
+            $manifestDriftOutcomes.Add(('Unchanged={0}' -f
+                ([IO.File]::ReadAllText($manifestDriftPath) -ceq $manifestDriftText)))
+        } finally {
+            $ErrorActionPreference = $manifestDriftPreviousErrorAction
+            Remove-Item -LiteralPath $manifestDriftRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $manifestDriftSummary = $manifestDriftOutcomes -join ';'
+        Test-BRAVOCondition `
+            -Condition ($manifestDriftSummary -ceq 'Current+Switch=0;Drift=0;Drift+Switch=2;Unchanged=True') `
+            -Name "ReleasePolicy/ManifestDriftExitCode[$manifestDriftKind]" `
+            -Failure "ci\Update-BRAVO$($manifestDriftKind)Manifest.ps1: очікується код 0 для актуального маніфесту з -FailOnDrift, 0 за дрейфу без ключа, 2 за дрейфу з -FailOnDrift і незмінний маніфест; отримано: $manifestDriftSummary"
+    }
+
+    # Ключ нічого не вартий, якщо гейт викликає скрипт без нього: кожен
+    # виклик у ci.yml і збірнику мусить мати -FailOnDrift, а ci.yml — ще й
+    # рядок ::error::, інакше причина видна лише всередині логу кроку.
+    $manifestGateProblems = @(
+        foreach ($manifestGateFile in @('.github\workflows\ci.yml', 'ci\New-BRAVOReleaseArtifact.ps1')) {
+            $manifestGateText = [IO.File]::ReadAllText((Join-Path $root $manifestGateFile), [Text.Encoding]::UTF8)
+            foreach ($manifestGateScript in @('Update-BRAVOToolsManifest.ps1', 'Update-BRAVORuntimeManifest.ps1')) {
+                $manifestGateCalls = @([regex]::Matches($manifestGateText,
+                    '(?m)^[ \t]*(?:& )?\.\\ci\\' + [regex]::Escape($manifestGateScript) + '(?<Arguments>[^\r\n]*)\r?\n(?<Next>(?:[^\r\n]*\r?\n){2})'))
+                if ($manifestGateCalls.Count -eq 0) { "${manifestGateFile}: немає виклику $manifestGateScript" }
+                foreach ($manifestGateCall in $manifestGateCalls) {
+                    if ($manifestGateCall.Groups['Arguments'].Value -notmatch '(?:^|\s)-FailOnDrift(?:\s|$)') {
+                        "${manifestGateFile}: $manifestGateScript без -FailOnDrift"
+                    }
+                    if ($manifestGateFile -like '*.yml' -and -not $manifestGateCall.Groups['Next'].Value.Contains('::error::')) {
+                        "${manifestGateFile}: після $manifestGateScript немає рядка ::error::"
+                    }
+                }
+            }
+        }
+    )
+    Test-BRAVOCondition `
+        -Condition ($manifestGateProblems.Count -eq 0) `
+        -Name "ReleasePolicy/ManifestGatesFailOnDrift" `
+        -Failure "гейти маніфестів мусять викликати скрипти з -FailOnDrift, а ci.yml — виводити ::error::; порушення: $($manifestGateProblems -join ' | ')"
+
     # P2.7 аудиту: дрібні зауваження документації. Дерево каталогів мало
     # дублікат "BRAVO_*.ps1" двома окремими рядками; додано матрицю
     # діагностики за кодом завершення (розділ 12).
