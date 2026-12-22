@@ -259,9 +259,10 @@ $script:notificationProviderDisplayName = if ($script:notificationProvider -eq "
 } else {
     "Slack"
 }
-# -SyncBAZA can emit an alert about objects which will never be uploaded.
-# Load its webhook too, but treat a missing webhook as a notification error,
-# not as a reason to stop the synchronization itself.
+# -SyncBAZA can emit an alert too: automatic archiving of changed files, and
+# (explicit Legacy mode only) names which can never be uploaded. Load its
+# webhook, but treat a missing webhook as a notification error, not as a
+# reason to stop the synchronization itself.
 $notificationCredentialRequired = $script:notificationMode -ne "none"
 $credentialHelperLoaded = $false
 
@@ -4914,6 +4915,71 @@ function Send-BAZAIncompatibleNameAlert {
     }
 }
 
+function Send-BAZAAutoArchiveAlert {
+    # -SyncBAZA виконує авто-архівування сам і прибирає запис зі стану, тому
+    # пізніший Health бачить уже COMPLETE і мовчить. Подію повідомляє той, хто
+    # її виконав: одне сповіщення на цикл, у якому щось заархівовано.
+    # Повторів немає: наступний цикл цих мутацій уже не бачить, а якщо стан не
+    # записався — remote вже перейменовано (RenamedRemote порожній) і статус
+    # INCOMPLETE. Збій сповіщення не змінює результат синхронізації.
+    param(
+        [Parameter(Mandatory = $true)][object]$Outcome,
+        [string]$ComponentName = 'BAZA'
+    )
+
+    try {
+        $syncResult = $Outcome.SyncResult
+        if ($null -eq $syncResult -or $null -eq $syncResult.AutoArchivedMutations) { return }
+        if ($Outcome.Status -ne 'MUTATION_AUTO_ARCHIVED' -and
+            @($syncResult.AutoArchivedMutations.RenamedRemote).Count -eq 0) { return }
+
+        if ($NoSlack -or $script:notificationMode -eq 'none') {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName вимкнено параметрами запуску або конфігурацією" -Level "INFO"
+            return
+        }
+        $archivedCount = @($syncResult.AutoArchivedMutations.Accepted).Count
+        $archivedText = Format-BRAVOUkrainianCount -Count $archivedCount -One 'файл' -Few 'файли' -Many 'файлів'
+        $detailText = Protect-BRAVOLogSecret -Text ([string]$Outcome.Error)
+        if ($script:notificationProvider -eq 'discord') {
+            $detailText = $detailText -replace '([\\*_~|>`])', '\$1'
+        } else {
+            # Slack трактує <...> як посилання.
+            $detailText = $detailText.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+        }
+        $buildIdText = if ([string]::IsNullOrWhiteSpace([string]$ScriptBuildId)) { 'невідома' } else { [string]$ScriptBuildId }
+        $message = New-BRAVOOperatorNotificationMessage `
+            -Severity 'WARNING' `
+            -Operation "$ComponentName — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: $archivedCount" `
+            -ActionText 'перевірити, чи зміна цих файлів легітимна.' `
+            -InstitutionName ([string]$backupMonitoring.InstitutionName) `
+            -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
+            -HostInformation (Get-HostInformation) `
+            -ResultLines @("Автоматично заархівовано: $archivedText.", $detailText) `
+            -Timestamp (Get-Date) `
+            -ProductName 'BRAVO Archive' `
+            -Version ([string]$global:ScriptVersion) `
+            -BuildId $buildIdText `
+            -LogPath ([string]$script:logFile) `
+            -LogLabel 'Журнал'
+        $delivery = Send-BRAVONotification `
+            -Severity 'WARNING' `
+            -Message $message `
+            -Provider $script:notificationProvider `
+            -NotificationMode $script:notificationMode `
+            -RoutingTable $backupMonitoring.NotificationRouting `
+            -CredentialTargets $backupMonitoring.NotificationCredentialTargets `
+            -TimeoutSeconds $script:notificationRequestTimeoutSeconds `
+            -PassThru
+        if ([bool]$delivery.Sent) {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName відправлено у $($script:notificationProviderDisplayName)" -Level "SUCCESS"
+        } else {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName не відправлено: $($delivery.Reason)" -Level "INFO"
+        }
+    } catch {
+        Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося відправити сповіщення про авто-архівування ${ComponentName}: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -Level "ERROR"
+    }
+}
+
 function Initialize-BRAVOSFTPRemoteDirectories {
     # Створює відсутні кореневі каталоги на SFTP (model/blog/bravoexch/
     # baza_app/...) одним пакетним викликом WinSCP, перед тим як
@@ -5610,28 +5676,59 @@ function Invoke-BRAVOBazaCanonicalSync {
         $outcome.Completed = [int]($syncResult.Uploaded + $syncResult.AlreadyVerified)
         $outcome.Remaining = [int]$syncResult.Failed
         $outcome.IncompatibleNames = @($syncResult.IncompatibleFiles).Count
+        if ([int]$syncResult.HiddenSystemSkipped -gt 0) {
+            # INFO, а не WARNING: WARNING змінив би код нічного прогону 0 на 10.
+            Write-BRAVOLog -Component 'SFTP' -Message (
+                "${ComponentName}: приховані й системні файли не передаються на SFTP: $($syncResult.HiddenSystemSkipped) " +
+                "(напр.: $(@($syncResult.HiddenSystemExamples) -join ', '))"
+            ) -Level "INFO"
+        }
         if (-not $outcome.Success) {
-            # Двигун не заповнює Error для мутацій і для незавершених передач,
-            # а -SyncBAZA не має вбудованого Health, який назвав би файли.
-            $errorText = [string]$syncResult.Error
+            # -SyncBAZA не має вбудованого Health, тому рядок помилки називає
+            # файли сам. Статус показує лише одну категорію, а в циклі їх може
+            # бути кілька: текст двигуна (SyncResult.Error) не замінюється,
+            # решта категорій додається кількістю.
+            $errorParts = New-Object System.Collections.Generic.List[string]
             $mutations = @($syncResult.MutationViolations)
-            $mutationPreview = @($mutations | Select-Object -First 3 | ForEach-Object { [string]$_.RelativePath }) -join ', '
-            if ($outcome.Status -eq 'MUTATION_AUTO_ARCHIVED') {
-                $errorText = (
-                    "змінено вже підтверджені файли: $($mutations.Count) (напр.: $mutationPreview) — попередні версії " +
-                    "збережено на SFTP як *.replaced_<дата>, нові передасть наступний цикл"
-                )
-            } elseif ($outcome.Status -eq 'MUTATION_VIOLATION') {
-                $errorText = (
-                    "змінено вже підтверджені файли: $($mutations.Count) (напр.: $mutationPreview) — перезапис заборонено " +
-                    "MutationPolicy; перевірте файли: BRAVO_BAZA_RECONCILE.ps1 -Component $Component -ListOnly"
-                )
-            } elseif ([string]::IsNullOrWhiteSpace($errorText) -and @($syncResult.FailedFiles).Count -gt 0) {
+            $archivedMutations = $syncResult.AutoArchivedMutations
+            if ($mutations.Count -gt 0) {
+                $mutationPreview = @($mutations | Select-Object -First 3 | ForEach-Object { [string]$_.RelativePath }) -join ', '
+                $mutationText = "змінено вже підтверджені файли: $($mutations.Count) (напр.: $mutationPreview)"
+                if ($outcome.Status -eq 'MUTATION_VIOLATION') {
+                    $mutationText += (
+                        " — перезапис заборонено MutationPolicy; перевірте файли: " +
+                        "BRAVO_BAZA_RECONCILE.ps1 -Component $Component -ListOnly"
+                    )
+                }
+                $errorParts.Add($mutationText)
+            }
+            if ($null -ne $archivedMutations) {
+                $renamedCount = @($archivedMutations.RenamedRemote).Count
+                $absentCount = @($archivedMutations.RemoteAbsent).Count
+                if ($renamedCount -gt 0) { $errorParts.Add("попередні версії збережено на SFTP як *.replaced_<дата>: $renamedCount") }
+                if ($absentCount -gt 0) { $errorParts.Add("попередньої версії під цим іменем на SFTP уже немає: $absentCount") }
+                foreach ($renameFailure in @($archivedMutations.Failures)) {
+                    $errorParts.Add("не вдалося перейменувати попередню версію на SFTP: $($renameFailure.RelativePath): $($renameFailure.Error)")
+                }
+                if ($outcome.Status -eq 'MUTATION_AUTO_ARCHIVED') { $errorParts.Add('нові версії передасть наступний цикл') }
+            }
+            if (@($syncResult.FailedFiles).Count -gt 0) {
                 $failedPreview = @(
                     @($syncResult.FailedFiles) | Select-Object -First 3 | ForEach-Object { "$($_.RelativePath): $($_.Error)" }
                 ) -join '; '
-                $errorText = "не передано файлів: $(@($syncResult.FailedFiles).Count) (напр.: $failedPreview)"
+                $errorParts.Add("не передано файлів: $(@($syncResult.FailedFiles).Count) (напр.: $failedPreview)")
             }
+            if (-not [string]::IsNullOrWhiteSpace([string]$syncResult.Error)) { $errorParts.Add([string]$syncResult.Error) }
+            if ($outcome.Status -ne 'AUDIT_DRIFT' -and @($syncResult.AuditDriftFiles).Count -gt 0) {
+                $errorParts.Add("також шляхи з розбіжністю Full Audit: $(@($syncResult.AuditDriftFiles).Count)")
+            }
+            if ($outcome.Status -ne 'REMOTE_CONFLICT' -and @($syncResult.RemoteConflicts).Count -gt 0) {
+                $errorParts.Add("також конфлікти з файлами іншого розміру на SFTP: $(@($syncResult.RemoteConflicts).Count)")
+            }
+            if ($outcome.Status -ne 'INCOMPATIBLE_NAME' -and @($syncResult.IncompatibleFiles).Count -gt 0) {
+                $errorParts.Add("також несумісні з SFTP імена: $(@($syncResult.IncompatibleFiles).Count)")
+            }
+            $errorText = $errorParts.ToArray() -join '; '
             $outcome.Error = if ([string]::IsNullOrWhiteSpace($errorText)) { [string]$outcome.Status } else { "$($outcome.Status): $errorText" }
         }
     } elseif ($mode -eq 'Legacy') {
@@ -5797,6 +5894,7 @@ function Invoke-ManualBAZASFTPSynchronization {
             $targetResult.Error = [string]$canonicalOutcome.Error
             Write-BRAVOLog -Component 'SFTP' -Message "Ручна синхронiзацiя $($syncTarget.Name) на SFTP завершилася з помилкою: $($canonicalOutcome.Error)" -Level "ERROR"
         }
+        Send-BAZAAutoArchiveAlert -Outcome $canonicalOutcome -ComponentName $syncTarget.Name
         # Збій періодичного Full Audit не змінює статус циклу (наступний цикл
         # повторить аудит), але не може зникнути: Health цього прогону немає.
         if ($null -ne $canonicalOutcome.SyncResult -and

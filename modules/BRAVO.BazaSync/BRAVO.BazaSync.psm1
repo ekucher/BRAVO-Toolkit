@@ -255,14 +255,22 @@ function Get-BRAVOBazaLocalSnapshot {
 
     $snapshotUtc = (Get-Date).ToUniversalTime()
     $entries = @{}
+    # Приховані/системні файли не передаються, але й не зникають безслідно:
+    # лічильник і кілька прикладів ідуть у журнал викликача.
+    $hiddenSystemSkipped = 0
+    $hiddenSystemExamples = New-Object System.Collections.Generic.List[string]
     if (-not [IO.Directory]::Exists($LocalDirectory)) {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = 0; HiddenSystemExamples = @(); Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
     }
     try {
         $rootInfo = New-Object IO.DirectoryInfo($LocalDirectory)
         $normalizedRoot = $rootInfo.FullName.TrimEnd('\', '/')
         foreach ($file in $rootInfo.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
             if (([int]$file.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) -ne 0) {
+                $hiddenSystemSkipped++
+                if ($hiddenSystemExamples.Count -lt 3) {
+                    $hiddenSystemExamples.Add($file.FullName.Substring($normalizedRoot.Length).TrimStart('\', '/'))
+                }
                 continue
             }
             $relativePath = $file.FullName.Substring($normalizedRoot.Length).TrimStart('\', '/')
@@ -273,9 +281,9 @@ function Get-BRAVOBazaLocalSnapshot {
                 FullPath = $file.FullName
             }
         }
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $true; Error = $null }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $true; Error = $null }
     } catch {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $false; Error = $_.Exception.Message }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $false; Error = $_.Exception.Message }
     }
 }
 
@@ -663,6 +671,10 @@ function New-BRAVOBazaSyncResult {
         # (це не транзієнтна помилка передачі, перезапуск сам по собі
         # нічого не виправить, доки оператор не скоротить ім'я).
         IncompatibleFiles = @()
+        # Приховані/системні файли, яких двигун не передає (лише видимість:
+        # на Status не впливають).
+        HiddenSystemSkipped = 0
+        HiddenSystemExamples = @()
         # P1 (hardening round 3): захист від перезапису наявних remote-файлів.
         # RecoveredRemote — кандидати, чий remote-шлях уже існував із ТИМ
         # САМИМ розміром (типово: crash-вікно "PutFiles встиг, Save-State ні")
@@ -1186,6 +1198,8 @@ function Invoke-BRAVOBazaSynchronization {
     $result = New-BRAVOBazaSyncResult -Component $Component -CycleId $cycleId -StartedUtc $startedUtc -CutoffUtc $cutoffUtc
     $result.Bootstrap = $bootstrapPerformed
     $result.DiscoveredWithinCutoff = $snapshot.Entries.Count
+    $result.HiddenSystemSkipped = $snapshot.HiddenSystemSkipped
+    $result.HiddenSystemExamples = $snapshot.HiddenSystemExamples
     $result.CutoffSnapshotRelativePaths = @($snapshot.Entries.Keys)
     $result.AlreadyVerified = $plan.TrustedSkip.Count
     $result.MutationViolations = $plan.MutationViolations
@@ -1466,10 +1480,14 @@ function Invoke-BRAVOBazaSynchronization {
         # маркер AuditReconciliationPending (round 6) у такому випадку
         # лишається true на диску, і наступний цикл реконсилюється
         # fail-closed замість довіри застарілим Verified-записам.
-        if ($result.Status -eq 'COMPLETE') {
+        # MUTATION_AUTO_ARCHIVED так само: стару версію вже перейменовано, але
+        # запис не прибрано зі стану, тож наступний цикл знову побачить
+        # мутацію і нову версію НЕ передасть, доки стан не запишеться.
+        if ($result.Status -in @('COMPLETE', 'MUTATION_AUTO_ARCHIVED')) {
             $result.Status = 'INCOMPLETE'
         }
-        $result.Error = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $stateSaveError = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $result.Error = if ([string]::IsNullOrWhiteSpace([string]$result.Error)) { $stateSaveError } else { "$($result.Error); $stateSaveError" }
     }
 
     # P1-3/SKIPPED_CONCURRENT hardening: LastSuccessfulSyncUtc З ЦЬОГО
