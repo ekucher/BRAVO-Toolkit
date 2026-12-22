@@ -16369,7 +16369,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         } $bazaLimitCases[$bazaLimitName]
         $bazaLimitSent = $bazaLimitResult.Sent -join "`n"
         $bazaLimitLost = @($bazaLimitResult.Plain | Where-Object { $bazaLimitResult.Sent -cnotcontains $_ })
-        $bazaLimitShort = @($bazaLimitResult.Events | Where-Object { $bazaLimitSent.Contains(":warning: $($_.ComponentName) — $($_.SummaryText)") }).Count
+        $bazaLimitShort = @($bazaLimitResult.Events | Where-Object { $bazaLimitSent.Contains(":warning: $($_.ComponentName) — змінено вже передані файли. $($_.SummaryText)") }).Count
         $bazaLimitActual = if ($bazaLimitResult.Separate -eq $bazaLimitResult.Events.Count -and $bazaLimitShort -eq 0) { 'Separate' }
             elseif ($bazaLimitResult.Separate -eq 0 -and $bazaLimitShort -eq $bazaLimitResult.Events.Count) { if ($bazaLimitSent.Contains('Статус циклу:')) { 'Details' } else { 'Summary' } }
             else { "mixed separate=$($bazaLimitResult.Separate) short=$bazaLimitShort" }

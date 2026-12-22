@@ -6823,10 +6823,11 @@ if ($healthIssues.Count -eq 0) {
                     -Severity 'WARNING' `
                     -NotificationMode $NotificationMode `
                     -RoutingTable $backupMonitoring.NotificationRouting
+                $archiveEventChunks = ConvertTo-BRAVONotificationPayloadText -Provider $NotificationProvider -Message $successMessage -OmittedContext 'WARNING'
                 Send-BRAVONotificationChunks `
                     -Provider $NotificationProvider `
                     -WebhookUrl $script:NotificationWebhookUrls[$archiveEventRoute] `
-                    -MessageChunks (ConvertTo-BRAVONotificationPayloadText -Provider $NotificationProvider -Message $successMessage -OmittedContext 'WARNING') `
+                    -MessageChunks $archiveEventChunks `
                     -TimeoutSeconds $NotificationRequestTimeoutSeconds
                 $successReportSent = $true
             } catch {
