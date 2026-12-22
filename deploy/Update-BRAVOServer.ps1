@@ -403,10 +403,9 @@ if ($script:Blockers.Count -gt 0) {
     exit 1
 }
 if ($PreflightOnly) {
-    if (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion ([string]$currentVersion.packageVersion) `
-            -LegacyConfigPresent (Test-Path -LiteralPath $configPath -PathType Leaf) -ArtifactShipsLegacyConfig $false) {
-        Write-Note ('оновлення на 5.3 ще перевірить, чи перенесено BRAVO.config у BRAVO.local.config; ' +
-            'для цього потрібен розпакований комплект, тому preflight цього не показує.')
+    if (Test-Path -LiteralPath $configPath -PathType Leaf) {
+        Write-Note ('оновлення на 5.3 ще перевірить, чи перенесено BRAVO.config у BRAVO.local.config і який ' +
+            '-ConfigPath мають завдання; для цього потрібен розпакований комплект, тому preflight цього не показує.')
     }
     Write-Step 'Preflight пройдено (-PreflightOnly: нічого не змінено)'
     exit 0
@@ -561,39 +560,71 @@ if ($orphans.Count -gt 0) {
 Write-Ok 'сторонніх скриптів у комплекті немає'
 
 # --- Перенесення BRAVO.config ------------------------------------------------
-# До backup і першої зміни runtime. Порівняння робить інструмент НОВОГО
-# комплекту (його дефолти й діятимуть), лише після звірки staged-дерева з
-# RUNTIME_MANIFEST.json, у дочірньому процесі: він виконує BRAVO.config.
-# Політика й тексти — BRAVO.Deploy.ReleaseGate.ps1.
-if (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion ([string]$currentVersion.packageVersion) `
-        -LegacyConfigPresent (Test-Path -LiteralPath $configPath -PathType Leaf) `
-        -ArtifactShipsLegacyConfig (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Leaf)) {
+# До backup і першої зміни runtime. Усі перевірки робить код НОВОГО комплекту
+# (його правила й діятимуть), лише після звірки staged-дерева з
+# RUNTIME_MANIFEST.json. Політика й тексти — BRAVO.Deploy.ReleaseGate.ps1.
+# Комплект, який ще постачає BRAVO.config (5.2.x), читає його й далі.
+if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Leaf)) {
     $deltaIntegrity = Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $staged `
         -ManifestPath (Join-Path $staged 'RUNTIME_MANIFEST.json')
     if (-not $deltaIntegrity.IsMatch) {
         throw ('Комплект у staging не збігається з власним RUNTIME_MANIFEST.json (' +
             (@($deltaIntegrity.Problems) -join '; ') + '). Runtime не змінено. Візьміть комплект заново й повторіть запуск.')
     }
-    $deltaPath = Join-Path $privateStagingRoot 'BRAVO_CONFIG_DELTA.txt'
-    $deltaText = ''
-    $deltaError = ''
-    try {
-        & powershell.exe -NoProfile -NonInteractive -File (Join-Path $staged 'deploy\Get-BRAVOConfigSiteDelta.ps1') `
-            -RuntimeRoot $staged -ConfigRoot $RuntimeRoot -OutputPath $deltaPath | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw ('Get-BRAVOConfigSiteDelta.ps1 завершився кодом ' + $LASTEXITCODE) }
-        $deltaText = [System.IO.File]::ReadAllText($deltaPath, [System.Text.Encoding]::UTF8)
-    } catch {
-        $deltaError = $_.Exception.Message
+
+    # 1) Файли конфігурації, з якими насправді працюють завдання.
+    $taskConfigReport = Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged -RuntimeRoot $RuntimeRoot -TaskPath $taskPath
+    $taskConfigDecision = Get-BRAVODeployTaskConfigPathDecision -Items $taskConfigReport.Items `
+        -Problems $taskConfigReport.Problems -RuntimeRoot $RuntimeRoot -AcceptConfigDefaults:$AcceptConfigDefaults
+    if (-not $taskConfigDecision.Allowed) { throw $taskConfigDecision.Message }
+    if ($taskConfigDecision.Severity -eq 'Warning') { Write-Warn2 $taskConfigDecision.Message } else { Write-Ok $taskConfigDecision.Message }
+
+    # 2) BRAVO.local.config сервера за правилами нового комплекту.
+    # Дочірній процес: завантажувач змінює глобальний стан. Його stderr може
+    # містити рядок із файлу конфігурації, тому не друкується.
+    $siteDeltaTool = Join-Path $staged 'deploy\Get-BRAVOConfigSiteDelta.ps1'
+    $serverConfigRoot = $RuntimeRoot.TrimEnd('\')
+    $invokeSiteDeltaTool = {
+        param([string[]]$ToolArguments)
+        # Під 'Stop' перенаправлений stderr нативного процесу став би винятком.
+        $ErrorActionPreference = 'Continue'
+        & powershell.exe -NoProfile -NonInteractive -File $siteDeltaTool -RuntimeRoot $staged `
+            -ConfigRoot $serverConfigRoot @ToolArguments 2>$null
     }
-    $configDecision = Get-BRAVODeployLegacyConfigDecision -DeltaText $deltaText -DeltaError $deltaError `
-        -AcceptConfigDefaults:$AcceptConfigDefaults
-    if (-not $configDecision.Allowed) {
-        if (@($configDecision.PendingPaths).Count -gt 0) {
-            Write-Note ('готові рядки для BRAVO.local.config: ' + $deltaPath)
+    if (Test-Path -LiteralPath (Join-Path $RuntimeRoot 'BRAVO.local.config') -PathType Leaf) {
+        $localConfigReport = (& $invokeSiteDeltaTool @('-ValidateLocalConfigOnly')) -join "`n"
+        $localConfigError = $(if ($LASTEXITCODE -ne 0) { Get-BRAVODeployConfigDeltaFailureText -ExitCode $LASTEXITCODE } else { '' })
+        $localConfigDecision = Get-BRAVODeployLocalConfigDecision -ReportText $localConfigReport -ReportError $localConfigError
+        if (-not $localConfigDecision.Allowed) { throw $localConfigDecision.Message }
+        Write-Ok $localConfigDecision.Message
+    }
+
+    # 3) Неперенесені налаштування BRAVO.config, якщо він ще діє.
+    if (Test-BRAVODeployLegacyConfigCheckRequired `
+            -LegacyConfigPresent (Test-Path -LiteralPath $configPath -PathType Leaf) `
+            -ArtifactShipsLegacyConfig $false `
+            -InstalledKitIgnoresLegacyConfig (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $RuntimeRoot) `
+            -TasksUseLegacyConfig $taskConfigDecision.TasksUseLegacyConfig) {
+        $deltaPath = Join-Path $privateStagingRoot 'BRAVO_CONFIG_DELTA.txt'
+        $deltaText = ''
+        $deltaError = ''
+        try {
+            & $invokeSiteDeltaTool @('-OutputPath', $deltaPath) | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw (Get-BRAVODeployConfigDeltaFailureText -ExitCode $LASTEXITCODE) }
+            $deltaText = [System.IO.File]::ReadAllText($deltaPath, [System.Text.Encoding]::UTF8)
+        } catch {
+            $deltaError = $_.Exception.Message
         }
-        throw $configDecision.Message
+        $configDecision = Get-BRAVODeployLegacyConfigDecision -DeltaText $deltaText -DeltaError $deltaError `
+            -AcceptConfigDefaults:$AcceptConfigDefaults
+        if (-not $configDecision.Allowed) {
+            if (@($configDecision.PendingPaths).Count -gt 0) {
+                Write-Note ('готові рядки для BRAVO.local.config: ' + $deltaPath)
+            }
+            throw $configDecision.Message
+        }
+        if ($configDecision.Severity -eq 'Warning') { Write-Warn2 $configDecision.Message } else { Write-Ok $configDecision.Message }
     }
-    if ($configDecision.Severity -eq 'Warning') { Write-Warn2 $configDecision.Message } else { Write-Ok $configDecision.Message }
 }
 
 # --- 4. Backup копіюванням --------------------------------------------------

@@ -4653,19 +4653,232 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
 
     # --- Перенесення BRAVO.config (5.2.x -> 5.3) ---------------------------
 
+    # Стовпці: файл є; комплект його постачає; встановлений комплект ігнорує;
+    # завдання його передають; очікувано.
     $legacyCheckMatrix = @(
-        @('5.2.6', $true, $false, $true), @('5.2.6-rc.1', $true, $false, $true), @('', $true, $false, $true),
-        @('5.3.0', $true, $false, $false), @('5.3.0-rc.2', $true, $false, $false), @('6.0.0', $true, $false, $false),
-        @('5.2.6', $false, $false, $false), @('5.2.3', $true, $true, $false)
+        @($true, $false, $false, $true, $true), @($true, $false, $false, $false, $true),
+        @($true, $false, $true, $true, $true), @($true, $false, $true, $false, $false),
+        @($false, $false, $false, $true, $false), @($true, $true, $false, $true, $false)
     )
     $legacyCheckWrong = @($legacyCheckMatrix | Where-Object {
-        (Test-BRAVODeployLegacyConfigCheckRequired -CurrentPackageVersion $_[0] -LegacyConfigPresent $_[1] `
-            -ArtifactShipsLegacyConfig $_[2]) -ne $_[3]
-    } | ForEach-Object { "'$($_[0])' present=$($_[1]) ships=$($_[2])" })
+        (Test-BRAVODeployLegacyConfigCheckRequired -LegacyConfigPresent $_[0] -ArtifactShipsLegacyConfig $_[1] `
+            -InstalledKitIgnoresLegacyConfig $_[2] -TasksUseLegacyConfig $_[3]) -ne $_[4]
+    } | ForEach-Object { $_ -join ',' })
     Test-BRAVOCondition `
         -Condition ($legacyCheckWrong.Count -eq 0) `
         -Name "Deploy/LegacyConfigCheckOnlyWhenLeavingLegacy" `
-        -Failure "перевірка BRAVO.config потрібна лише під час переходу з комплекту до 5.3 на комплект без цього файлу; хибно: $($legacyCheckWrong -join '; ')"
+        -Failure "перевірка BRAVO.config потрібна, лише коли він ще діє, а новий комплект його не читає; залишений файл на перенесеному сервері не зупиняє; хибно: $($legacyCheckWrong -join '; ')"
+
+    $legacyFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_LEGACYGATE_' + [guid]::NewGuid().ToString('N'))
+    $legacyUtf8 = New-Object Text.UTF8Encoding($false)
+    try {
+        # --- Встановлений комплект: доказ у коді, а не у версії ------------
+        # 5.3.0-rc.1 має версію 5.3, але його завантажувач ще живе за BRAVO.config.
+        $legacyRcKit = Join-Path $legacyFixtureRoot 'RC1'
+        [void][IO.Directory]::CreateDirectory($legacyRcKit)
+        [IO.File]::WriteAllText((Join-Path $legacyRcKit 'VERSION.json'), '{ "packageVersion": "5.3.0-rc.1" }', $legacyUtf8)
+        [IO.File]::WriteAllText((Join-Path $legacyRcKit 'BRAVO_CONFIG_LOADER.ps1'),
+            "# DisallowLegacyPrimaryAutoDetect`r`nfunction Import-BravoConfiguration { param([string]`$ConfigPath) }`r`n", $legacyUtf8)
+        Test-BRAVOCondition `
+            -Condition (
+                -not (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $legacyRcKit) -and
+                -not (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot (Join-Path $legacyFixtureRoot 'NONE')) -and
+                (Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $root)
+            ) `
+            -Name "Deploy/LegacyConfigKitDecidedByLoaderNotVersion" `
+            -Failure "5.3.0-rc.1 ще виконує BRAVO.config, тому номер версії 5.3 не доводить перенесення; доказ — параметр DisallowLegacyPrimaryAutoDetect завантажувача"
+
+        # --- Завдання Планувальника ----------------------------------------
+        $legacyKit = Join-Path $legacyFixtureRoot 'KIT'
+        [void][IO.Directory]::CreateDirectory($legacyKit)
+        [IO.File]::WriteAllText((Join-Path $legacyKit 'BRAVO_ARCHIV.ps1'), "param([string]`$ConfigPath, [switch]`$NoPause)`r`n", $legacyUtf8)
+        $legacyExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $newLegacyTask = {
+            param([string]$Path, [string[]]$Arguments, [string]$Command = $legacyExe)
+            $execs = @($Arguments | ForEach-Object {
+                '<Exec><Command>' + [Security.SecurityElement]::Escape($Command) + '</Command><Arguments>' +
+                [Security.SecurityElement]::Escape($_) + '</Arguments></Exec>' }) -join ''
+            [pscustomobject]@{ Path = $Path; Xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions>' + $execs + '</Actions></Task>' }
+        }
+        $newLegacyFolder = {
+            param([string]$Path, [object[]]$Tasks, [object[]]$SubFolders, [switch]$Broken)
+            $folder = [pscustomobject]@{ Path = $Path; Tasks = @($Tasks | Where-Object { $null -ne $_ }); SubFolders = @($SubFolders | Where-Object { $null -ne $_ }) }
+            $getTasks = $(if ($Broken) { { param($flags) throw 'access denied' } } else { { param($flags) , @($this.Tasks) } })
+            Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value $getTasks
+            Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @($this.SubFolders) }
+            $folder
+        }
+        $legacyRun = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $legacyKit + '\BRAVO_ARCHIV.ps1"'
+        $legacyRootArguments = $legacyRun + ' -ConfigPath "' + $legacyKit + '\BRAVO.config" -NoPause'
+        $legacyOtherArguments = $legacyRun + ' -ConfigPath "D:\SITE\SERVER1.config" -NoPause'
+        $legacyOldKitArguments = $legacyRootArguments.Replace($legacyKit, 'C:\OLDKIT')
+        $assessLegacyTasks = {
+            param([object[]]$KitTasks, [object[]]$OutsideTasks, [switch]$Accept, [switch]$BrokenFolder)
+            $folder = & $newLegacyFolder '\' $OutsideTasks @(
+                (& $newLegacyFolder '\BRAVO' $KitTasks @() -Broken:$BrokenFolder),
+                (& $newLegacyFolder '\Microsoft' @() @() -Broken))
+            $report = Get-BRAVODeployTaskConfigPathReport -StagedRoot $root -RuntimeRoot $legacyKit -TaskPath '\BRAVO\' -RootFolder $folder
+            Get-BRAVODeployTaskConfigPathDecision -Items $report.Items -Problems $report.Problems -RuntimeRoot $legacyKit -AcceptConfigDefaults:$Accept
+        }
+        $legacyRootTask = & $newLegacyTask '\BRAVO\Archive' @($legacyRootArguments)
+        $legacyAutoTask = & $newLegacyTask '\BRAVO\Health' @($legacyRun + ' -NoPause')
+
+        $legacyNoTasks = & $assessLegacyTasks @() @()
+        $legacyOneTask = & $assessLegacyTasks @($legacyRootTask) @()
+        $legacyManyTasks = & $assessLegacyTasks @($legacyRootTask, $legacyAutoTask) @()
+        $legacyAutoOnly = & $assessLegacyTasks @($legacyAutoTask) @()
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyNoTasks.Allowed -and -not $legacyNoTasks.TasksUseLegacyConfig -and
+                $legacyOneTask.Allowed -and $legacyOneTask.TasksUseLegacyConfig -and
+                $legacyManyTasks.Allowed -and $legacyManyTasks.TasksUseLegacyConfig -and
+                $legacyAutoOnly.Allowed -and -not $legacyAutoOnly.TasksUseLegacyConfig
+            ) `
+            -Name "Deploy/LegacyConfigTasksOnRootConfigPass" `
+            -Failure "нуль, одне чи кілька завдань на BRAVO.config цього каталогу (або без -ConfigPath) не мусять зупиняти оновлення; отримано: $($legacyNoTasks.Message) | $($legacyOneTask.Message) | $($legacyManyTasks.Message) | $($legacyAutoOnly.Message)"
+
+        $legacyOtherPath = & $assessLegacyTasks @($legacyRootTask, (& $newLegacyTask '\BRAVO\Maintenance' @($legacyOtherArguments))) @()
+        $legacySecondAction = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Two' @($legacyRootArguments, $legacyOtherArguments))) @()
+        $legacyOtherKit = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Archive' @($legacyOldKitArguments))) @()
+        $legacyMovedFolder = & $assessLegacyTasks @() @((& $newLegacyTask '\SITE\Archive' @($legacyOtherArguments)))
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyOtherPath.Allowed -and $legacyOtherPath.Message.Contains('\BRAVO\Maintenance') -and
+                $legacyOtherPath.Message.Contains('D:\SITE\SERVER1.config') -and -not $legacyOtherPath.Message.Contains('\BRAVO\Archive') -and
+                -not $legacySecondAction.Allowed -and -not $legacyOtherKit.Allowed -and $legacyOtherKit.Message.Contains('C:\OLDKIT') -and
+                -not $legacyMovedFolder.Allowed
+            ) `
+            -Name "Deploy/LegacyConfigTaskOnOtherConfigIsRefused" `
+            -Failure "завдання з іншим -ConfigPath (у будь-якій дії чи папці) або з іншого каталогу мусить зупиняти оновлення з назвою завдання; отримано: $($legacyOtherPath.Message) | $($legacySecondAction.Message) | $($legacyOtherKit.Message) | $($legacyMovedFolder.Message)"
+
+        $legacyWrapper = & $newLegacyTask '\BRAVO\Wrapped' @('/c "' + $legacyKit + '\BRAVO_ARCHIV.ps1" -Token HIDDEN-VALUE') 'C:\Windows\System32\cmd.exe'
+        $legacyUnreadable = & $assessLegacyTasks @($legacyRootTask, $legacyWrapper) @()
+        $legacyShortened = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Short' @($legacyRun + ' -con "D:\SITE\SERVER1.config"'))) @()
+        $legacyBadXml = & $assessLegacyTasks @([pscustomobject]@{ Path = '\BRAVO\Broken'; Xml = '<Task' }) @()
+        $legacyNoFolder = & $assessLegacyTasks @() @() -BrokenFolder
+        $legacyTasksAccepted = & $assessLegacyTasks @($legacyWrapper) @() -Accept
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyUnreadable.Allowed -and $legacyUnreadable.Message.Contains('\BRAVO\Wrapped') -and
+                -not $legacyUnreadable.Message.Contains('HIDDEN-VALUE') -and
+                -not $legacyShortened.Allowed -and
+                -not $legacyBadXml.Allowed -and $legacyBadXml.Message.Contains('\BRAVO\Broken') -and -not $legacyNoFolder.Allowed -and
+                $legacyTasksAccepted.Allowed -and $legacyTasksAccepted.OverrideUsed -and $legacyTasksAccepted.Message.Contains('\BRAVO\Wrapped')
+            ) `
+            -Name "Deploy/LegacyConfigUnreadableTaskFailsClosed" `
+            -Failure "нечитабельне завдання мусить зупиняти оновлення й бути названим без аргументів; отримано: $($legacyUnreadable.Message) | $($legacyShortened.Message) | $($legacyBadXml.Message) | $($legacyNoFolder.Message) | $($legacyTasksAccepted.Message)"
+
+        $legacyForeignTasks = & $assessLegacyTasks @($legacyRootTask) @(
+            (& $newLegacyTask '\OldKit' @($legacyOldKitArguments)),
+            (& $newLegacyTask '\Vendor' @('-File "%LOCALAPPDATA%\vendor.ps1"')))
+        Test-BRAVOCondition `
+            -Condition $legacyForeignTasks.Allowed `
+            -Name "Deploy/LegacyConfigUnrelatedTasksAreIgnored" `
+            -Failure "завдання поза папкою комплекту, які його не запускають, і нечитабельна папка \Microsoft не мусять зупиняти оновлення; отримано: $($legacyForeignTasks.Message)"
+
+        # --- Справжній інструмент комплекту на фікстурі ---------------------
+        $invokeLegacyTool = {
+            param([string]$ConfigRoot, [string[]]$ToolArguments)
+            $ErrorActionPreference = 'Continue'
+            $output = & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+                -File (Join-Path $root 'deploy\Get-BRAVOConfigSiteDelta.ps1') -RuntimeRoot $root -ConfigRoot $ConfigRoot @ToolArguments 2>$null
+            [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = (@($output) -join "`n") }
+        }
+        $newLegacySite = {
+            param([string]$Name, [string]$ConfigTail, [string]$LocalText)
+            $site = Join-Path $legacyFixtureRoot $Name
+            [void][IO.Directory]::CreateDirectory($site)
+            if (-not [string]::IsNullOrEmpty($ConfigTail)) {
+                [IO.File]::WriteAllText((Join-Path $site 'BRAVO.config'),
+                    [IO.File]::ReadAllText((Join-Path $root 'selftest\fixtures\BravoConfigLegacyFrozen.config'), [Text.Encoding]::UTF8) +
+                    "`r`n" + $ConfigTail + "`r`n", $legacyUtf8)
+            }
+            if (-not [string]::IsNullOrEmpty($LocalText)) {
+                [IO.File]::WriteAllText((Join-Path $site 'BRAVO.local.config'), $LocalText, $legacyUtf8)
+            }
+            $site
+        }
+        $decideLegacySite = {
+            param([string]$Site)
+            $deltaFile = Join-Path $Site 'delta.txt'
+            $run = & $invokeLegacyTool $Site @('-OutputPath', $deltaFile)
+            $text = $(if (Test-Path -LiteralPath $deltaFile -PathType Leaf) { [IO.File]::ReadAllText($deltaFile, [Text.Encoding]::UTF8) } else { '' })
+            $failure = $(if ($run.ExitCode -ne 0) { Get-BRAVODeployConfigDeltaFailureText -ExitCode $run.ExitCode } else { '' })
+            Get-BRAVODeployLegacyConfigDecision -DeltaText $text -DeltaError $failure
+        }
+
+        # BRAVO.config 5.2.x сам застосовує site-шар і падає без BackupRoot.
+        $legacyPhase = @(
+            'if ($null -ne $global:BravoLocalConfigOverrideState) { Invoke-BRAVOLocalConfigurationOverridePhase -State $global:BravoLocalConfigOverrideState }',
+            'if ([string]::IsNullOrEmpty([string]$global:pathSettings.BackupRoot)) { throw "BackupRoot HIDDEN-VALUE" }'
+        ) -join "`r`n"
+        $legacyBackupRoot = Join-Path $legacyFixtureRoot 'BACKUP'
+        $legacyFlat = & $decideLegacySite (& $newLegacySite 'FLAT' $legacyPhase "@{ 'pathSettings.BackupRoot' = '$legacyBackupRoot' }")
+        $legacyNested = & $decideLegacySite (& $newLegacySite 'NESTED' ($legacyPhase + "`r`n`$global:pathSettings.LIMSRoot = 'D:\OLD'") `
+            "@{ 'pathSettings' = @{ BackupRoot = '$legacyBackupRoot'; LIMSRoot = 'D:\LIMS' } }")
+        $legacyNoRoot = & $decideLegacySite (& $newLegacySite 'NOROOT' $legacyPhase '')
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyFlat.Allowed -and $legacyNested.Allowed -and
+                -not $legacyNoRoot.Allowed -and $legacyNoRoot.Message.Contains('BRAVO.config не вдалося виконати') -and
+                -not $legacyNoRoot.Message.Contains('HIDDEN-VALUE')
+            ) `
+            -Name "Deploy/LegacyConfigMigratedSiteFormsPass" `
+            -Failure "перенесені пласка й вкладена форми мусять проходити, а збій BRAVO.config — бути названим без тексту файлу; отримано: $($legacyFlat.Message) | $($legacyNested.Message) | $($legacyNoRoot.Message)"
+
+        $legacyMixed = & $decideLegacySite (& $newLegacySite 'MIXED' (@(
+            "`$global:pathSettings.BackupRoot = 'D:\HIDDEN-VALUE'",
+            "`$global:archiveParams = 'HIDDEN-VALUE'",
+            "`$global:schedulerSettings.RunAsUser = 'HIDDEN-VALUE'",
+            "`$global:backupConsistency.Mode = 'Direct'",
+            "`$global:maintenanceSettings.General.ObjectName = 'HIDDEN-VALUE'",
+            "`$global:credentialSettings.HelperPath = Join-Path `$RuntimeRoot 'modules\BRAVO.Credentials\BRAVO.Credentials.psd1'"
+        ) -join "`r`n") '')
+        Test-BRAVOCondition `
+            -Condition (
+                -not $legacyMixed.Allowed -and
+                (@($legacyMixed.PendingPaths) -join ',') -eq 'pathSettings.BackupRoot' -and
+                (@($legacyMixed.DeniedPaths) -join ',') -eq 'archiveParams,schedulerSettings.RunAsUser' -and
+                (@($legacyMixed.RejectedPaths) -join ',') -eq 'backupConsistency.Mode' -and
+                (@($legacyMixed.UnknownPaths) -join ',') -eq 'maintenanceSettings.General.ObjectName' -and
+                $legacyMixed.Message.Contains('НЕ переносьте') -and $legacyMixed.Message.Contains('configSchemaVersion = 2') -and
+                -not $legacyMixed.Message.Contains('HIDDEN-VALUE')
+            ) `
+            -Name "Deploy/LegacyConfigForbiddenKeysAreNamedSeparately" `
+            -Failure "ключі, які 5.3 забороняє чи не прийме в BRAVO.local.config, мусять бути названі окремо від тих, що переносяться, а похідні поля — відсіяні; отримано: pending=$($legacyMixed.PendingPaths -join ',') denied=$($legacyMixed.DeniedPaths -join ',') rejected=$($legacyMixed.RejectedPaths -join ',') unknown=$($legacyMixed.UnknownPaths -join ',') | $($legacyMixed.Message)"
+
+        $legacyLocalCases = @(
+            @{ Name = 'LOCALOK'; Text = "@{ 'pathSettings.BackupRoot' = 'D:\B'; 'pathSettings' = @{ LIMSRoot = 'D:\L' } }"; Expect = '' },
+            @{ Name = 'LOCALDENY'; Text = "@{ 'archiveParams' = 'HIDDEN-VALUE' }"; Expect = 'не дозволяє задавати в цьому файлі (приберіть їх): archiveParams' },
+            @{ Name = 'LOCALDENYNESTED'; Text = "@{ 'schedulerSettings' = @{ RunAsUser = 'HIDDEN-VALUE' } }"; Expect = 'schedulerSettings.RunAsUser' },
+            @{ Name = 'LOCALTYPE'; Text = "@{ 'archiveRetentionDays' = 'HIDDEN-VALUE' }"; Expect = 'неправильний тип значення: archiveRetentionDays' },
+            @{ Name = 'LOCALUNKNOWN'; Text = "@{ 'noSuchKey' = 'HIDDEN-VALUE' }"; Expect = 'невідомі ключі: noSuchKey' },
+            @{ Name = 'LOCALWEAK'; Text = "@{ 'backupConsistency.Mode' = 'Direct' }"; Expect = 'послаблює захист: backupConsistency.Mode' },
+            @{ Name = 'LOCALVERSION'; Text = "@{ configSchemaVersion = 77 }"; Expect = 'непідтримуване значення configSchemaVersion' },
+            @{ Name = 'LOCALBROKEN'; Text = "@{`r`n    'a' = 'HIDDEN-VALUE`r`n"; Expect = 'не читається як набір даних' }
+        )
+        $legacyLocalWrong = @()
+        foreach ($legacyLocalCase in $legacyLocalCases) {
+            $legacyLocalRun = & $invokeLegacyTool (& $newLegacySite $legacyLocalCase.Name $null $legacyLocalCase.Text) @('-ValidateLocalConfigOnly')
+            $legacyLocalDecision = Get-BRAVODeployLocalConfigDecision -ReportText $legacyLocalRun.Text -ReportError ''
+            if ($legacyLocalDecision.Allowed -ne ($legacyLocalCase.Expect -eq '') -or
+                -not $legacyLocalDecision.Message.Contains($legacyLocalCase.Expect) -or
+                "$($legacyLocalRun.Text)$($legacyLocalDecision.Message)".Contains('HIDDEN-VALUE')) {
+                $legacyLocalWrong += "$($legacyLocalCase.Name): $($legacyLocalDecision.Message)"
+            }
+        }
+        $legacyLocalAborted = Get-BRAVODeployLocalConfigDecision -ReportText '' -ReportError 'код 1'
+        Test-BRAVOCondition `
+            -Condition (
+                $legacyLocalWrong.Count -eq 0 -and
+                -not $legacyLocalAborted.Allowed -and $legacyLocalAborted.Message.Contains('код 1') -and
+                -not (Get-Command -Name Get-BRAVODeployLocalConfigDecision).Parameters.ContainsKey('AcceptConfigDefaults')
+            ) `
+            -Name "Deploy/LegacyConfigInvalidLocalConfigIsRefused" `
+            -Failure "BRAVO.local.config, який новий комплект відхилить, мусить зупиняти оновлення з назвою причини без значень і без обходу -AcceptConfigDefaults; хибно: $($legacyLocalWrong -join ' || ')"
+    } finally {
+        Remove-Item -LiteralPath $legacyFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     $legacyDeltaHead = "# BRAVO.local.config`r`n@{`r`n"
     $legacyDeltaFactory = "    'maintenanceSettings.Restore.Time' = '03:00'`r`n    'maintenanceSettings.Limits.ExcludedDrives' = @('F:\')`r`n" +
@@ -4690,12 +4903,12 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
     Test-BRAVOCondition `
         -Condition (
             $legacyFactoryOnly.Allowed -and $legacyFactoryOnly.Severity -eq 'Warning' -and
-            @($legacyFactoryOnly.FactoryPaths).Count -eq 2 -and -not $legacyFactoryOnly.OverrideUsed -and
+            @($legacyFactoryOnly.FactoryPaths).Count -eq 2 -and $legacyFactoryOnly.Message.Contains('schedulerSettings.Health.ScriptPath') -and -not $legacyFactoryOnly.OverrideUsed -and
             -not $legacyChangedTime.Allowed -and
             $legacyClean.Allowed -and $legacyClean.Severity -eq 'Ok'
         ) `
         -Name "Deploy/LegacyConfigFactoryValuesOnlyWarn" `
-        -Failure "заводські значення 5.2.6 мусять лише попереджати, а змінене значення того самого ключа — зупиняти"
+        -Failure "заводські значення 5.2.6 і ключі, яких 5.3 не читає, мусять лише попереджати поіменно, а змінене значення заводського ключа — зупиняти"
 
     $legacyManual = Get-BRAVODeployLegacyConfigDecision -DeltaText ($legacyDeltaHead + "    # [УВАГА: форма вузла відрізняється від канонічної — перенесіть вручну] 'smbSettings'`r`n}`r`n")
     $legacyFailed = Get-BRAVODeployLegacyConfigDecision -DeltaText '' -DeltaError 'код 1'
@@ -4711,16 +4924,28 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         -Name "Deploy/LegacyConfigDefaultsNeedExplicitOverride" `
         -Failure "з -AcceptConfigDefaults оновлення триває, але мусить назвати ключі, які перейдуть на дефолти"
 
-    $legacyGateAt = $updateText.IndexOf('Get-BRAVODeployLegacyConfigDecision -DeltaText')
+    # Порядок: цілісність комплекту -> завдання -> BRAVO.local.config ->
+    # порівняння -> backup. Код комплекту до звірки не виконується.
+    $legacyGateOrder = @(
+        'Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $staged',
+        'Get-BRAVODeployTaskConfigPathReport -StagedRoot $staged',
+        'if (-not $taskConfigDecision.Allowed) { throw',
+        'if (-not $localConfigDecision.Allowed) { throw',
+        'Get-BRAVODeployLegacyConfigDecision -DeltaText',
+        "Write-Step '4. Backup"
+    ) | ForEach-Object { $updateText.IndexOf($_) }
+    $legacyGateAt = $legacyGateOrder[4]
     Test-BRAVOCondition `
         -Condition (
-            $legacyGateAt -gt 0 -and
+            $legacyGateAt -gt 0 -and $legacyGateOrder[0] -gt 0 -and
+            (@($legacyGateOrder) -join ',') -eq (@($legacyGateOrder | Sort-Object) -join ',') -and
             $legacyGateAt -lt $updateText.IndexOf("Write-Step '4. Backup") -and
             $legacyGateAt -lt $updateText.IndexOf('$script:DeployStarted = $true') -and
-            $updateText.Contains("`$argumentParts.Add('-AcceptConfigDefaults')")
+            $updateText.Contains("`$argumentParts.Add('-AcceptConfigDefaults')") -and
+            $updateText.Contains('@ToolArguments 2>$null')
         ) `
         -Name "Update/LegacyConfigGateBeforeFirstChange" `
-        -Failure "deploy\Update-BRAVOServer.ps1 мусить перевіряти перенесення BRAVO.config до backup і першої зміни runtime, а UAC-перезапуск — передавати -AcceptConfigDefaults"
+        -Failure "deploy\Update-BRAVOServer.ps1 мусить перевіряти завдання, BRAVO.local.config і перенесення BRAVO.config після звірки комплекту, але до backup і першої зміни runtime, не друкувати stderr дочірнього процесу, а UAC-перезапуск — передавати -AcceptConfigDefaults"
 
     # --- Провенанс ---------------------------------------------------------
 
