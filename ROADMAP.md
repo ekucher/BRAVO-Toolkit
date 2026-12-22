@@ -69,8 +69,8 @@ acceptance циклу 5.1.0 (rc.2/rc.4 PASS).
 
 Мета — унеможливити повторення прямого feature merge у `master` в обхід RC/acceptance.
 
-**Статус (2026-08-26): закрито для `master`; уточнення 2026-09-30 —
-захисту `developer` немає, один критерій нижче знову відкритий.** PR #46 злито
+**Статус (2026-12-22): закрито — protection увімкнено на `master` і
+`developer`.** PR #46 злито
 (`ci/Test-BRAVOMasterMergePolicy.ps1` працює в CI). PR #92 додав
 семантичне порівняння stable-версій (`Test-BRAVOStableVersionPromotion`
 з регресіями, включно з кейсом `5.10.0 > 5.9.0`). Гілка
@@ -80,23 +80,24 @@ acceptance циклу 5.1.0 (rc.2/rc.4 PASS).
 FAIL; невідомий head-репозиторій — fail-closed). Репозиторій став
 публічним, тож branch protection доступний без GitHub Pro.
 
-**Уточнення 2026-09-30 (перевірено через GitHub REST API, мусить бути
-перечитано перед рішенням).** Запис 2026-08-26 про protection на обох
-гілках для `developer` не підтверджується: `developer` **не protected**
-(ні класичного правила, ні ruleset). `master` protected із шістьма
-required checks (канон `RELEASE_POLICY.md` §13.3); `strict`,
-`enforce_admins` і заборону force push для `master` токеном без admin-прав
-не перевірено (HTTP 403). Бажана політика, live-стан і дія власника —
-`RELEASE_POLICY.md` §13.3–§13.4. Тому останній пункт критеріїв нижче
-знято з `[x]`.
+**Перевірений стан 2026-12-22 (GitHub REST API,
+`GET /branches/{b}/protection`; мусить бути перечитано перед рішенням).**
+На обох гілках: шість required checks (канон `RELEASE_POLICY.md` §13.3),
+`strict: true`, `enforce_admins: true`, вимога PR без обов'язкових
+схвалень, force push і видалення гілки заборонені. На `developer` захист
+з'явився після перевірок 2026-09-30 і 2026-10-01, які його не знаходили.
+Його фактичні налаштування відрізняються від цільових у
+`RELEASE_POLICY.md` §13.4 двома пунктами: `strict` увімкнено (ціль —
+`false`), а `Config parity (BRAVO_CONFIG_LOADER)` не входить до required
+checks. Що з цього привести у відповідність — рішення власника.
 
 Критерії завершення:
 
 - [x] PR #46 доведено до merge після виправлення всіх review findings.
 - [x] Gate перевіряє дозволене джерело PR (`developer` або `hotfix/*`) і repository identity.
 - [x] Gate вимагає семантичне збільшення stable version, а не лише нерівність рядків. *(PR #92)*
-- [x] `master` не приймає feature/fix PR напряму. *(CI-гейт `ci/Test-BRAVOMasterMergePolicy.ps1` + branch protection `master` з required checks, live 2026-09-30; `enforce_admins` токеном без admin-прав не перевірено)*
-- [ ] Branch/repository settings максимально обмежують direct push, force push і випадковий merge настільки, наскільки це дозволяє поточний GitHub plan. *(`master` — protected, live 2026-09-30; `developer` — **не protected**: OWNER ACTION REQUIRED, `RELEASE_POLICY.md` §13.4)*
+- [x] `master` не приймає feature/fix PR напряму. *(CI-гейт `ci/Test-BRAVOMasterMergePolicy.ps1` + branch protection `master` з required checks і `enforce_admins`, live 2026-12-22)*
+- [x] Branch/repository settings максимально обмежують direct push, force push і випадковий merge настільки, наскільки це дозволяє поточний GitHub plan. *(`master` і `developer` — protected, live 2026-12-22)*
 
 ### P0.3 — Захист remote backup history
 
@@ -318,6 +319,17 @@ Health-файла. Транспорт/моніторинг поверх файл
 
 Продовжити FEAT-003 із `TODO_FEATURES.md`, але після появи стабільного локального machine-readable contract.
 
+**Статус (2026-12-22): частково реалізовано** (PR #225, злито в
+`developer` 2026-09-28; вимкнено за замовчуванням —
+`operationsReportingSettings.Enabled = $false`). Модуль
+`modules/BRAVO.Operations/` має сталу ідентичність сервера,
+self-enrollment, durable outbox із retry і dead-letter та надсилає події
+Archive, Health і Maintenance в Operations API. Відмінності від плану
+нижче: автентифікація — API-ключ сервера, а не HMAC (крок 4); heartbeat
+надсилає лише ручний `BRAVO_OPERATIONS_HEARTBEAT.ps1`, завдання
+Планувальника для нього немає, стан завдань Планувальника він не передає
+(крок 3). Кроки 5, 7 і 8 — поза цим репозиторієм.
+
 Порядок:
 
 1. schema + server identity;
@@ -426,8 +438,13 @@ trust/integrity guarantees) — кожен пункт вимагає власн�
 production-інцидентів циклу dev.1). У коді 5.2.0 щодо P3.2a — нуль змін;
 `BRAVO_UPDATE.ps1` і `modules/BRAVO.Update/` реалізуються окремим циклом.
 
+**Стан (2026-12-22):** у `developer` цього коду немає. Реалізація —
+відкритий PR #535 (`feature/installer-v1`, BRAVO Installer v1), не злито.
+До нього діють проміжні `deploy/Install-BRAVOServer.ps1` і
+`deploy/Update-BRAVOServer.ps1` (`deploy/README.md`).
+
 Проміжний етап P3.2 (закриває його кроки staging + validation +
-rollback у спрощеній формі), запланований на цикл 5.2.0. Автоматизує
+rollback у спрощеній формі), спершу запланований на цикл 5.2.0. Автоматизує
 рівно те, що виконувалось вручну при оновленні парку до v5.1.0
 (production-сервер BRAVO, 2026-08-20), разом із виявленими там граблями.
 
@@ -483,15 +500,15 @@ auto-download за розкладом, будь-який silent-режим, пі
 ## Рекомендована послідовність
 
 ```text
-1. acceptance/stable для hotfix 5.0.1
-2. gate управління релізами master/release governance
-3. захист історії віддалених резервних копій
-4. плановий Restore Drill
-5. stable release ZIP + SHA-256 + маніфест
+1. acceptance/stable для hotfix 5.0.1                      [цикл закрито, P0.1]
+2. gate управління релізами master/release governance      [закрито, P0.2]
+3. захист історії віддалених резервних копій               [критерії виконано, P0.3]
+4. плановий Restore Drill                                  [у developer, P1.1]
+5. stable release ZIP + SHA-256 + маніфест                 [закрито, P1.2]
 6. розділення повноважень retention
-7. машинозчитуваний контракт статусу
-8. віддалена телеметрія парку серверів / інтеграція Zabbix
-9. Config v2
+7. машинозчитуваний контракт статусу                       [у developer, P2.1]
+8. віддалена телеметрія парку серверів / інтеграція Zabbix [частково, P2.2]
+9. Config v2                                               [частково, P3.1]
 10. атомарний deployment + rollback
 11. auto-update
 12. опційне підписання / посилення захисту public-key

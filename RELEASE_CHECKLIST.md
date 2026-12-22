@@ -49,12 +49,11 @@
       вручну.)
 - [ ] GitHub Actions CI (`.github/workflows/ci.yml`) зелений на коміті
       релізу — перевірте вкладку Actions перед тегуванням. Цей пункт —
-      обов'язкова ручна звірка, а не формальність: за live-перевіркою
-      через GitHub REST API 2026-09-30 `master` захищено шістьма
-      required checks, а `developer` **не захищено взагалі** — merge у
-      `developer` з червоним CI технічно нічим не заблоковано. Перед
-      рішенням стан перечитати заново; бажана політика, live-стан і
-      дія власника — `RELEASE_POLICY.md`, розділи 13.3 і 13.4.
+      обов'язкова ручна звірка: required checks (live 2026-12-22 — ті
+      самі шість на `master` і `developer`) блокують merge PR, але не
+      створення тега і не охоплюють push-прогін на коміті релізу. Перед
+      рішенням стан захисту перечитати заново; бажана політика й
+      live-стан — `RELEASE_POLICY.md`, розділи 13.3 і 13.4.
 - [ ] `RUNTIME_MANIFEST.json` перегенеровано **після останньої зміни
       коду**: `ci\Update-BRAVORuntimeManifest.ps1 -Apply`. Без цього
       свіжо розгорнутий комплект заблокує сам себе на першому ж запуску
@@ -122,13 +121,12 @@ stdin, чи будь-яку іншу поведінку, що впливає н�
 - CI (аудит AUD-001) — тепер існує: `.github/workflows/ci.yml`
   (`windows-latest`, парсинг, BOM, JSON, `PSScriptAnalyzer`, повний
   `BRAVO_SELF_TEST.ps1`, `gitleaks`), запускається на кожен push/PR.
-  Branch protection (перевірено через GitHub REST API 2026-09-30,
-  мусить бути перечитано перед рішенням): `master` — protected, шість
-  required checks з канону `RELEASE_POLICY.md` §13.3; його `strict`,
-  `enforce_admins`, вимогу PR і заборону force push/видалення токеном
-  без admin-прав не перевірено (HTTP 403). `developer` — **не
-  protected** (ні правила, ні ruleset); бажана політика і процедура
-  власника — `RELEASE_POLICY.md` §13.4 (OWNER ACTION REQUIRED).
+  Branch protection (перевірено через GitHub REST API 2026-12-22,
+  мусить бути перечитано перед рішенням): `master` і `developer` —
+  protected, шість required checks з канону `RELEASE_POLICY.md` §13.3,
+  `strict`, `enforce_admins`, вимога PR, заборона force push і видалення.
+  Захист не налаштовувати повторно: розбіжності з бажаною політикою —
+  рішення власника, `RELEASE_POLICY.md` §13.4.
 - Tools hashes (`TOOLS_INTEGRITY.json`) — TOFU, не еталонний release
   manifest; оновлюються самі при першому запуску на кожному сервері, а
   не публікуються разом з релізом (аудит P0.2).

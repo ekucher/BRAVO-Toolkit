@@ -270,7 +270,8 @@ $global:pathSettings = @{
 > розділ 4, підрозділ «Джерела конфігурації та секретів у 5.3».
 
 Рекомендований спосіб — `.\BRAVO_CONFIGURATOR.ps1`: інтерактивний GUI поверх
-`BRAVO.local.config` — schema-driven форма з усіма 138 override-ключами,
+`BRAVO.local.config` — schema-driven форма з усіма ключами каталогу
+`BRAVO.local.config.example`,
 presets, керуванням Credential Manager, попереднім переглядом ефективної
 конфігурації і атомарним застосуванням (backup + перевірка хешу +
 автоматичний rollback при помилці). Ручне редагування `BRAVO.local.config`
@@ -279,8 +280,10 @@ presets, керуванням Credential Manager, попереднім пере�
 
 Перед першим запуском перевірте, чи потрібні override для таких секцій
 (ключі задаються в `BRAVO.local.config` через dot-path, наприклад
-`'pathSettings.BackupRoot' = 'E:\ARCHIV'`; повний канонічний перелік і
-значення за замовчуванням — `BRAVO.local.config.example`):
+`'pathSettings.BackupRoot' = 'E:\ARCHIV'`; каталог ключів із прикладами —
+`BRAVO.local.config.example`; значення в ньому — приклади, не обов'язково
+дефолти; канонічні дефолти — `Get-BRAVODefaultConfiguration`,
+`modules\BRAVO.Configuration`):
 
 | Секція | Що перевірити |
 |---|---|
@@ -1837,28 +1840,24 @@ health > лише попередження. Код `90` має найвищий 
 
 ### Гілки та release channel
 
-`VERSION.json.releaseChannel` — це лише **нейтральний fallback**
-(`"stable"`), однаковий на обох гілках у git. Реальний release channel
-визначається динамічно під час завантаження конфігурації
-(`Resolve-BRAVOReleaseChannelFromGit`, `BRAVO_CONFIG_LOADER.ps1`): якщо
-поруч є каталог `.git`, значення читається напряму з `.git/HEAD`
-(без виклику `git.exe`, який може бути відсутній на production-сервері):
+Канал релізу зберігається в самому пакеті: `VERSION.json.releaseChannel` —
+єдине джерело значення (`RELEASE_POLICY.md`, розділи 5.3 і 5.4), на гілках
+він різний:
 
-| Гілка | Ефективний `releaseChannel` | Призначення |
+| Гілка / комплект | `releaseChannel` у `VERSION.json` | Призначення |
 |---|---|---|
-| `developer` | `development` | Поточна розробка; може містити ще не повністю перевірені зміни |
-| `master`/`main` | `stable` | Стабільний стан для production-розгортання |
-| інша гілка / detached HEAD | статичне значення з `VERSION.json` (`stable`) | fallback, коли гілку не вдалося однозначно визначити |
-| без `.git` (розгорнутий production-сервер) | статичне значення з `VERSION.json` (`stable`) | дистрибутив копіюється файлами, не клонується |
+| `developer` | `development` (`X.Y.Z-dev.N`) або `prerelease` (`X.Y.Z-rc.N`) | Поточна розробка й кандидати; може містити ще не повністю перевірені зміни |
+| `master` | `stable` (`X.Y.Z`) | Стабільний стан для production-розгортання |
+| без `.git` (розгорнутий сервер) | значення з `VERSION.json` розгорнутого комплекту | комплект із `developer` лишається `development`/`prerelease`, а не `stable` |
 
-Раніше `releaseChannel` зберігався як буквальне значення, що вручну
-різнилося між гілками — кожен merge `developer` → `master` вимагав
-окремого follow-up commit, а fast-forward-мержі могли мовчки протягнути
-значення в неправильний бік і в той, і в інший бік (AUD-016). Тепер
-джерело не потребує ручного редагування цього поля взагалі:
-`BRAVO_SELF_TEST.ps1` перевіряє, що на `developer` ефективний channel —
-`development` (з `ReleaseChannelSource=git-branch`), а на `master`/`main`
-— ніколи не `development`.
+`Resolve-BRAVOReleaseChannelFromGit` (`BRAVO_CONFIG_LOADER.ps1`) каналу не
+визначає: якщо поруч є `.git`, вона лише дає перехресну перевірку
+(`ReleaseChannelMatchesGit`) — чи не суперечить записаний канал гілці.
+Відповідність гілки, версії й каналу механічно перевіряє
+`ci\Test-BRAVOReleasePolicy.ps1` у CI, а `BRAVO_SELF_TEST.ps1` — що канал
+узято саме з `VERSION.json` (поле `ReleaseChannelSource`). Скрипти
+`deploy\` розгортають лише `stable`, якщо оператор не дозволив інший канал
+явно (`-AllowPrereleaseChannel`).
 
 Повний перелік вимог до релізу (версіонування, CI-ворота, required
 checks, acceptance) — у `RELEASE_POLICY.md` у корені репозиторію.
