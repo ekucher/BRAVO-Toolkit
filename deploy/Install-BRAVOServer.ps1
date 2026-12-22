@@ -866,11 +866,15 @@ $needBytes = [long]($stagedBytes * 1.2)
 $targetQualifier = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($RuntimeRoot))
 $freeBytes = $null
 if ($targetQualifier -match '^[A-Za-z]:') {
+    # DriveInfo, а не Get-PSDrive: для диска без даних про місце Free дорівнює
+    # $null, а [long]$null — це 0, тобто хибне «Недостатньо місця» на
+    # порожньому диску. DriveInfo невідоме значення повідомляє винятком.
     try {
-        $drive = Get-PSDrive -Name ($targetQualifier.Substring(0, 1)) -ErrorAction Stop
-        $freeBytes = [long]$drive.Free
+        $freeBytes = [long](New-Object System.IO.DriveInfo($targetQualifier.Substring(0, 1))).AvailableFreeSpace
     } catch {
-        Write-Warn2 ('не вдалося визначити вільне місце на ' + $targetQualifier + ': ' + $_.Exception.Message)
+        $freeBytes = $null
+        Write-Warn2 ('не вдалося визначити вільне місце на ' + $targetQualifier + ': ' + $_.Exception.Message +
+            '. Перевірку пропущено; переконайтеся, що місця вистачає.')
     }
 } else {
     Write-Warn2 ('цільовий шлях не на локальному томі з літерою (' + $targetQualifier +

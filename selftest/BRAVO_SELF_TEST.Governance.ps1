@@ -4592,6 +4592,72 @@ Test-BRAVOCondition `
     -Name "Install/DoesNotTreatExampleAsActiveConfig" `
     -Failure "deploy\Install-BRAVOServer.ps1 мусить створювати BRAVO.local.config з прикладу ЛИШЕ за -SeedLocalConfig і не чіпати наявний файл"
 
+# --- Install/UnknownFreeSpaceIsNotZero, Install/InsufficientFreeSpaceStillRefused ---
+# Невідоме вільне місце — попередження, а не 0 байтів і відмова. Виконуються
+# справжні оператори кроку 2 інсталятора; підмінено лише джерело даних про том.
+& {
+    $freeSpaceAst = [System.Management.Automation.Language.Parser]::ParseInput($deployInstallText, [ref]$null, [ref]$null)
+    $freeSpaceMainTry = @($freeSpaceAst.EndBlock.Statements | Where-Object {
+        $_ -is [System.Management.Automation.Language.TryStatementAst] -and $_.Body.Extent.Text.Contains("Write-Step '2.")
+    })
+    $freeSpaceStatements = @()
+    if ($freeSpaceMainTry.Count -eq 1) {
+        $freeSpaceInside = $false
+        foreach ($freeSpaceStatement in @($freeSpaceMainTry[0].Body.Statements)) {
+            $freeSpaceStatementText = $freeSpaceStatement.Extent.Text
+            if ($freeSpaceStatementText -match "^Write-Step\s+'2\.") { $freeSpaceInside = $true; continue }
+            if ($freeSpaceStatementText -match "^Write-Step\s+'3\.") { break }
+            if ($freeSpaceInside) { $freeSpaceStatements += $freeSpaceStatementText }
+        }
+    }
+    $freeSpaceBody = ($freeSpaceStatements -join "`r`n")
+    $freeSpaceStaged = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_SELFTEST_FREESPACE_' + [guid]::NewGuid().ToString('N'))
+    $freeSpaceOutcome = @{}
+    try {
+        [void](New-Item -ItemType Directory -Path $freeSpaceStaged -Force)
+        [IO.File]::WriteAllBytes((Join-Path $freeSpaceStaged 'kit.bin'), (New-Object byte[] 1024))
+        foreach ($freeSpaceScenario in @('Unknown', 'Zero', 'Enough')) {
+            $freeSpaceOutcome[$freeSpaceScenario] = & (New-Module -ScriptBlock {}) {
+                param([string]$Body, [string]$StagedPath, [string]$Scenario)
+                $script:freeSpaceWarnings = 0
+                function Write-Note { param([string]$T) $null = $T }
+                function Write-Ok { param([string]$T) $null = $T }
+                function Write-Warn2 { param([string]$T) $null = $T; $script:freeSpaceWarnings++ }
+                function New-Object {
+                    param([Parameter(Position = 0)][string]$TypeName, [Parameter(Position = 1)][object[]]$ArgumentList)
+                    $null = $ArgumentList
+                    if ($TypeName -ne 'System.IO.DriveInfo') { throw "неочікуваний тип $TypeName" }
+                    if ($Scenario -eq 'Unknown') { throw 'дані про том недоступні' }
+                    return [pscustomobject]@{ AvailableFreeSpace = $(if ($Scenario -eq 'Zero') { [long]0 } else { [long]1GB }) }
+                }
+                $staged = $StagedPath
+                $RuntimeRoot = 'C:\BRAVO'
+                $null = $staged; $null = $RuntimeRoot
+                try {
+                    . ([scriptblock]::Create($Body))
+                    "OK;warnings=$($script:freeSpaceWarnings)"
+                } catch {
+                    "THROW;warnings=$($script:freeSpaceWarnings);$($_.Exception.Message)"
+                }
+            } $freeSpaceBody $freeSpaceStaged $freeSpaceScenario
+        }
+    } finally {
+        Remove-Item -LiteralPath $freeSpaceStaged -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $freeSpaceStatements.Count -gt 0 -and
+            [string]$freeSpaceOutcome['Unknown'] -eq 'OK;warnings=1' -and
+            [string]$freeSpaceOutcome['Enough'] -eq 'OK;warnings=0'
+        ) `
+        -Name 'Install/UnknownFreeSpaceIsNotZero' `
+        -Failure "невідоме вільне місце має давати попередження, а не відмову; Unknown='$($freeSpaceOutcome['Unknown'])' Enough='$($freeSpaceOutcome['Enough'])'"
+    Test-BRAVOCondition `
+        -Condition ([string]$freeSpaceOutcome['Zero'] -like 'THROW;warnings=0;Недостатньо місця*') `
+        -Name 'Install/InsufficientFreeSpaceStillRefused' `
+        -Failure "справжня нестача місця має зупиняти інсталяцію; отримано: '$($freeSpaceOutcome['Zero'])'"
+}
+
 # --- Update/NewRuntimeKeepsOperatorOwnedConfigAccordingToMigrationContract ---
 # Автоматичного перенесення runtime-каталогу не існує — і саме тому
 # site-файл не може зникнути під час "переїзду". Контракт мусить бути
