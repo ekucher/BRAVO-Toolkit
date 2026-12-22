@@ -1017,6 +1017,7 @@ function Invoke-BRAVOHealthCheck {
 }
 function Write-BRAVOBackupExecutionState { Add-ProbeEvent 'EXECUTION-STATE' }
 function Send-BRAVOArchiveLegacyBomFallbackAlert { param($Results) }
+function Send-BRAVOArchivePendingBazaAutoArchiveAlerts { param($HealthResult) }
 function Write-BRAVOOperationStatus {
     param($StateRoot, $Operation, $ExitCode, $ExitCodeName, $StartedAt, $FinishedAt, $Details)
     Add-ProbeEvent "STATUS $ExitCode"

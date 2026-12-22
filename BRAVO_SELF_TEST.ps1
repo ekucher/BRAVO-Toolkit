@@ -16267,6 +16267,117 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         ) `
         -Name 'Health/EmptySourceWarningNotifiesAsWarning' `
         -Failure "порожній каталог, що мав дані, має йти в Slack/Discord як WARNING (alerts, і в errors_only), з окремим відбитком дедуплікації: plans='$(@($cleanRunPlans.Keys | Sort-Object | ForEach-Object { "${_}=$($cleanRunPlans[$_])" }) -join '; ')' message='$($cleanRunMessageSeverity['Warned'])' / '$($cleanRunMessageSeverity['Clean'])' error='$cleanRunPlanError'"
+    # Авто-архівування BAZA у тексті звіту: WARNING, файли й дія; разом із
+    # порожнім каталогом обидві дії. Без подій звіт не змінюється (вище).
+    $bazaArchiveReports = @{}
+    foreach ($bazaArchiveCase in @('Archived', 'ArchivedAndEmptySource')) {
+        $bazaArchiveReports[$bazaArchiveCase] = [string](& $sftpDeferredMessageModule {
+            param($Case)
+            Set-StrictMode -Version Latest
+            $script:healthEmptySourceWarningComponents = $(if ($Case -eq 'ArchivedAndEmptySource') { @('BLOG') } else { @() })
+            $script:healthEmptySourceComponents = $script:healthEmptySourceWarningComponents
+            $script:healthLatestArchives = @{}
+            $backupMonitoring = [pscustomobject]@{
+                InstitutionName = 'Лабораторія-1'; InstitutionCode = 'LAB1'
+                SFTP = [pscustomobject]@{ Enabled = $false }; SMB = [pscustomobject]@{ Enabled = $false }
+            }
+            $storageEffective = [pscustomobject]@{ SFTP = [pscustomobject]@{ Enabled = $false; ArchiveUpload = $false }; SMB = [pscustomobject]@{ Enabled = $false; ArchiveCopy = $false } }
+            $bazaAppLocalHealthEnabled = $false; $bazaWWWLocalHealthEnabled = $false
+            $healthCheckStarted = Get-Date; $healthLogFile = 'self-test.log'
+            function Get-HostInformation { return $null }
+            function Get-EnabledBackupComponentNames { return @() }
+            function Get-BRAVOHealthLatestBackupSummary { return [pscustomobject]@{ Found = $false; TimestampText = ''; AgeText = ''; ComponentLines = @() } }
+            function Format-BRAVOOperatorStatusLine { param($Status, $Icon, $Name, $Detail) return "[$Status] $Name" }
+            function New-BRAVOOperatorNotificationMessage { param($Severity, $Operation, $ActionText, $ResultLines) return "$Severity|$Operation|$ActionText|$($ResultLines -join '/')" }
+            New-SlackSuccessMessage -Duration ([timespan]::FromSeconds(1)) -BazaAutoArchiveEvents @(
+                [pscustomobject]@{ ComponentName = 'BAZA_APP'; SummaryText = 'Автоматично заархівовано: 1 файл.'; DetailLines = @('a.txt'); ActionText = 'перевірити зміну' }) -IncludeBazaAutoArchiveDetails $true
+        } $bazaArchiveCase)
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $bazaArchiveReports['Archived'] -like 'WARNING|BRAVO BACKUP — СПРАВНО, Є ПОПЕРЕДЖЕННЯ|перевірити зміну|*:warning: BAZA_APP — змінено вже передані файли. Автоматично заархівовано: 1 файл.*/BAZA_APP: a.txt*' -and
+            $bazaArchiveReports['ArchivedAndEmptySource'] -like 'WARNING|*|перевірити порожній каталог*; перевірити зміну|*BLOG*BAZA_APP*'
+        ) `
+        -Name 'Health/BazaAutoArchiveShownInSuccessReport' `
+        -Failure "звіт Health з авто-архівуванням BAZA має бути WARNING з назвою компонента, файлами й дією: $($bazaArchiveReports['Archived']) ||| $($bazaArchiveReports['ArchivedAndEmptySource'])"
+    # Авто-архівування BAZA і межа довжини: справжні побудова повідомлення й
+    # Limit-BRAVONotificationPayload. Подія не витісняє рядків про інші
+    # проблеми, а її короткий рядок доходить завжди — в алерті або окремо.
+    foreach ($bazaLimitModule in @('BRAVO.Logging', 'BRAVO.Notifications', 'BRAVO.BazaSync')) {
+        Import-Module -Name (Join-Path $root "modules\$bazaLimitModule\$bazaLimitModule.psd1") -ErrorAction Stop
+    }
+    $bazaLimitRuntime = New-BRAVOSelfTestRuntimeModule -SourceText $healthScriptText -FunctionNames @(
+        'Format-FileSize', 'Format-BackupAge', 'ConvertTo-BRAVOUtcDateTime', 'Get-BRAVOUtcAge',
+        'Get-HealthIssueComponentName', 'ConvertTo-NotificationLiteralText', 'Format-HealthIssueFileName',
+        'Format-CompactLocalIssue', 'Format-CompactSFTPIssue', 'Format-CompactSMBIssue',
+        'Get-BRAVOHealthCollapsedCloudIssues', 'Get-BRAVOHealthIssueActionText', 'New-SlackAlertMessage',
+        'Resolve-BRAVOHealthBazaAutoArchiveMessage'
+    )
+    # Archived/Failed/IssueCount/довжина імені/компоненти; Expected — де саме
+    # має бути подія: подробиці в алерті, лише короткий рядок або окремо.
+    $bazaLimitCases = [ordered]@{
+        Small = @{ Archived = 1; Failed = 0; Issues = 2; Name = 10; Components = @('BAZA_APP'); Expected = 'Details' }
+        ManyFailures = @{ Archived = 18; Failed = 7; Issues = 2; Name = 60; Components = @('BAZA_APP'); Expected = 'Summary' }
+        TwoComponentsLongNames = @{ Archived = 18; Failed = 7; Issues = 2; Name = 230; Components = @('BAZA_APP', 'BAZA_WWW'); Expected = 'Summary' }
+        FullAlert = @{ Archived = 18; Failed = 7; Issues = 12; Name = 230; Components = @('BAZA_APP', 'BAZA_WWW'); Expected = 'Separate' }
+        OverlongAlert = @{ Archived = 18; Failed = 7; Issues = 30; Name = 60; Components = @('BAZA_APP'); Expected = 'Separate' }
+    }
+    foreach ($bazaLimitName in $bazaLimitCases.Keys) {
+        $bazaLimitResult = & $bazaLimitRuntime {
+            param($Case)
+            Set-StrictMode -Version Latest
+            $script:NotificationProvider = 'slack'
+            $script:healthNotInstalledComponents = @()
+            $script:healthLatestArchives = @{}
+            $global:ScriptVersion = 'self-test'; $global:ScriptBuildId = 'self-test'
+            $backupMonitoring = [pscustomobject]@{
+                MaxBackupAgeHours = 24; InstitutionName = 'Лабораторія-1'; InstitutionCode = 'LAB1'
+                SFTP = [pscustomobject]@{ Enabled = $true; CheckBAZASynchronization = $true; CheckArchiveUploads = $true }
+            }
+            $bazaAppLocalHealthEnabled = $true; $bazaWWWLocalHealthEnabled = $true
+            $bazaAppSFTPHealthEnabled = $true; $bazaWWWSFTPHealthEnabled = $true
+            $healthCheckStarted = Get-Date; $healthLogFile = 'C:\BRAVO\LOGS\self-test.log'
+            function Get-HostInformation { return [pscustomobject]@{ Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
+            function Get-BRAVOHealthLatestBackupSummary { return [pscustomobject]@{ Found = $false; TimestampText = 'немає'; AgeText = ''; ComponentLines = @() } }
+            $issues = @(for ($i = 1; $i -le $Case.Issues; $i++) {
+                [pscustomobject]@{
+                    Kind = $(if ($i % 2) { 'Service' } else { 'LocalBackup' }); Component = "Компонент-$i"; Reason = "причина збою номер $i, довгий текст для перевірки межі"
+                    FileName = 'x.7z'; LastWriteTime = $null; SizeBytes = 1; ActualSizeBytes = 1; Location = 'C:\x'; Details = @()
+                }
+            })
+            $files = { param($Prefix, $Count) for ($i = 1; $i -le $Count; $i++) { "$Prefix$i-" + ('n' * $Case.Name) + '.pdf' } }
+            $events = @(foreach ($component in $Case.Components) {
+                $archived = @(& $files 'ok' $Case.Archived); $failed = @(& $files 'bad' $Case.Failed)
+                Get-BRAVOBazaAutoArchiveEvent -ComponentName $component -Provider 'slack' -SyncResult ([pscustomobject]@{
+                    Status = $(if ($Case.Failed) { 'MUTATION_VIOLATION' } else { 'MUTATION_AUTO_ARCHIVED' }); Error = $null
+                    MutationViolations = @(($archived + $failed) | ForEach-Object { [pscustomobject]@{ RelativePath = $_ } })
+                    AutoArchivedMutations = [pscustomobject]@{ Accepted = $archived; RenamedRemote = $archived; RemoteAbsent = @(); Failures = @($failed | ForEach-Object { [pscustomobject]@{ RelativePath = $_; Error = 'Permission denied' } }) }
+                    FailedFiles = @(); AuditDriftFiles = @(); RemoteConflicts = @(); IncompatibleFiles = @()
+                })
+            })
+            $build = {
+                param([object[]]$Events, [bool]$Details)
+                New-SlackAlertMessage -Issues $issues -Duration ([timespan]::FromSeconds(1)) -BazaAutoArchiveEvents $Events -IncludeBazaAutoArchiveDetails $Details
+            }
+            $report = Resolve-BRAVOHealthBazaAutoArchiveMessage -ArchiveEvents $events -Build $build
+            [pscustomobject]@{
+                Plain = @((ConvertTo-BRAVONotificationPayloadText -Provider slack -Message (& $build @() $false) 3>$null)[0] -split '\r?\n')
+                Sent = @((ConvertTo-BRAVONotificationPayloadText -Provider slack -Message $report.Text 3>$null)[0] -split '\r?\n')
+                Separate = @($report.SeparateEvents).Count
+                Events = $events
+            }
+        } $bazaLimitCases[$bazaLimitName]
+        $bazaLimitSent = $bazaLimitResult.Sent -join "`n"
+        $bazaLimitLost = @($bazaLimitResult.Plain | Where-Object { $bazaLimitResult.Sent -cnotcontains $_ })
+        $bazaLimitShort = @($bazaLimitResult.Events | Where-Object { $bazaLimitSent.Contains(":warning: $($_.ComponentName) — змінено вже передані файли. $($_.SummaryText)") }).Count
+        $bazaLimitActual = if ($bazaLimitResult.Separate -eq $bazaLimitResult.Events.Count -and $bazaLimitShort -eq 0) { 'Separate' }
+            elseif ($bazaLimitResult.Separate -eq 0 -and $bazaLimitShort -eq $bazaLimitResult.Events.Count) { if ($bazaLimitSent.Contains('Статус циклу:')) { 'Details' } else { 'Summary' } }
+            else { "mixed separate=$($bazaLimitResult.Separate) short=$bazaLimitShort" }
+        Test-BRAVOCondition `
+            -Condition ($bazaLimitLost.Count -eq 0 -and $bazaLimitActual -ceq $bazaLimitCases[$bazaLimitName].Expected) `
+            -Name "Health/BazaAutoArchiveNeverDisplacesProblemsAtLimit[$bazaLimitName]" `
+            -Failure "алерт з авто-архівуванням не має губити рядків, які є без нього; втрачено: '$($bazaLimitLost -join ' / ')'; подія: $bazaLimitActual, очікувалось $($bazaLimitCases[$bazaLimitName].Expected); довжина=$($bazaLimitSent.Length)"
+    }
     } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Root/Health.SftpDeferredMessage' } }
     if (Enter-BRAVOSelfTestSection -Name 'Root/Health.LocalSyncIssueWithoutExitCode' -DependsOn 'Root/Runtime') { try {
     # #286: проблема LocalSynchronization без поля ExitCode (7 з 9 гілок
@@ -20387,7 +20498,12 @@ function Write-BRAVOStepResult {
     param([int]$Current, [int]$Total, [string]$Name, [string]$Status, [string]$Details, $Duration)
     Add-ProbeEvent ("STEP {0}/{1} {2} {3}" -f $Current, $Total, $Name, $Status)
 }
-function Write-BRAVOOperationStatus { param($StateRoot, $Operation, $ExitCode, $ExitCodeName, $StartedAt, $FinishedAt, $Details) Add-ProbeEvent "STATUS $ExitCode" }
+function Write-BRAVOOperationStatus {
+    param($StateRoot, $Operation, $ExitCode, $ExitCodeName, $StartedAt, $FinishedAt, $Details)
+    # $Result — з Complete-BRAVOHealthResult (dynamic scope): ознака, за якою Archive не дублює сповіщення.
+    if ($script:ProbeBazaScenario) { Add-ProbeEvent "BAZA-HANDLED $($null -ne $Result.PSObject.Properties['BazaAutoArchiveHandled'])" }
+    Add-ProbeEvent "STATUS $ExitCode"
+}
 function Get-BRAVORestoreGenerationManifest { param($BackupRoot) throw 'self-test: маніфест поколінь не потрібен' }
 function Get-BRAVORestoreVerifyStatePath { param($StateRoot) return 'self-test-restore-verify.json' }
 function Get-BRAVORestoreVerifyState { param($Path) return [pscustomobject]@{ Exists = $false; Corrupt = $false; State = $null } }
@@ -20426,6 +20542,7 @@ function Get-RestoreVerifyHealthIssues { Add-ProbeEvent 'CHECK restore-verify'; 
 function Get-BAZALocalSyncHealthIssues { param([bool]$Enabled, $SourcePath, $DestinationPath, [string]$Label) Add-ProbeEvent "CHECK baza-local $Label"; return @() }
 function Get-SMBHealthIssues {
     Add-ProbeEvent 'CHECK smb'
+    if ($script:ProbeCrash) { throw 'self-test: збій після синхронізації BAZA' }
     if ($script:ProbeFailSmb) { return @(New-ProbeIssue -Kind 'SMBConnection' -Component 'NAS/SMB' -Reason 'self-test: NAS недоступний' -Location '\\nas\backup') }
     return @()
 }
@@ -20442,15 +20559,43 @@ function Get-WinSCPRemoteListings { param($Xml) return @([pscustomobject]@{ Dest
 function Get-WinSCPRemoteDownloads { param($Xml) return @() }
 function Resolve-DownloadedRemoteHashPath { param($ArchiveCheck, $Downloads) return [pscustomobject]@{ Path = 'self-test.sha512'; Error = $null } }
 function Test-SFTPArchiveCopy { param($ArchiveDefinition, $LocalArchive, $RemoteListing, $RemoteDirectory, $DownloadedRemoteHashPath, $RemoteArchiveChecksumResult) Add-ProbeEvent "WINSCP-COPY $($ArchiveDefinition.Type)"; return $null }
+function Get-ProbeBazaSuffix { param($ArchiveEvents) return ((@($ArchiveEvents | Where-Object { $null -ne $_ }) | ForEach-Object { " +$($_.ComponentName):$($_.ArchivedCount)" }) -join '') }
+# Авто-архівування BAZA: подію й окреме повідомлення будують справжні функції
+# BRAVO.BazaSync (додаються до цього файлу нижче); тут — лише доставка і цикл.
+function Format-BRAVOUkrainianCount { param($Count, $One, $Few, $Many) return "$Count $One" }
+function Send-BRAVONotification {
+    param($Severity, $Message, $Provider, $NotificationMode, $RoutingTable, $CredentialTargets, $TimeoutSeconds, [switch]$PassThru)
+    if ($script:ProbeAlertsDown) { Add-ProbeEvent 'BAZA-ALERT-FAIL'; throw 'self-test: webhook недоступний' }
+    Add-ProbeEvent "BAZA-ALERT $Severity $NotificationMode"
+    return [pscustomobject]@{ Sent = $true; Reason = $null }
+}
+function New-ProbeBazaResult {
+    param([string]$Status, [string[]]$Archived = @())
+    return [pscustomobject]@{
+        Status = $Status; Error = $null; MutationViolations = @($Archived | ForEach-Object { [pscustomobject]@{ RelativePath = $_ } })
+        AutoArchivedMutations = $(if ($Archived.Count -gt 0) { [pscustomobject]@{ Accepted = $Archived; RenamedRemote = $Archived; RemoteAbsent = @(); Failures = @() } } else { $null })
+        FailedFiles = @(); AuditDriftFiles = @(); RemoteConflicts = @(); IncompatibleFiles = @()
+    }
+}
+function Test-BRAVOBazaIncrementalModeEnabled { return $true }
+function Get-BRAVOBazaSettingsEffective { return [pscustomobject]@{ StateRoot = 'self-test'; MutationPolicy = 'Fail'; AutoArchiveMutationThreshold = 25 } }
+function Get-BAZAHealthComponentExclusions { param($Settings, $ComponentKey) return @() }
+function Get-BRAVOWinSCPDotNetComponents { param($WinSCPAssemblyPath, $WinSCPPath) return [pscustomobject]@{ AssemblyPath = 'self-test'; ExecutablePath = 'self-test' } }
+function Invoke-BRAVOBazaComponentSyncSession { param($Component) Add-ProbeEvent "BAZA-SYNC $Component"; return (New-ProbeBazaResult 'MUTATION_AUTO_ARCHIVED' @('own.txt')) }
+function Update-BRAVOBazaSyncResultNewAfterCutoff { param($SyncResult) return $SyncResult }
+function Get-BRAVOBazaFastHealthResult { param($SyncResult) return [pscustomobject]@{ Level = 'INFO'; Healthy = $true; Message = 'self-test'; Info = @() } }
 function New-SlackAlertMessage {
-    param($Issues, $Duration)
+    param($Issues, $Duration, $BazaAutoArchiveEvents, $IncludeBazaAutoArchiveDetails)
+    # Довге повідомлення з подією: справжню межу перевіряє Health/BazaAutoArchive*Limit*.
+    if ($script:ProbeBazaTooLong -and @($BazaAutoArchiveEvents).Count -gt 0) { return 'TOO-LONG' }
     foreach ($probeIssue in @($Issues)) { Add-ProbeEvent ("ALERT-ISSUE {0} | {1}" -f $probeIssue.Component, $probeIssue.Reason) }
     Add-ProbeEvent ("ALERT-ACTION {0}" -f (Get-BRAVOHealthIssueActionText -Issues @($Issues)))
-    return 'self-test alert'
+    return "self-test alert$(Get-ProbeBazaSuffix $BazaAutoArchiveEvents)"
 }
-function New-SlackSuccessMessage { param($Duration) return 'self-test success' }
+function Test-BRAVONotificationPayloadFits { param($Message) return ($Message -ne 'TOO-LONG') }
+function New-SlackSuccessMessage { param($Duration, $BazaAutoArchiveEvents, $IncludeBazaAutoArchiveDetails) if ($script:ProbeBazaTooLong -and @($BazaAutoArchiveEvents).Count -gt 0) { return 'TOO-LONG' }; return "self-test success$(Get-ProbeBazaSuffix $BazaAutoArchiveEvents)" }
 function Get-AlertFingerprint { param($Issues) return 'self-test-alert-fingerprint' }
-function Test-AlertSuppressed { param($Fingerprint) return $false }
+function Test-AlertSuppressed { param($Fingerprint) return [bool]$script:ProbeAlertSuppressed }
 function Save-AlertState { param($Fingerprint) Add-ProbeEvent 'ALERT-STATE-SAVE' }
 function Clear-AlertState { Add-ProbeEvent 'ALERT-STATE-CLEAR' }
 function Get-BRAVOHealthOperationalState { return [pscustomobject]@{ RecoveryPending = $false } }
@@ -20462,7 +20607,7 @@ function Resolve-BRAVONotificationRoute { param($Severity, $NotificationMode, $R
 function ConvertTo-BRAVONotificationPayloadText { param($Provider, $Message) return @([string]$Message) }
 function Send-BRAVONotificationChunks {
     param($Provider, $WebhookUrl, $MessageChunks, $TimeoutSeconds)
-    if ($script:ProbeNotificationThrows) { Add-ProbeEvent 'NOTIFY-FAIL'; throw 'self-test: webhook недоступний' }
+    if ($script:ProbeNotificationThrows -or ($script:ProbeAlertsDown -and $WebhookUrl -like '*/alerts')) { Add-ProbeEvent 'NOTIFY-FAIL'; throw 'self-test: webhook недоступний' }
     Add-ProbeEvent ("NOTIFY-SEND {0} {1}" -f $WebhookUrl, (@($MessageChunks) -join '|'))
 }
 '@
@@ -20481,12 +20626,13 @@ $backupMonitoring = [pscustomobject]@{
     NotificationProvider = 'slack'
     NotificationMode = $probeNotificationMode
     NotificationRouting = $null
+    NotificationCredentialTargets = @{}
     MaxBackupAgeHours = 26
     InstitutionName = 'self-test'
     InstitutionCode = 'SELFTEST'
     SuccessDedupMinutes = 0
     LogFileNameTemplate = 'BRAVO_ARCHIV_HEALTH_{0}.log'
-    SFTP = [pscustomobject]@{ Enabled = $probeSftpEnabled; CheckArchiveUploads = $true; CheckBAZASynchronization = $false; OperationTimeoutSeconds = 60; RemoteBackupMaxAgeHours = 26; VerifyRemoteArchiveHash = $false; BAZAPreviewOptions = '-preview'; DifferenceDetailLimit = 10 }
+    SFTP = [pscustomobject]@{ Enabled = $probeSftpEnabled; CheckArchiveUploads = $true; CheckBAZASynchronization = $probeBazaOwnCycle; OperationTimeoutSeconds = 60; RemoteBackupMaxAgeHours = 26; VerifyRemoteArchiveHash = $false; BAZAPreviewOptions = '-preview'; DifferenceDetailLimit = 10 }
     SMB = [pscustomobject]@{ Enabled = $true }
 }
 $componentSettings = [pscustomobject]@{ SFTP = [pscustomobject]@{ ArchiveUpload = $true } }
@@ -20496,11 +20642,17 @@ $storageEffective = [pscustomobject]@{
 }
 $bazaAppLocalHealthEnabled = $true
 $bazaWWWLocalHealthEnabled = $true
-$bazaAppSFTPHealthEnabled = $false
+$bazaAppSFTPHealthEnabled = $probeBazaOwnCycle
 $bazaWWWSFTPHealthEnabled = $false
+if ($script:ProbeBazaScenario -and -not $probeBazaOwnCycle) {
+    # Цикли, які Archive передав Health: BAZA_APP архівував, BAZA_WWW — ні.
+    $script:healthBazaCycleResults = @{ BAZA_WWW = (New-ProbeBazaResult 'COMPLETE'); BAZA_APP = (New-ProbeBazaResult 'MUTATION_AUTO_ARCHIVED' @('a.txt', 'b.txt')) }
+    $script:bazaSyncResults = $script:healthBazaCycleResults.Clone()
+}
 $bazaWWWDetection = [pscustomobject]@{ Success = $true; ServiceName = 'self-test'; Reason = '' }
 $bazaAppPaths = [pscustomobject]@{ Source = (Join-Path $probeWorkRoot 'baza_app'); Destination = (Join-Path $probeWorkRoot 'backup\BAZA_APP') }
 $bazaWWWPaths = [pscustomobject]@{ Source = (Join-Path $probeWorkRoot 'baza_www'); Destination = (Join-Path $probeWorkRoot 'backup\BAZA_WWW') }
+if ($probeBazaOwnCycle) { [void][IO.Directory]::CreateDirectory([string]$bazaAppPaths.Source) }
 $logPath = Join-Path $probeWorkRoot 'logs'
 $healthLogFile = Join-Path $logPath 'health.log'
 $logTimestampFormat = 'yyyy-MM-dd HH:mm:ss'
@@ -20540,7 +20692,7 @@ $arcPath = Join-Path $toolsPath '7za.exe'
 $winSCPPath = Join-Path $toolsPath 'WinSCP.com'
 $winSCPAssemblyPath = Join-Path $toolsPath 'WinSCPnet.dll'
 $toolIntegritySettings = $null
-$sftpDirectories = @{ MODEL = '/self-test/model' }
+$sftpDirectories = @{ MODEL = '/self-test/model'; BAZA = '/self-test/baza'; BAZAWWW = '/self-test/baza_www' }
 $hashFileExtension = '.sha512'
 $sftpSynchronizationOptions = ''
 $sftpConnectionTimeoutSeconds = 15
@@ -20665,7 +20817,13 @@ try {
         ('$probeWorkRoot = ''{0}''' -f $ProbeRoot.Replace("'", "''")),
         ('$script:ProbeTemporaryRoot = ''{0}''' -f $probeTemporaryRoot.Replace("'", "''")),
         ('$script:ProbeLocalArchivePath = ''{0}''' -f $probeLocalArchivePath.Replace("'", "''")),
-        '$probeNotificationMode = ''all''',
+        ('$probeNotificationMode = ''{0}''' -f $(if ($Scenario -like '*ErrorsOnly') { 'errors_only' } else { 'all' })),
+        ('$script:ProbeBazaScenario = {0}' -f (& $probeFlag ($Scenario -like '*Baza*'))),
+        ('$probeBazaOwnCycle = {0}' -f (& $probeFlag ($Scenario -like 'BazaOwnCycle*'))),
+        ('$script:ProbeBazaTooLong = {0}' -f (& $probeFlag ($Scenario -like '*BazaTooLong'))),
+        ('$script:ProbeCrash = {0}' -f (& $probeFlag ($Scenario -like '*Crash'))),
+        ('$script:ProbeAlertsDown = {0}' -f (& $probeFlag ($Scenario -like '*BazaAlertsDown'))),
+        ('$script:ProbeAlertSuppressed = {0}' -f (& $probeFlag ($Scenario -eq 'FailuresBazaSuppressed'))),
         ('$probeMonitoringEnabled = {0}' -f (& $probeFlag ($Scenario -ne 'MonitoringDisabled'))),
         ('$probeAlertsWebhook = ''{0}''' -f $(if ($Scenario -eq 'InsecureWebhook') { 'http://self-test.invalid/alerts' } else { 'https://self-test.invalid/alerts' })),
         ('$script:ProbeFailServices = {0}' -f (& $probeFlag ($Scenario -like 'Failures*' -or $Scenario -eq 'NotificationFailure'))),
@@ -20762,8 +20920,15 @@ if (@($probeLeaks).Count -gt 0) {
                 'Happy', 'HappyNoSlack', 'Failures', 'FailuresNoSlack', 'ToolIntegrity',
                 'ToolIntegritySftpDisabled', 'ToolIntegrityWinScpBusy',
                 'WinScpBusy', 'NotificationFailure', 'EnvironmentPrivilege', 'MonitoringDisabled', 'InsecureWebhook',
-                'InvalidHostKey'
+                'InvalidHostKey',
+                'HappyBaza', 'HappyBazaAlertsDown', 'HappyBazaErrorsOnly', 'Baza', 'BazaAlertsDown', 'BazaNoSlack', 'BazaOwnCycle',
+                'FailuresBaza', 'FailuresBazaSuppressed', 'HappyBazaTooLong', 'FailuresBazaTooLong', 'BazaOwnCycleCrash', 'BazaPassedCrash'
             )
+            $healthOrchestrationBazaAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'modules\BRAVO.BazaSync\BRAVO.BazaSync.psm1'), [ref]$null, [ref]$null)
+            foreach ($healthOrchestrationBazaFunction in @('Get-BRAVOBazaSyncResultDetail', 'Get-BRAVOBazaAutoArchiveEvent', 'Send-BRAVOBazaAutoArchiveNotification')) {
+                $healthOrchestrationStubs += "`n" + $healthOrchestrationBazaAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $healthOrchestrationBazaFunction }.GetNewClosure(), $false).Extent.Text
+            }
+            [IO.File]::WriteAllText((Join-Path $healthOrchestrationRoot 'stubs.ps1'), $healthOrchestrationStubs, $healthOrchestrationUtf8)
             foreach ($healthOrchestrationScenario in $healthOrchestrationScenarios) {
                 [void][IO.Directory]::CreateDirectory((Join-Path $healthOrchestrationRoot $healthOrchestrationScenario))
             }
@@ -21067,6 +21232,39 @@ if (@($probeLeaks).Count -gt 0) {
                 ) `
                 -Name "Health/OrchestrationEarlyExitsSkipChecks" `
                 -Failure "ранні виходи Health мають завершуватися до перевірок: вимкнений моніторинг -> 0, небезпечний webhook -> 30, недоступний LOGS через права -> 36 без служб/копій/SFTP; проби: $($healthMonitoringDisabled | ConvertTo-Json -Compress -Depth 4) || $($healthInsecureWebhook | ConvertTo-Json -Compress -Depth 4) || $($healthEnvironmentPrivilege | ConvertTo-Json -Compress -Depth 4)"
+
+            # Авто-архівування BAZA: рівно одне попередження за прогін — у звіті
+            # або алерті, що й так іде, інакше окремо; код завершення той самий,
+            # що й без події, і коли канал alerts не відповідає.
+            $healthBazaExpected = [ordered]@{
+                HappyBaza = @(0, 'NOTIFY-ROUTE WARNING|NOTIFY-SEND https://self-test.invalid/alerts self-test success +BAZA_APP:2|SUCCESS-STATE-SAVE|BAZA-HANDLED True')
+                HappyBazaAlertsDown = @(0, 'NOTIFY-ROUTE WARNING|NOTIFY-FAIL|NOTIFY-ROUTE SUCCESS|NOTIFY-SEND https://self-test.invalid/general self-test success +BAZA_APP:2|SUCCESS-STATE-SAVE|BAZA-HANDLED True')
+                HappyBazaErrorsOnly = @(0, 'BAZA-ALERT WARNING errors_only|BAZA-HANDLED True')
+                Baza = @(0, 'BAZA-ALERT WARNING all|BAZA-HANDLED True')
+                BazaAlertsDown = @(0, 'BAZA-ALERT-FAIL|BAZA-HANDLED True')
+                BazaNoSlack = @(0, 'BAZA-HANDLED True')
+                BazaOwnCycle = @(0, 'BAZA-SYNC BAZA_APP|BAZA-ALERT WARNING all|BAZA-HANDLED True')
+                FailuresBaza = @(70, 'NOTIFY-ROUTE CRITICAL|NOTIFY-SEND https://self-test.invalid/alerts self-test alert +BAZA_APP:2|ALERT-STATE-SAVE|BAZA-HANDLED True')
+                FailuresBazaSuppressed = @(70, 'BAZA-ALERT WARNING all|BAZA-HANDLED True')
+                # Не вміщується без скорочення: звіт без події плюс окреме сповіщення.
+                HappyBazaTooLong = @(0, 'BAZA-ALERT WARNING all|NOTIFY-ROUTE SUCCESS|NOTIFY-SEND https://self-test.invalid/general self-test success|SUCCESS-STATE-SAVE|BAZA-HANDLED True')
+                FailuresBazaTooLong = @(70, 'BAZA-ALERT WARNING all|NOTIFY-ROUTE CRITICAL|NOTIFY-SEND https://self-test.invalid/alerts self-test alert|ALERT-STATE-SAVE|BAZA-HANDLED True')
+                # Збій до сповіщень: про власний цикл каже Health, про переданий — Archive.
+                BazaOwnCycleCrash = @(90, 'BAZA-SYNC BAZA_APP|BAZA-ALERT WARNING all')
+                BazaPassedCrash = @(90, '')
+            }
+            foreach ($healthBazaScenario in $healthBazaExpected.Keys) {
+                $healthBazaActual = & $healthOrchestrationSelect @(& $healthOrchestrationEvents $healthBazaScenario) '^(NOTIFY-|BAZA-|SUCCESS-STATE-SAVE$|ALERT-STATE-SAVE$)'
+                $healthBazaOutcome = $healthOrchestrationResults[$healthBazaScenario] | ConvertTo-Json -Compress -Depth 4
+                Test-BRAVOCondition `
+                    -Condition (
+                        (& $healthOrchestrationProbeOk $healthBazaScenario) -and
+                        $healthOrchestrationResults[$healthBazaScenario].ExitCode -eq $healthBazaExpected[$healthBazaScenario][0] -and
+                        $healthBazaActual -ceq $healthBazaExpected[$healthBazaScenario][1]
+                    ) `
+                    -Name "Health/BazaAutoArchiveNotifiedOnce[$healthBazaScenario]" `
+                    -Failure "очікувалось код $($healthBazaExpected[$healthBazaScenario][0]) і '$($healthBazaExpected[$healthBazaScenario][1])'; отримано '$healthBazaActual': $healthBazaOutcome"
+            }
 
             # #480 (F3): невалідний sftpHostKey (формат; тут — не відбиток) -> SFTP-перевірка
             # не запускає WinSCP, issue SFTPConnection несе причину в алерті (без сирого

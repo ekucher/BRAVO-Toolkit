@@ -2260,6 +2260,7 @@ foreach ($bdSummaryCase in @('LocalOnly', 'Cloud')) {
         $script:BRAVOHealthStepOkCount = 3; $script:BRAVOHealthStepWarningCount = 0; $script:BRAVOHealthStepErrorCount = 0
         $script:BRAVOWarningCount = 0
         $script:BRAVOToolManifest = $null
+        $script:healthBazaAutoArchiveHandled = $false
         $script:healthLatestArchives = @{}
         $script:healthNotInstalledComponents = @()
         $script:summaryFields = New-Object System.Collections.Generic.List[string]

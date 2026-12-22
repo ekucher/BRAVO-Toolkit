@@ -2689,9 +2689,15 @@
             'Get-BRAVOManualSyncRunOutcomeLabel',
             # #561: диспетчер читає виключення компонента й журналює їх.
             'Get-BAZAComponentExclusionsFromSettings', 'Write-BAZAExclusionsApplied',
-            'Send-BAZAAutoArchiveAlert'
+            'Send-BAZAAutoArchiveAlert', 'Send-BRAVOArchivePendingBazaAutoArchiveAlerts'
         )
         $sbDefinitions = (@($sbNeededFunctions | ForEach-Object { $sbFunctionAsts[$_].Extent.Text }) -join "`n`n")
+        # Подія й сповіщення про авто-архівування — справжні з BRAVO.BazaSync, але
+        # в scope тестового модуля: імпортований BazaSync звертався б до справжнього webhook.
+        $sbBazaSyncAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'modules\BRAVO.BazaSync\BRAVO.BazaSync.psm1'), [ref]$null, [ref]$null)
+        foreach ($sbSharedName in @('Get-BRAVOBazaSyncResultDetail', 'Get-BRAVOBazaAutoArchiveEvent', 'Send-BRAVOBazaAutoArchiveNotification')) {
+            $sbDefinitions += "`n`n" + $sbBazaSyncAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $sbSharedName }.GetNewClosure(), $false).Extent.Text
+        }
         $sbSavedBackupMonitoring = $null
         $sbHadBackupMonitoring = Test-Path -LiteralPath 'Variable:global:backupMonitoring'
         if ($sbHadBackupMonitoring) { $sbSavedBackupMonitoring = $global:backupMonitoring }
@@ -2731,7 +2737,7 @@
                     param($Text, $KnownSecret, $SecretSet, $Channel)
                     return [pscustomobject]@{ Text = [string]$Text; Masked = $false; Omitted = $false; Reason = ''; Length = ([string]$Text).Length }
                 }
-                function Get-HostInformation { return [pscustomobject]@{ Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
+                function Get-HostInformation { return [pscustomobject]@{ MachineName = 'HOST'; Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
                 # Маршрут, формат і розбиття — справжні з BRAVO.Notifications;
                 # замінено лише Credential Manager і сам webhook-запит.
                 function Get-BRAVOCredentialSecret { param([string]$Target) return "fake-webhook:$Target" }
@@ -3137,6 +3143,99 @@
                 @(@($sbRun21NoSlack.Messages) + @($sbRun21None.Messages) | Where-Object { $_ -like 'INFO|Сповіщення про авто-архівування*вимкнено*' }).Count -eq 2
             ) -Name 'BazaSync/SyncBazaAutoArchiveRespectsDisabledNotifications' `
               -Failure "-NoSlack і NotificationMode=none мають вимикати сповіщення про авто-архівування"
+
+            # 21b. Нічний прогін: сповіщає сам, лише коли Health події не взяв;
+            #      один раз; збій — INFO (WARNING змінив би код 0 на 10).
+            $sbNightlySyncResult = $sbRun21Fail.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult
+            $sbNightly = {
+                param($SyncResult, $HealthResult, [bool]$Fail = $false, [bool]$Silent = $false)
+                & $sbModule {
+                    param($R, $H, $F, $N)
+                    $script:Messages.Clear(); $script:Notifications.Clear()
+                    $script:NotificationShouldFail = $F; $script:NoSlack = $N
+                    $script:bazaAppSyncResult = $R; $script:bazaWWWSyncResult = $null; $script:archiveBazaAutoArchiveHandled = $false
+                    try {
+                        Send-BRAVOArchivePendingBazaAutoArchiveAlerts -HealthResult $H
+                        Send-BRAVOArchivePendingBazaAutoArchiveAlerts
+                    } finally { $script:NotificationShouldFail = $false; $script:NoSlack = $false }
+                    [pscustomobject]@{ Notifications = $script:Notifications.ToArray(); Messages = $script:Messages.ToArray() }
+                } $SyncResult $HealthResult $Fail $Silent
+            }
+            $sbNightlyOwn = & $sbNightly $sbNightlySyncResult ([pscustomobject]@{ Status = 'Deferred' })
+            $sbNightlyNoHealth = & $sbNightly $sbNightlySyncResult $null
+            $sbNightlyHealth = & $sbNightly $sbNightlySyncResult ([pscustomobject]@{ Status = 'Healthy'; BazaAutoArchiveHandled = $true })
+            $sbNightlyFail = & $sbNightly $sbNightlySyncResult $null $true
+            $sbNightlySilent = & $sbNightly $sbNightlySyncResult $null $false $true
+            $sbNightlyComplete = & $sbNightly $sbRun1.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult $null
+            Test-BRAVOCondition -Condition (
+                @($sbNightlyOwn.Notifications).Count -eq 1 -and @($sbNightlyNoHealth.Notifications).Count -eq 1 -and
+                $sbNightlyOwn.Notifications[0].Message.Contains('BAZA_APP — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: 1') -and
+                $sbNightlyOwn.Notifications[0].Message.Contains('a.txt') -and
+                @($sbNightlyHealth.Notifications).Count -eq 0 -and @($sbNightlySilent.Notifications).Count -eq 0 -and
+                @($sbNightlyComplete.Notifications).Count -eq 0 -and @($sbNightlyComplete.Messages).Count -eq 0
+            ) -Name 'BazaSync/NightlyAutoArchiveNotifiesOnlyWhenHealthDidNot' `
+              -Failure "нічний прогін: одне сповіщення, лише коли Health не взяв подію; own=$(@($sbNightlyOwn.Notifications).Count) noHealth=$(@($sbNightlyNoHealth.Notifications).Count) health=$(@($sbNightlyHealth.Notifications).Count) silent=$(@($sbNightlySilent.Notifications).Count) complete=$(@($sbNightlyComplete.Notifications).Count)"
+            Test-BRAVOCondition -Condition (
+                @($sbNightlyFail.Messages | Where-Object { $_ -like 'INFO|Не вдалося відправити сповіщення*simulated webhook failure*' }).Count -eq 1 -and
+                @($sbNightlyFail.Messages | Where-Object { $_ -like 'WARNING|*' -or $_ -like 'ERROR|*' }).Count -eq 0
+            ) -Name 'BazaSync/NightlyAutoArchiveNotificationFailureKeepsExitCode' `
+              -Failure "збій сповіщення в нічному прогоні — INFO, інакше код 0 стає 10; Messages=$($sbNightlyFail.Messages -join ' / ')"
+            # Межа довжини окремого сповіщення: справжні побудова й скорочення.
+            # Маршрутизація — зі старої конфігурації без NotificationRouting:
+            # значення бере справжній вираз BRAVO.Configuration.Derivation.
+            $sbDerivationAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.Derivation.psm1'), [ref]$null, [ref]$null)
+            $sbRoutingAst = $sbDerivationAst.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$global:backupMonitoring.NotificationRouting' }, $true)
+            $sbLegacyRouting = & ([scriptblock]::Create("param(`$bravoSettings) Set-StrictMode -Version Latest; $($sbRoutingAst.Right.Extent.Text)")) @{ InstitutionName = 'SITE' }
+            $sbLimitNames = { param($Prefix, $Count) for ($i = 1; $i -le $Count; $i++) { "$Prefix$i-" + ('n' * 230) + '.pdf' } }
+            $sbLimitArchived = @(& $sbLimitNames 'ok' 18); $sbLimitFailed = @(& $sbLimitNames 'bad' 7)
+            $sbLimitResult = [pscustomobject]@{
+                Status = 'MUTATION_VIOLATION'; Error = 'помилка двигуна'
+                MutationViolations = @(($sbLimitArchived + $sbLimitFailed) | ForEach-Object { [pscustomobject]@{ RelativePath = $_ } })
+                AutoArchivedMutations = [pscustomobject]@{ Accepted = $sbLimitArchived; RenamedRemote = $sbLimitArchived; RemoteAbsent = @(); Failures = @($sbLimitFailed | ForEach-Object { [pscustomobject]@{ RelativePath = $_; Error = 'Permission denied' } }) }
+                FailedFiles = @(); AuditDriftFiles = @(); RemoteConflicts = @(); IncompatibleFiles = @()
+            }
+            $sbLimit = & $sbModule {
+                param($Result, $Routing)
+                Set-StrictMode -Version Latest
+                $backupMonitoring = @{ InstitutionName = 'SITE'; InstitutionCode = '000'; NotificationRouting = $Routing; NotificationCredentialTargets = @{} }
+                $sbHadVersion = Test-Path -LiteralPath 'Variable:global:ScriptVersion'
+                if (-not $sbHadVersion) { $global:ScriptVersion = 'self-test' }
+                $script:Messages.Clear(); $script:Notifications.Clear()
+                Send-BAZAAutoArchiveAlert -SyncResult $Result -ComponentName 'BAZA_APP' 3>$null
+                if (-not $sbHadVersion) { Remove-Variable -Name ScriptVersion -Scope Global }
+                [pscustomobject]@{
+                    Notifications = $script:Notifications.ToArray(); Messages = $script:Messages.ToArray()
+                    DetailLines = @((Get-BRAVOBazaAutoArchiveEvent -SyncResult $Result -ComponentName 'BAZA_APP').DetailLines)
+                    LogDetail = Get-BRAVOBazaSyncResultDetail -SyncResult $Result
+                }
+            } $sbLimitResult $sbLegacyRouting
+            $sbLimitText = [string]@($sbLimit.Notifications | ForEach-Object { $_.Message })[0]
+            Test-BRAVOCondition -Condition (
+                @($sbLimit.Notifications).Count -eq 1 -and
+                $sbLimitText.Contains('BAZA_APP — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: 18') -and $sbLimitText.Contains('Автоматично заархівовано: 18 файлів. Не вдалося: 7.') -and
+                $sbLimitText.Contains('змінено вже підтверджені файли: 25') -and $sbLimitText.Contains('bad1-') -and $sbLimitText.Contains('BRAVO_ARCHIV.log')
+            ) -Name 'BazaSync/AutoArchiveAlertKeepsSummaryAndDetailsAtLimit' `
+              -Failure "окреме сповіщення на межі довжини має зберегти підсумок, перші подробиці й журнал: $sbLimitText"
+            Test-BRAVOCondition -Condition (
+                @($sbLimit.DetailLines | Where-Object { $_ -like '*bad*' -and $_ -like 'не вдалося перейменувати попередню*' }).Count -eq 3 -and
+                @($sbLimit.DetailLines | Where-Object { $_ -like '*ще 4, повний перелік у журналі' }).Count -eq 1 -and
+                @($sbLimit.DetailLines | Where-Object { $_.Length -gt 300 }).Count -eq 0 -and
+                @($sbLimitFailed | Where-Object { -not $sbLimit.LogDetail.Contains($_) }).Count -eq 0
+            ) -Name 'BazaSync/AutoArchiveFailureListLimitedInAlertFullInLog' `
+              -Failure "сповіщення: 3 невдалі перейменування і «ще 4»; журнал — усі 7; lines=$($sbLimit.DetailLines -join ' / ')"
+            Test-BRAVOCondition -Condition (
+                [string]$sbLegacyRouting.WARNING -eq 'alerts' -and @($sbLimit.Notifications).Count -eq 1 -and
+                $sbLimit.Notifications[0].WebhookUrl -eq 'fake-webhook:BRAVO_DISCORD_ALERTS_URL'
+            ) -Name 'BazaSync/AutoArchiveAlertWorksWithoutNotificationRoutingKeyUnderStrictMode' `
+              -Failure "стара конфігурація без NotificationRouting під StrictMode: сповіщення має піти в alerts; Messages=$($sbLimit.Messages -join ' / ') Url=$(@($sbLimit.Notifications | ForEach-Object { $_.WebhookUrl }) -join ',')"
+            $sbMainText = [string]$sbFunctionAsts['Main'].Extent.Text
+            $sbHealthCallIndex = $sbMainText.IndexOf('$healthCheckResult = Invoke-BRAVOHealthCheck @healthParameters')
+            Test-BRAVOCondition -Condition (
+                $sbHealthCallIndex -ge 0 -and
+                $sbMainText.IndexOf('Send-BRAVOArchivePendingBazaAutoArchiveAlerts -HealthResult $healthCheckResult') -gt $sbHealthCallIndex -and
+                [regex]::IsMatch($sbArchiveText, '(?s)\n    Main\r?\n\} catch \{.*?Send-BRAVOArchivePendingBazaAutoArchiveAlerts\r?\n.*?\n\} finally \{')
+            ) -Name 'BazaSync/NightlyAutoArchiveAlertWiredAfterHealthAndInFatalCatch' `
+              -Failure 'Main має викликати Send-BRAVOArchivePendingBazaAutoArchiveAlerts після Health, а зовнішній catch — після збою прогону'
 
             # 22. Приховані/системні файли не передаються, але журнал їх називає
             #     рівнем INFO (WARNING змінив би код нічного прогону 0 на 10).
