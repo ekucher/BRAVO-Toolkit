@@ -2037,7 +2037,9 @@ function Invoke-BRAVOBazaMutationAcceptanceCore {
         $remoteFullPath = ($RemoteRootPath.TrimEnd('/') + '/' + $acceptPath.Replace('\', '/'))
         try {
             if ($Session.FileExists($remoteFullPath)) {
-                $Session.MoveFile($remoteFullPath, $remoteFullPath + $renameSuffix)
+                # Джерело MoveFile WinSCP трактує як маску: без екранування
+                # `doc[1].pdf` збіглося б із сусіднім `doc1.pdf` (#366).
+                $Session.MoveFile([WinSCP.RemotePath]::EscapeFileMask($remoteFullPath), $remoteFullPath + $renameSuffix)
                 $result.RenamedRemote += [pscustomobject]@{ RelativePath = $acceptPath; RemotePath = $remoteFullPath; RenamedTo = $remoteFullPath + $renameSuffix }
             } else {
                 # Remote відсутній (нетиповий стан: state вірив, файлу
