@@ -1792,10 +1792,13 @@ function ConvertTo-BRAVOWindowsCommandLineArgument {
 }
 
 function ConvertTo-BRAVOWinSCPFileMask {
-    # WinSCP .NET трактує останній сегмент локального джерела PutFiles,
-    # шляху RemoveFiles і джерела MoveFile (скриптові put/rm/mv) як файлову
+    # Лише для REMOTE-шляхів. WinSCP трактує останній сегмент шляху
+    # RemoveFiles/GetFiles і джерела MoveFile (скриптові rm/get/mv) як файлову
     # маску: `*`, `?` і `[...]` — шаблони. Windows дозволяє `[`/`]` в іменах,
     # тож без екранування `Trace[1].mdz` збігся б з `Trace1.mdz` (#366).
+    # ЛОКАЛЬНИЙ шлях PutFiles (скриптовий put) не екранувати: там шаблони лише
+    # `*` і `?` (у Windows-іменах неможливі), а `[[]` WinSCP шукає буквально й
+    # завершує передачу помилкою (перевірено на WinSCP 6.5.6).
     # Правило те саме, що RemotePath.EscapeFileMask: лише останній сегмент
     # (після останнього `/` або `\`), `[` -> `[[]`, `*` -> `[*]`, `?` -> `[?]`.
     # Каталог не змінюється: маска в ньому не діє. FileExists/GetFileInfo

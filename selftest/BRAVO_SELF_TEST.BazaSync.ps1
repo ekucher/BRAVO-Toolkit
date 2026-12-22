@@ -1636,28 +1636,42 @@
         ) -Name 'BazaSync/100000VerifiedPlus10CandidatesDoesNotStatOldVerifiedEntries' -Failure "на 100000 Verified + 10 нових: усі remote-виклики мають стосуватись ЛИШЕ 10 кандидатів (жодного stat для verified_*); PutFiles=$($hr3PerfSession.State.PutFilesCallCount) verifiedTouches=$($hr3PerfVerifiedTouches.Count) GetFileInfo=$(@($hr3PerfSession.State.GetFileInfoCalledFor).Count)"
 
         # =======================================================================
-        # #366: WinSCP читає локальне джерело PutFiles і джерело MoveFile як
-        # маску. BAZA-імена з `[`/`]` (Windows їх дозволяє) мають передаватись
-        # екранованими: інакше `doc[1].txt` збігається з `doc1.txt`.
+        # #366: WinSCP читає remote-джерело MoveFile як маску, тож BAZA-імена з
+        # `[`/`]` (Windows їх дозволяє) там екрануються: інакше `doc[1].txt`
+        # збігається з `doc1.txt`. Локальний шлях PutFiles, навпаки, має йти
+        # без змін: `[[]` WinSCP шукає буквально, і файл не потрапляє в хмару.
         # =======================================================================
         $maskLocal = Join-Path $bazaSyncTestRoot "Mask366"
         New-Item -ItemType Directory -Path $maskLocal -Force | Out-Null
-        $maskRealPath = New-BRAVOSelfTestBazaFile -Directory $maskLocal -RelativePath 'doc[1].txt' -SizeBytes 500
+        [void](New-BRAVOSelfTestBazaFile -Directory $maskLocal -RelativePath 'doc[1].txt' -SizeBytes 500)
         [void](New-BRAVOSelfTestBazaFile -Directory $maskLocal -RelativePath 'doc1.txt' -SizeBytes 120)
-        $maskSession = New-BRAVOSelfTestWinSCPMaskSession
-        [void]$maskSession.State.KnownRemoteDirs.Add('/baza_app')
-        $maskEntry = [pscustomobject]@{
-            RelativePath = 'doc[1].txt'
-            Size = [int64]500
-            LastWriteTimeUtc = (Get-Item -LiteralPath $maskRealPath).LastWriteTimeUtc
-            FullPath = $maskRealPath
+        $maskNames = @('doc[1].txt', 'doc[.txt', 'doc].txt', '[x].txt', 'dir[1]\doc[2].txt')
+        $maskProblems = New-Object System.Collections.Generic.List[string]
+        foreach ($maskName in $maskNames) {
+            $maskPath = Join-Path $maskLocal $maskName
+            if ($maskName -ne 'doc[1].txt') {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($maskPath))
+                [IO.File]::WriteAllText($maskPath, ('m' * 500))
+            }
+            $maskRemotePath = '/baza_app/' + $maskName.Replace('\', '/')
+            $maskSession = New-BRAVOSelfTestWinSCPMaskSession
+            [void]$maskSession.State.KnownRemoteDirs.Add('/baza_app')
+            $maskEntry = [pscustomobject]@{
+                RelativePath = $maskName
+                Size = [int64]500
+                LastWriteTimeUtc = (Get-Item -LiteralPath $maskPath).LastWriteTimeUtc
+                FullPath = $maskPath
+            }
+            $maskUpload = Invoke-BRAVOBazaFileUpload -Session $maskSession -Entry $maskEntry -LocalDirectory $maskLocal -RemoteRootPath '/baza_app'
+            if (-not ($maskUpload.Success -eq $true -and $maskUpload.Outcome -eq 'Uploaded' -and
+                    [int64]$maskSession.State.RemoteSizes[$maskRemotePath] -eq 500 -and
+                    @($maskSession.State.PutFilesLocalArgs).Count -eq 1 -and
+                    [string]$maskSession.State.PutFilesLocalArgs[0] -ceq $maskPath)) {
+                [void]$maskProblems.Add("${maskName}: Outcome=$($maskUpload.Outcome) Error=$($maskUpload.Error) put=$(@($maskSession.State.PutFilesLocalArgs) -join ',')")
+            }
         }
-        $maskUpload = Invoke-BRAVOBazaFileUpload -Session $maskSession -Entry $maskEntry -LocalDirectory $maskLocal -RemoteRootPath '/baza_app'
-        Test-BRAVOCondition -Condition (
-            $maskUpload.Success -eq $true -and $maskUpload.Outcome -eq 'Uploaded' -and
-            [int64]$maskSession.State.RemoteSizes['/baza_app/doc[1].txt'] -eq 500 -and
-            (@($maskSession.State.PutFilesLocalArgs) -contains (Join-Path $maskLocal 'doc[[]1].txt'))
-        ) -Name 'BazaSync/UploadEscapesWinSCPLocalFileMask' -Failure "upload doc[1].txt має передавати у PutFiles екрановане джерело і залити саме цей файл (500 B); Outcome=$($maskUpload.Outcome) Error=$($maskUpload.Error) remote=$($maskSession.State.RemoteSizes['/baza_app/doc[1].txt']) put=$(@($maskSession.State.PutFilesLocalArgs) -join ',')"
+        Test-BRAVOCondition -Condition ($maskProblems.Count -eq 0) `
+            -Name 'BazaSync/UploadPassesLiteralLocalPathToWinSCP' -Failure "файли з [ ] в імені чи каталозі мають передаватись у PutFiles за буквальним локальним шляхом і потрапляти в хмару; $($maskProblems -join '; ')"
 
         $maskRenameSession = New-BRAVOSelfTestWinSCPMaskSession
         $maskRenameSession.State.RemoteSizes['/baza_app/doc[1].txt'] = [int64]500

@@ -870,9 +870,10 @@ function Invoke-BRAVOBazaFileUpload {
         # "довших імен": обрив передачі великого BAZA-файлу без resume
         # коштує дорожче, ніж 9 байт запасу в імені.
         $transferOptions.ResumeSupport.State = [WinSCP.TransferResumeSupportState]::On
-        # Локальне джерело PutFiles — маска WinSCP (#366): BAZA-ім'я з
-        # `[`/`]` без екранування збіглося б із сусіднім файлом.
-        $transferResult = $Session.PutFiles((ConvertTo-BRAVOWinSCPFileMask -Path $Entry.FullPath), $remoteFullPath, $false, $transferOptions)
+        # Локальний шлях PutFiles не екранується: WinSCP читає в ньому як
+        # маску лише `*` і `?`, а `[`/`]` — буквально (див.
+        # ConvertTo-BRAVOWinSCPFileMask); `[[]` — це вже ім'я іншого файлу.
+        $transferResult = $Session.PutFiles($Entry.FullPath, $remoteFullPath, $false, $transferOptions)
         if (-not $transferResult.IsSuccess) {
             $failureMessages = @(
                 $transferResult.Transfers | Where-Object { $null -ne $_.Error } |

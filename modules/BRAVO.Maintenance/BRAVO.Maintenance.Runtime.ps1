@@ -5306,9 +5306,10 @@ function Send-BRAVOTraceArchiveFile {
     $transferOptions.TransferMode = [WinSCP.TransferMode]::Binary
     $transferOptions.ResumeSupport.State = [WinSCP.TransferResumeSupportState]::On
 
-    # Джерело PutFiles, шлях RemoveFiles і джерело MoveFile — маски WinSCP
-    # (#366): екрануються, щоб ім'я з `[`/`]` не зачепило сусідній файл.
-    $transferResult = $Session.PutFiles((ConvertTo-BRAVOWinSCPFileMask -Path $LocalPath), $remoteTempPath, $false, $transferOptions)
+    # Remote-шлях RemoveFiles і джерело MoveFile — маски WinSCP (#366):
+    # екрануються, щоб ім'я з `[`/`]` не зачепило сусідній файл. Локальний
+    # шлях PutFiles — ні: у ньому `[`/`]` буквальні.
+    $transferResult = $Session.PutFiles($LocalPath, $remoteTempPath, $false, $transferOptions)
     if (-not $transferResult.IsSuccess) {
         $failureMessages = @(
             $transferResult.Transfers | Where-Object { $null -ne $_.Error } |

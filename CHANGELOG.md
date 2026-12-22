@@ -2,6 +2,7 @@
 
 ## Не випущено (developer)
 
+- **Fix: файли BAZA з `[` в імені не потрапляли в хмару (регресія #366, PR #403).** WinSCP читає `[...]` як маску лише в remote-шляхах; у локальному шляху `PutFiles` шаблони — тільки `*` і `?`. Екранований `doc[[]1].txt` WinSCP шукав буквально, і передача щоразу падала: цикл BAZA лишався `INCOMPLETE`, Health — `CRITICAL`, код завершення — `50`. Тепер upload BAZA і публікація trace-архівів передають локальний шлях без змін; екранування remote-шляхів `RemoveFiles` і `MoveFile` збережено. Випущені версії цієї регресії не мають. Self-test: `BazaSync/UploadPassesLiteralLocalPathToWinSCP`, `TraceArchive/SftpPublishEscapesWinSCPFileMasks`; тестова модель WinSCP тепер відрізняє локальні шляхи від remote.
 - **CI: гейти `TOOLS_MANIFEST.json` і `RUNTIME_MANIFEST.json` не падали за розбіжності.** Скрипти маніфестів без `-Apply` завжди завершувались кодом 0. Новий ключ `-FailOnDrift` повертає код 2; його використовують `ci.yml` і `ci/New-BRAVOReleaseArtifact.ps1`. Без ключа поведінка та сама. У `ci.yml` невдала перевірка додає анотацію `::error::` із назвою маніфесту й кодом. Self-test: `ReleasePolicy/ManifestDriftExitCode[*]`, `ReleasePolicy/ManifestGatesFailOnDrift`.
 - **Fix: `Documentation/InlineReferencesResolve` завжди падала в комплекті без `.git` (#575).** Self-test створює `LOGS\HELPERS` ще до цієї перевірки, а гілка без git вважала `LOGS` каталогом комплекту, тож згадка runtime-шляху в README давала хибний FAIL, і `deploy/Install-BRAVOServer.ps1` зупинявся на кроці self-test. Перелік файлів без git тепер пропускає runtime-каталоги кореня з `.gitignore`, як це робить `git ls-files`.
 - **CI: у `release-artifact.yml` право запису має лише окрема задача прикріплення до Release.** Складання й self-test працюють із `contents: read`; паралельні прогони одного тега не перетинаються.
@@ -1405,12 +1406,12 @@
   `Write-DryRunOutput` пише повний JSON у тимчасовий файл поруч і переносить його на `ResultPath`
   через `Move-Item` (як воркер `BRAVO_CREDENTIALS_SETUP`); тимчасовий файл прибирається і при збої.
 - **Fix: SFTP: імена з `[`/`]` більше не трактуються WinSCP як маска (#366).**
-  WinSCP читає останній сегмент локального джерела `PutFiles`, шляху `RemoveFiles` і джерела `MoveFile`
+  WinSCP читає останній сегмент remote-шляху `RemoveFiles` і джерела `MoveFile`
   як файлову маску (`*`, `?`, `[...]`), а Windows дозволяє `[`/`]` в іменах. Тож `doc[1].txt` збігався з
-  `doc1.txt`: передавався б сусідній файл, а видалення чи перейменування зачепили б не той шлях. Новий
+  `doc1.txt`: видалення чи перейменування зачепили б не той шлях. Новий
   `ConvertTo-BRAVOWinSCPFileMask` (BRAVO.Compatibility) екранує лише останній сегмент так само, як
   `RemotePath.EscapeFileMask`; застосовано в публікації trace-архівів і власного логу, міграції
-  `/trace` -> `/logs/trace`, upload BAZA і перейменуванні прийнятої мутації BAZA. Імена checkpoint-ів
+  `/trace` -> `/logs/trace` і перейменуванні прийнятої мутації BAZA. Імена checkpoint-ів
   BAZA фіксовані й вільні від символів маски (перевіряє тест), тож ці виклики не змінено.
 
 - **Fix: Operations: витіснені переповненням outbox події повертаються після enrollment, втрати рахуються (#280).**
