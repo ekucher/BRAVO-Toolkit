@@ -41,6 +41,13 @@ function Invoke-BRAVOHealth {
 # той самий стиль, що решта health-check функцій цього файлу) міг його
 # прочитати без протягування через кожен виклик у стеку.
 $script:bazaSyncResults = $BazaSyncResults
+# Цикли BAZA цього прогону (передані Archive і власні) — джерело сповіщення
+# про авто-архівування; Handled повідомляє Archive, що подію взяв Health.
+$script:healthBazaCycleResults = @{}
+if ($null -ne $BazaSyncResults) {
+    foreach ($bazaCycleKey in @($BazaSyncResults.Keys)) { $script:healthBazaCycleResults[$bazaCycleKey] = $BazaSyncResults[$bazaCycleKey] }
+}
+$script:healthBazaAutoArchiveHandled = $false
 
 # Нумерація етапів операційної консолі: [1/7], [2/7], ... Health має рівно
 # ті самі елементи виводу, що й Archive: заголовок, етапи, підсумок.
@@ -109,6 +116,35 @@ function Get-BRAVOHealthCleanRunNotificationPlan {
     return [pscustomobject]@{
         Send = [bool]$send
         Severity = $(if ($warned) { 'WARNING' } else { 'SUCCESS' })
+    }
+}
+
+function Send-BRAVOHealthBazaAutoArchiveAlerts {
+    # Окреме сповіщення — лише коли звіт або алерт цього прогону не йде
+    # (NotifyOnSuccess вимкнено, errors_only, дедуплікація, пригнічений
+    # повтор). -Environmental: збій сповіщення не змінює код завершення.
+    param([AllowEmptyCollection()][object[]]$ArchiveEvents = @())
+
+    foreach ($archiveEvent in $ArchiveEvents) {
+        try {
+            $delivery = Send-BRAVOBazaAutoArchiveNotification `
+                -ArchiveEvent $archiveEvent `
+                -NoSlack:([bool]$NoSlack) `
+                -NotificationMode $NotificationMode `
+                -Provider $NotificationProvider `
+                -ProviderDisplayName $NotificationProviderDisplayName `
+                -RoutingTable $backupMonitoring.NotificationRouting `
+                -CredentialTargets $backupMonitoring.NotificationCredentialTargets `
+                -TimeoutSeconds $NotificationRequestTimeoutSeconds `
+                -InstitutionName ([string]$backupMonitoring.InstitutionName) `
+                -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
+                -Version ([string]$global:ScriptVersion) `
+                -BuildId ([string]$global:ScriptBuildId) `
+                -LogPath ([string]$healthLogFile)
+            Write-HealthLog $delivery.Message -Level $(if ($delivery.Failed) { 'WARNING' } elseif ($delivery.Sent) { 'SUCCESS' } else { 'INFO' }) -Environmental
+        } catch {
+            Write-HealthLog "Не вдалося відправити сповіщення про авто-архівування $($archiveEvent.ComponentName): $($_.Exception.Message)" -Level 'WARNING' -Environmental
+        }
     }
 }
 
@@ -287,6 +323,10 @@ function Get-BRAVOHealthDisabledDestinationLines {
 
 function Complete-BRAVOHealthResult {
     param([Parameter(Mandatory = $true)]$Result)
+
+    if ($script:healthBazaAutoArchiveHandled) {
+        Add-Member -InputObject $Result -MemberType NoteProperty -Name 'BazaAutoArchiveHandled' -Value $true -Force
+    }
 
     # Код завершення обчислюється тут, ДО друку підсумку — той самий клас
     # виправлення, що вже застосований в Archive: раніше цей самий switch
@@ -3941,6 +3981,7 @@ function Get-SFTPHealthIssues {
                         -WriteCheckpoint `
                         -Exclusions $healthComponentExclusions
                 }
+                $script:healthBazaCycleResults[[string]$folderCheck.ComponentKey] = $bazaSyncResult
             }
             $bazaSyncResult = Update-BRAVOBazaSyncResultNewAfterCutoff `
                 -SyncResult $bazaSyncResult `
@@ -4903,7 +4944,8 @@ function Get-BRAVOHealthIssueActionText {
 function New-SlackAlertMessage {
     param(
         [array]$Issues,
-        [timespan]$Duration
+        [timespan]$Duration,
+        [AllowEmptyCollection()][object[]]$BazaAutoArchiveEvents = @()
     )
 
     $hostInformation = Get-HostInformation
@@ -4978,6 +5020,9 @@ function New-SlackAlertMessage {
     # Перелік компонентів уже в шапці причин; тут — лише лічильники
     # (окремий :package:-рядок з тим самим переліком був третім дублем).
     $resultLines.Add(":pushpin: Проблемних компонентів: $($problemComponentNames.Count) · перевірок: $($Issues.Count)")
+    foreach ($archiveEvent in $BazaAutoArchiveEvents) {
+        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText) $($archiveEvent.DetailText)")
+    }
 
     if ($serviceIssues.Count -gt 0) {
         $resultLines.Add("")
@@ -5124,7 +5169,10 @@ function Get-BRAVOHealthDestinationSummary {
 }
 
 function New-SlackSuccessMessage {
-    param([timespan]$Duration)
+    param(
+        [timespan]$Duration,
+        [AllowEmptyCollection()][object[]]$BazaAutoArchiveEvents = @()
+    )
 
     $hostInformation = Get-HostInformation
     $archiveVersionText = [string]$global:ScriptVersion
@@ -5220,12 +5268,21 @@ function New-SlackSuccessMessage {
         $resultLines.Add(":information_source: Каталог джерела порожній (не копіюється): $($emptySourceInfoOnly -join ', ')")
     }
 
+    foreach ($archiveEvent in $BazaAutoArchiveEvents) {
+        $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText) $($archiveEvent.DetailText)")
+    }
+
     # #301: порожній каталог, що мав дані, - звіт з попередженням, а не
-    # «ВСЕ СПРАВНО» (код завершення 10).
+    # «ВСЕ СПРАВНО» (код завершення 10). Авто-архівування BAZA — теж
+    # попередження у звіті, але код завершення лишається 0.
+    $reportActions = @(
+        if ($emptySourceWarningComponents.Count -gt 0) { "перевірити порожній каталог джерела або підтвердити новий baseline (BRAVO_SETUP.ps1 -Action Test -ValidateOnly -ConfirmDiscoveryBaseline)" }
+        if ($BazaAutoArchiveEvents.Count -gt 0) { $BazaAutoArchiveEvents[0].ActionText }
+    )
     return New-BRAVOOperatorNotificationMessage `
-        -Severity $(if ($emptySourceWarningComponents.Count -gt 0) { "WARNING" } else { "SUCCESS" }) `
-        -Operation $(if ($emptySourceWarningComponents.Count -gt 0) { "BRAVO BACKUP — СПРАВНО, Є ПОПЕРЕДЖЕННЯ" } else { "BRAVO BACKUP — ВСЕ СПРАВНО" }) `
-        -ActionText $(if ($emptySourceWarningComponents.Count -gt 0) { "перевірити порожній каталог джерела або підтвердити новий baseline (BRAVO_SETUP.ps1 -Action Test -ValidateOnly -ConfirmDiscoveryBaseline)" } else { "" }) `
+        -Severity $(if ($reportActions.Count -gt 0) { "WARNING" } else { "SUCCESS" }) `
+        -Operation $(if ($reportActions.Count -gt 0) { "BRAVO BACKUP — СПРАВНО, Є ПОПЕРЕДЖЕННЯ" } else { "BRAVO BACKUP — ВСЕ СПРАВНО" }) `
+        -ActionText ($reportActions -join '; ') `
         -InstitutionName ([string]$backupMonitoring.InstitutionName) `
         -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
         -HostInformation $hostInformation `
@@ -6520,6 +6577,21 @@ if (-not [bool]$storageEffective.SMB.Enabled) {
     $destinationSummary.SmbVerified = $false
 }
 
+# Авто-архівування BAZA: стан Health не змінює, але оператор має отримати
+# рівно одне попередження — у звіті чи алерті цього прогону, а якщо жоден не
+# йде, окремим повідомленням.
+$bazaAutoArchiveEvents = @()
+try {
+    $bazaAutoArchiveEvents = @(
+        foreach ($bazaCycleKey in @($script:healthBazaCycleResults.Keys | Sort-Object)) {
+            Get-BRAVOBazaAutoArchiveEvent -SyncResult $script:healthBazaCycleResults[$bazaCycleKey] -ComponentName $bazaCycleKey -Provider $NotificationProvider
+        }
+    )
+    $script:healthBazaAutoArchiveHandled = $true
+} catch {
+    Write-HealthLog "Не вдалося скласти сповіщення про авто-архівування BAZA: $($_.Exception.Message)" -Level 'WARNING' -Environmental
+}
+
 if ($healthIssues.Count -eq 0) {
     Write-HealthLog "Усі керовані служби працюють, а локальні, SFTP та NAS/SMB-компоненти мають актуальні резервні копії" -Level "SUCCESS"
     # Recovery-факт живе в окремому операційному стані (RecoveryPending),
@@ -6674,18 +6746,40 @@ if ($healthIssues.Count -eq 0) {
     }
     if ($sendSuccessNotification) {
         $healthDuration = (Get-Date) - $healthCheckStarted
-        $successMessage = New-SlackSuccessMessage -Duration $healthDuration
+        $successMessage = New-SlackSuccessMessage -Duration $healthDuration -BazaAutoArchiveEvents $bazaAutoArchiveEvents
+        $successReportSent = $false
+        if ($bazaAutoArchiveEvents.Count -gt 0 -and $successNotificationSeverity -ne 'WARNING') {
+            # Звіт із подією йде маршрутом WARNING. Якщо цей канал не
+            # відповів, той самий звіт іде звичайним маршрутом нижче: збій
+            # каналу попереджень не змінює результат Health.
+            try {
+                $archiveEventRoute = Resolve-BRAVONotificationRoute `
+                    -Severity 'WARNING' `
+                    -NotificationMode $NotificationMode `
+                    -RoutingTable $backupMonitoring.NotificationRouting
+                Send-BRAVONotificationChunks `
+                    -Provider $NotificationProvider `
+                    -WebhookUrl $script:NotificationWebhookUrls[$archiveEventRoute] `
+                    -MessageChunks (ConvertTo-BRAVONotificationPayloadText -Provider $NotificationProvider -Message $successMessage -OmittedContext 'WARNING') `
+                    -TimeoutSeconds $NotificationRequestTimeoutSeconds
+                $successReportSent = $true
+            } catch {
+                Write-HealthLog "Звіт про авто-архівування BAZA не відправлено маршрутом WARNING, надсилається звичайним: $($_.Exception.Message)" -Level 'WARNING' -Environmental
+            }
+        }
         try {
-            $successRoute = Resolve-BRAVONotificationRoute `
-                -Severity $successNotificationSeverity `
-                -NotificationMode $NotificationMode `
-                -RoutingTable $backupMonitoring.NotificationRouting
-            $successChunks = ConvertTo-BRAVONotificationPayloadText -Provider $NotificationProvider -Message $successMessage -OmittedContext $successNotificationSeverity
-            Send-BRAVONotificationChunks `
-                -Provider $NotificationProvider `
-                -WebhookUrl $script:NotificationWebhookUrls[$successRoute] `
-                -MessageChunks $successChunks `
-                -TimeoutSeconds $NotificationRequestTimeoutSeconds
+            if (-not $successReportSent) {
+                $successRoute = Resolve-BRAVONotificationRoute `
+                    -Severity $successNotificationSeverity `
+                    -NotificationMode $NotificationMode `
+                    -RoutingTable $backupMonitoring.NotificationRouting
+                $successChunks = ConvertTo-BRAVONotificationPayloadText -Provider $NotificationProvider -Message $successMessage -OmittedContext $successNotificationSeverity
+                Send-BRAVONotificationChunks `
+                    -Provider $NotificationProvider `
+                    -WebhookUrl $script:NotificationWebhookUrls[$successRoute] `
+                    -MessageChunks $successChunks `
+                    -TimeoutSeconds $NotificationRequestTimeoutSeconds
+            }
             Write-HealthLog "Успішний звіт відправлено у $NotificationProviderDisplayName" -Level "SUCCESS"
             # Operations-подія про успіх УЖЕ надіслана вище (поза цим
             # $sendSuccessNotification-гейтингом) — тут другий раз не
@@ -6739,6 +6833,7 @@ if ($healthIssues.Count -eq 0) {
         }
     }
 
+    Send-BRAVOHealthBazaAutoArchiveAlerts -ArchiveEvents $bazaAutoArchiveEvents
     return Complete-BRAVOHealthResult -Result ([pscustomobject]@{
         Status = "Healthy"
         IssueCount = 0
@@ -6825,7 +6920,7 @@ foreach ($healthIssue in $healthIssues) {
 }
 
 $healthDuration = (Get-Date) - $healthCheckStarted
-$slackMessage = New-SlackAlertMessage -Issues $healthIssues -Duration $healthDuration
+$slackMessage = New-SlackAlertMessage -Issues $healthIssues -Duration $healthDuration -BazaAutoArchiveEvents $bazaAutoArchiveEvents
 $alertFingerprint = Get-AlertFingerprint -Issues $healthIssues
 
 # Operations: НАВМИСНО ПОЗА -NoSlack/NotificationMode="none"/alert-
@@ -6868,6 +6963,7 @@ if ($null -ne $operationsReportingSettings) {
 if ($NoSlack -or $NotificationMode -eq "none") {
     $disabledReason = if ($NoSlack) { "параметром -NoSlack" } else { "режимом none" }
     Write-HealthLog "Відправлення повідомлення вимкнено $disabledReason" -Level "WARNING"
+    Send-BRAVOHealthBazaAutoArchiveAlerts -ArchiveEvents $bazaAutoArchiveEvents
     return Complete-BRAVOHealthResult -Result ([pscustomobject]@{
         Status = "Critical"
         IssueCount = $healthIssues.Count
@@ -6882,6 +6978,7 @@ if ($NoSlack -or $NotificationMode -eq "none") {
 
 if (Test-AlertSuppressed -Fingerprint $alertFingerprint) {
     Write-HealthLog "Повторне однакове сповіщення тимчасово пригнічено" -Level "INFO"
+    Send-BRAVOHealthBazaAutoArchiveAlerts -ArchiveEvents $bazaAutoArchiveEvents
     return Complete-BRAVOHealthResult -Result ([pscustomobject]@{
         Status = "Critical"
         IssueCount = $healthIssues.Count

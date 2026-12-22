@@ -2689,9 +2689,15 @@
             'Get-BRAVOManualSyncRunOutcomeLabel',
             # #561: диспетчер читає виключення компонента й журналює їх.
             'Get-BAZAComponentExclusionsFromSettings', 'Write-BAZAExclusionsApplied',
-            'Send-BAZAAutoArchiveAlert'
+            'Send-BAZAAutoArchiveAlert', 'Send-BRAVOArchivePendingBazaAutoArchiveAlerts'
         )
         $sbDefinitions = (@($sbNeededFunctions | ForEach-Object { $sbFunctionAsts[$_].Extent.Text }) -join "`n`n")
+        # Подія й сповіщення про авто-архівування — справжні з BRAVO.BazaSync, але
+        # в scope тестового модуля: імпортований BazaSync звертався б до справжнього webhook.
+        $sbBazaSyncAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'modules\BRAVO.BazaSync\BRAVO.BazaSync.psm1'), [ref]$null, [ref]$null)
+        foreach ($sbSharedName in @('Get-BRAVOBazaSyncResultDetail', 'Get-BRAVOBazaAutoArchiveEvent', 'Send-BRAVOBazaAutoArchiveNotification')) {
+            $sbDefinitions += "`n`n" + $sbBazaSyncAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $sbSharedName }.GetNewClosure(), $false).Extent.Text
+        }
         $sbSavedBackupMonitoring = $null
         $sbHadBackupMonitoring = Test-Path -LiteralPath 'Variable:global:backupMonitoring'
         if ($sbHadBackupMonitoring) { $sbSavedBackupMonitoring = $global:backupMonitoring }
@@ -3137,6 +3143,51 @@
                 @(@($sbRun21NoSlack.Messages) + @($sbRun21None.Messages) | Where-Object { $_ -like 'INFO|Сповіщення про авто-архівування*вимкнено*' }).Count -eq 2
             ) -Name 'BazaSync/SyncBazaAutoArchiveRespectsDisabledNotifications' `
               -Failure "-NoSlack і NotificationMode=none мають вимикати сповіщення про авто-архівування"
+
+            # 21b. Нічний прогін: сповіщає сам, лише коли Health події не взяв;
+            #      один раз; збій — INFO (WARNING змінив би код 0 на 10).
+            $sbNightlySyncResult = $sbRun21Fail.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult
+            $sbNightly = {
+                param($SyncResult, $HealthResult, [bool]$Fail = $false, [bool]$Silent = $false)
+                & $sbModule {
+                    param($R, $H, $F, $N)
+                    $script:Messages.Clear(); $script:Notifications.Clear()
+                    $script:NotificationShouldFail = $F; $script:NoSlack = $N
+                    $script:bazaAppSyncResult = $R; $script:bazaWWWSyncResult = $null; $script:archiveBazaAutoArchiveHandled = $false
+                    try {
+                        Send-BRAVOArchivePendingBazaAutoArchiveAlerts -HealthResult $H
+                        Send-BRAVOArchivePendingBazaAutoArchiveAlerts
+                    } finally { $script:NotificationShouldFail = $false; $script:NoSlack = $false }
+                    [pscustomobject]@{ Notifications = $script:Notifications.ToArray(); Messages = $script:Messages.ToArray() }
+                } $SyncResult $HealthResult $Fail $Silent
+            }
+            $sbNightlyOwn = & $sbNightly $sbNightlySyncResult ([pscustomobject]@{ Status = 'Deferred' })
+            $sbNightlyNoHealth = & $sbNightly $sbNightlySyncResult $null
+            $sbNightlyHealth = & $sbNightly $sbNightlySyncResult ([pscustomobject]@{ Status = 'Healthy'; BazaAutoArchiveHandled = $true })
+            $sbNightlyFail = & $sbNightly $sbNightlySyncResult $null $true
+            $sbNightlySilent = & $sbNightly $sbNightlySyncResult $null $false $true
+            $sbNightlyComplete = & $sbNightly $sbRun1.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult $null
+            Test-BRAVOCondition -Condition (
+                @($sbNightlyOwn.Notifications).Count -eq 1 -and @($sbNightlyNoHealth.Notifications).Count -eq 1 -and
+                $sbNightlyOwn.Notifications[0].Message.Contains('BAZA_APP — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: 1') -and
+                $sbNightlyOwn.Notifications[0].Message.Contains('a.txt') -and
+                @($sbNightlyHealth.Notifications).Count -eq 0 -and @($sbNightlySilent.Notifications).Count -eq 0 -and
+                @($sbNightlyComplete.Notifications).Count -eq 0 -and @($sbNightlyComplete.Messages).Count -eq 0
+            ) -Name 'BazaSync/NightlyAutoArchiveNotifiesOnlyWhenHealthDidNot' `
+              -Failure "нічний прогін: одне сповіщення, лише коли Health не взяв подію; own=$(@($sbNightlyOwn.Notifications).Count) noHealth=$(@($sbNightlyNoHealth.Notifications).Count) health=$(@($sbNightlyHealth.Notifications).Count) silent=$(@($sbNightlySilent.Notifications).Count) complete=$(@($sbNightlyComplete.Notifications).Count)"
+            Test-BRAVOCondition -Condition (
+                @($sbNightlyFail.Messages | Where-Object { $_ -like 'INFO|Не вдалося відправити сповіщення*simulated webhook failure*' }).Count -eq 1 -and
+                @($sbNightlyFail.Messages | Where-Object { $_ -like 'WARNING|*' -or $_ -like 'ERROR|*' }).Count -eq 0
+            ) -Name 'BazaSync/NightlyAutoArchiveNotificationFailureKeepsExitCode' `
+              -Failure "збій сповіщення в нічному прогоні — INFO, інакше код 0 стає 10; Messages=$($sbNightlyFail.Messages -join ' / ')"
+            $sbMainText = [string]$sbFunctionAsts['Main'].Extent.Text
+            $sbHealthCallIndex = $sbMainText.IndexOf('$healthCheckResult = Invoke-BRAVOHealthCheck @healthParameters')
+            Test-BRAVOCondition -Condition (
+                $sbHealthCallIndex -ge 0 -and
+                $sbMainText.IndexOf('Send-BRAVOArchivePendingBazaAutoArchiveAlerts -HealthResult $healthCheckResult') -gt $sbHealthCallIndex -and
+                [regex]::IsMatch($sbArchiveText, '(?s)\n    Main\r?\n\} catch \{.*?Send-BRAVOArchivePendingBazaAutoArchiveAlerts\r?\n.*?\n\} finally \{')
+            ) -Name 'BazaSync/NightlyAutoArchiveAlertWiredAfterHealthAndInFatalCatch' `
+              -Failure 'Main має викликати Send-BRAVOArchivePendingBazaAutoArchiveAlerts після Health, а зовнішній catch — після збою прогону'
 
             # 22. Приховані/системні файли не передаються, але журнал їх називає
             #     рівнем INFO (WARNING змінив би код нічного прогону 0 на 10).

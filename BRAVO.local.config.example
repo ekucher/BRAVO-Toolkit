@@ -435,7 +435,8 @@
     # 'backupMonitoring.SFTP.BAZA.FullAuditEnabled' = $true
     # 'backupMonitoring.SFTP.BAZA.FullAuditEveryDays' = 7
     # Поріг авто-архівування append-only мутацій за цикл
-    # (0 = жорсткий блок будь-якої мутації; типово комплект = 25):
+    # (0 = жорсткий блок будь-якої мутації; типово комплект = 25). Про кожне
+    # авто-архівування надходить WARNING: окремо або у звіті Health:
     # 'backupMonitoring.SFTP.BAZA.AutoArchiveMutationThreshold' = 50
 
     # --- SMB-перевірки ---

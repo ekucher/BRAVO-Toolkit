@@ -18,6 +18,11 @@ Import-Module -Name $archiveRuntimeManifest -ErrorAction Stop
 # #480: ConvertTo-BRAVOSshHostKeyFingerprint — fail-closed валідація sftpHostKey перед WinSCP-сесією.
 $configurationSchemaManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Configuration\BRAVO.Configuration.Schema.psd1'
 Import-Module -Name $configurationSchemaManifest -ErrorAction Stop
+# Сповіщення про авто-архівування (Send-BRAVOBazaAutoArchiveNotification).
+$loggingManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Logging\BRAVO.Logging.psd1'
+Import-Module -Name $loggingManifest -ErrorAction Stop
+$notificationsManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Notifications\BRAVO.Notifications.psd1'
+Import-Module -Name $notificationsManifest -ErrorAction Stop
 
 $script:BazaStateSchemaVersion = 1
 
@@ -2052,6 +2057,154 @@ function Test-BRAVOBazaSyncStatusSuccess {
     return ($Status -in @('COMPLETE', 'MUTATION_AUTO_ARCHIVED'))
 }
 
+function Get-BRAVOBazaSyncResultDetail {
+    # Файли й кількість за категоріями циклу одним рядком: для журналу,
+    # помилки й сповіщення. Порожньо, коли сказати нічого.
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][object]$SyncResult)
+
+    $status = [string]$SyncResult.Status
+    # Статус показує лише одну категорію, а в циклі їх може бути кілька:
+    # текст двигуна (SyncResult.Error) не замінюється, решта категорій
+    # додається кількістю.
+    $detailParts = New-Object System.Collections.Generic.List[string]
+    $mutations = @($SyncResult.MutationViolations)
+    $archivedMutations = $SyncResult.AutoArchivedMutations
+    if ($mutations.Count -gt 0) {
+        $mutationPreview = @($mutations | Select-Object -First 3 | ForEach-Object { [string]$_.RelativePath }) -join ', '
+        $mutationText = "змінено вже підтверджені файли: $($mutations.Count) (напр.: $mutationPreview)"
+        if ($status -eq 'MUTATION_VIOLATION') { $mutationText += ' — перезапис заборонено MutationPolicy' }
+        $detailParts.Add($mutationText)
+    }
+    if ($null -ne $archivedMutations) {
+        $renamedCount = @($archivedMutations.RenamedRemote).Count
+        $absentCount = @($archivedMutations.RemoteAbsent).Count
+        if ($renamedCount -gt 0) { $detailParts.Add("попередні версії збережено на SFTP як *.replaced_<дата>: $renamedCount") }
+        if ($absentCount -gt 0) { $detailParts.Add("попередньої версії під цим іменем на SFTP уже немає: $absentCount") }
+        foreach ($renameFailure in @($archivedMutations.Failures)) {
+            $detailParts.Add("не вдалося перейменувати попередню версію на SFTP: $($renameFailure.RelativePath): $($renameFailure.Error)")
+        }
+        if ($status -eq 'MUTATION_AUTO_ARCHIVED') { $detailParts.Add('нові версії передасть наступний цикл') }
+    }
+    if (@($SyncResult.FailedFiles).Count -gt 0) {
+        $failedPreview = @(
+            @($SyncResult.FailedFiles) | Select-Object -First 3 | ForEach-Object { "$($_.RelativePath): $($_.Error)" }
+        ) -join '; '
+        $detailParts.Add("не передано файлів: $(@($SyncResult.FailedFiles).Count) (напр.: $failedPreview)")
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$SyncResult.Error)) { $detailParts.Add([string]$SyncResult.Error) }
+    if ($status -ne 'AUDIT_DRIFT' -and @($SyncResult.AuditDriftFiles).Count -gt 0) {
+        $detailParts.Add("також шляхи з розбіжністю Full Audit: $(@($SyncResult.AuditDriftFiles).Count)")
+    }
+    if ($status -ne 'REMOTE_CONFLICT' -and @($SyncResult.RemoteConflicts).Count -gt 0) {
+        $detailParts.Add("також конфлікти з файлами іншого розміру на SFTP: $(@($SyncResult.RemoteConflicts).Count)")
+    }
+    if ($status -ne 'INCOMPATIBLE_NAME' -and @($SyncResult.IncompatibleFiles).Count -gt 0) {
+        $detailParts.Add("також несумісні з SFTP імена: $(@($SyncResult.IncompatibleFiles).Count)")
+    }
+    return ($detailParts.ToArray() -join '; ')
+}
+
+function Get-BRAVOBazaAutoArchiveEvent {
+    # Подія «цикл заархівував змінені файли» або порожній вивід. #293: статус циклу
+    # може бути й іншим (REMOTE_CONFLICT, AUDIT_DRIFT, INCOMPATIBLE_NAME), тож
+    # головна ознака — RenamedRemote. Подія не повторюється щоцикла: якщо стан
+    # не записався, remote уже перейменовано й наступний цикл нічого не
+    # перейменовує; коли запис відновиться, можлива ще одна подія.
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$SyncResult,
+        [Parameter(Mandatory = $true)][string]$ComponentName,
+        [string]$Provider = 'discord'
+    )
+
+    if ($null -eq $SyncResult -or $null -eq $SyncResult.AutoArchivedMutations) { return }
+    if ($SyncResult.Status -ne 'MUTATION_AUTO_ARCHIVED' -and
+        @($SyncResult.AutoArchivedMutations.RenamedRemote).Count -eq 0) { return }
+
+    $archivedCount = @($SyncResult.AutoArchivedMutations.Accepted).Count
+    $detailText = Protect-BRAVOLogSecret -Text "$($SyncResult.Status): $(Get-BRAVOBazaSyncResultDetail -SyncResult $SyncResult)"
+    if ($Provider -eq 'discord') {
+        $detailText = $detailText -replace '([\\*_~|>`])', '\$1'
+    } else {
+        # Slack трактує <...> як посилання.
+        $detailText = $detailText.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+    }
+    return [pscustomobject]@{
+        ComponentName = $ComponentName
+        ArchivedCount = $archivedCount
+        SummaryText = "Автоматично заархівовано: $(Format-BRAVOUkrainianCount -Count $archivedCount -One 'файл' -Few 'файли' -Many 'файлів')."
+        DetailText = $detailText
+        ActionText = 'перевірити, чи зміна цих файлів легітимна.'
+    }
+}
+
+function Send-BRAVOBazaAutoArchiveNotification {
+    # Окреме WARNING-сповіщення про авто-архівування: єдина реалізація для
+    # Archive і Health. Повідомляє той запуск, який архівував, бо запис
+    # одразу прибирається зі стану і пізніший Health бачить уже COMPLETE.
+    # Не кидає винятків і нічого не журналює: рядок і рівень обирає викликач
+    # (WARNING у журналі змінює код завершення 0 на 10).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object]$ArchiveEvent,
+        [switch]$NoSlack,
+        [string]$NotificationMode,
+        [string]$Provider,
+        [string]$ProviderDisplayName,
+        [hashtable]$RoutingTable,
+        [hashtable]$CredentialTargets,
+        [int]$TimeoutSeconds = 30,
+        [string]$InstitutionName,
+        [string]$InstitutionCode,
+        [string]$Version,
+        [string]$BuildId,
+        [string]$LogPath
+    )
+
+    $componentName = [string]$ArchiveEvent.ComponentName
+    $result = [pscustomobject]@{ Sent = $false; Failed = $false; Message = '' }
+    if ($NoSlack -or $NotificationMode -eq 'none') {
+        $result.Message = "Сповіщення про авто-архівування $componentName вимкнено параметрами запуску або конфігурацією"
+        return $result
+    }
+    try {
+        $message = New-BRAVOOperatorNotificationMessage `
+            -Severity 'WARNING' `
+            -Operation "$componentName — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: $($ArchiveEvent.ArchivedCount)" `
+            -ActionText $ArchiveEvent.ActionText `
+            -InstitutionName $InstitutionName `
+            -InstitutionCode $InstitutionCode `
+            -HostInformation (Get-HostInformation) `
+            -ResultLines @($ArchiveEvent.SummaryText, $ArchiveEvent.DetailText) `
+            -Timestamp (Get-Date) `
+            -ProductName 'BRAVO Archive' `
+            -Version $Version `
+            -BuildId $(if ([string]::IsNullOrWhiteSpace($BuildId)) { 'невідома' } else { $BuildId }) `
+            -LogPath $LogPath `
+            -LogLabel 'Журнал'
+        $delivery = Send-BRAVONotification `
+            -Severity 'WARNING' `
+            -Message $message `
+            -Provider $Provider `
+            -NotificationMode $NotificationMode `
+            -RoutingTable $RoutingTable `
+            -CredentialTargets $CredentialTargets `
+            -TimeoutSeconds $TimeoutSeconds `
+            -PassThru
+        $result.Sent = [bool]$delivery.Sent
+        $result.Message = if ($result.Sent) {
+            "Сповіщення про авто-архівування $componentName відправлено у $ProviderDisplayName"
+        } else {
+            "Сповіщення про авто-архівування $componentName не відправлено: $($delivery.Reason)"
+        }
+    } catch {
+        $result.Failed = $true
+        $result.Message = "Не вдалося відправити сповіщення про авто-архівування ${componentName}: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)"
+    }
+    return $result
+}
+
 function Get-BRAVOBazaFastHealthResult {
     # Оцінює здоров'я ВИКЛЮЧНО з уже обчисленого SyncResult — жодного
     # нового SFTP-порівняння (ТЗ п.2, "SYNC -> VERIFY -> HEALTH RESULT").
@@ -2710,6 +2863,9 @@ Export-ModuleMember -Function @(
     'Update-BRAVOBazaSyncResultNewAfterCutoff',
     'Test-BRAVOBazaSyncResultFresh',
     'Test-BRAVOBazaSyncStatusSuccess',
+    'Get-BRAVOBazaSyncResultDetail',
+    'Get-BRAVOBazaAutoArchiveEvent',
+    'Send-BRAVOBazaAutoArchiveNotification',
     'Get-BRAVOBazaFastHealthResult',
     'Invoke-BRAVOBazaComponentSyncSession',
     'Get-BRAVOBazaMutationReport',
