@@ -4,6 +4,13 @@
 Автор: потік робіт E (issue-216-wave-e-acceptance), worktree
 `E:\GitHub\BRAVO-Toolkit-216-e-acceptance`, база `origin/developer` @ `3e9e172`.
 
+> **Уточнення 2026-12-22.** Матриця — знімок на `3e9e172`. PR #225
+> (Operations) злито в `developer` 2026-09-28, тож рядки «після merge
+> PR #225» більше не чекають на merge — вони лишаються `NOT RUN`. Твердження
+> нижче, що CI виконується на Ubuntu, неточне: self-test, матричний тест,
+> parser і PSScriptAnalyzer у `ci.yml` ідуть на `windows-latest`, на Ubuntu —
+> лише gitleaks. Реального хоста з BRAVO/LIMS CI все одно не замінює.
+
 ## Призначення й межі документа
 
 CI цього репозиторію виконується на Ubuntu-раннерах і **не покриває**

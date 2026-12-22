@@ -2,6 +2,7 @@
 
 ## Не випущено (developer)
 
+- **Docs: виправлено твердження, що розійшлися з кодом і релізами.** Дефолт `AutoArchiveMutationThreshold` (`25`), модель каналу релізу, стан перевірок і напрямів у ROADMAP, SECURITY, THREAT_MODEL, OPERATIONS і TODO_FEATURES; у CHANGELOG повернуто розділи `5.2.6` і `5.2.6-rc.1` зі `master`.
 - **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
 - **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
   site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не
@@ -4956,6 +4957,49 @@ VersionState + fixture-банери в `BRAVO_SELF_TEST.ps1`). Три нові s
 `RUNTIME_MANIFEST.json` перегенеровано для злитого дерева: 126 записів.
 
 ---
+## 5.2.6 — 2026-10-27
+
+Stable promotion від прийнятого `5.2.6-rc.1` (тег `v5.2.6-rc.1`, коміт-stamp `51c179c`, sourceCommit `bc6a2df`) —
+hotfix від stable `5.2.5` (RELEASE_POLICY §12) за рішенням власника D7. Промоція лише метаданих: функціональних
+runtime-змін відносно `5.2.6-rc.1` немає; `.ps1`/`.psm1`/`.psd1` не змінювались, `ModuleVersion` модулів уже
+дорівнює базовій версії `5.2.6`, `configSchemaVersion` і `stateSchemaVersion` не змінено.
+
+Зміст 5.2.6 відносно 5.2.5 — розділ `5.2.6-rc.1` нижче: знеособлення реальних ідентифікаторів майданчиків у
+документах, коментарях і fixture self-test, а також CI-guard їх повторного потрапляння. Поведінка комплекту не
+змінюється.
+
+### Результат acceptance `5.2.6-rc.1`
+
+Скорочений обсяг (T1, T2) за рішенням власника, бо runtime-код не змінювався. Тестовий хост (Windows Server 2022,
+Windows PowerShell 5.1, .NET release 528449), production не задіяно, кроки з правами адміністратора — вручну.
+
+| Перевірка | Результат |
+|---|---|
+| T1: `BRAVO_SETUP -ValidateOnly`, `BRAVO_DRY_RUN` (зокрема `-TestAccess`), `BRAVO_SELF_TEST` — на `5.2.5` і на rc.1 | PASS |
+| T2: оновлення `5.2.5` → rc.1 зі збереженням `BRAVO.config` і `BRAVO.local.config`; відкат на `5.2.5` блокується кодом `35`; свідомий відкат (`BRAVO_ALLOW_DOWNGRADE=1`) і повторне оновлення на rc.1 | PASS |
+| Assets `v5.2.6-rc.1`: SHA-256, provenance (`git archive` = zip), відсутність реальних ідентифікаторів (guard пакета) | PASS |
+
+### Межі доказу
+
+- T3–T5 для rc.1 не виконувались (обсяг за рішенням власника); runtime-код збігається з прийнятим `5.2.5`, для
+  якого T1–T5 пройдено.
+
+**Відомі проблеми (не виправлено в 5.2.6):** ті самі, що для `5.2.5` (див. розділ нижче), зокрема код `10` у
+Maintenance в режимі лише локальних копій — його відтворено й під час acceptance rc.1.
+
+## 5.2.6-rc.1 — 2026-10-27
+
+Hotfix від stable `5.2.5` (RELEASE_POLICY §12) за рішенням власника D7: лише знеособлення реальних ідентифікаторів
+майданчиків у пакеті. Функціональних runtime-змін немає: у `modules/*`, `BRAVO.config`, `BRAVO_CONFIG_LOADER.ps1`
+змінено лише коментарі; `ModuleVersion` модулів піднято до базової версії `5.2.6`; `configSchemaVersion` і
+`stateSchemaVersion` не змінено.
+
+- Документи пакета, коментарі коду, fixture і перевірки self-test: назви установ замінено на `SITE-A`…`SITE-F`,
+  імена хостів — на `HOST-11`…`HOST-15`, код ЄДРПОУ — на `00000000`, IP-адреси — на приватні та RFC 5737.
+- `ci/Test-BRAVOForbiddenPattern.ps1`: guard повторного потрапляння знеособлених значень (за SHA-256 токенів, зокрема
+  всередині складених токенів і в UTF-16-файлах); self-test `StaticAnalysis/SiteIdentifierGuard[*]`.
+- Опубліковані теги й Release `5.2.4`, `5.2.5` не змінювались.
+
 ## 5.2.5 — 2026-10-26
 
 Stable promotion від прийнятого `5.2.5-rc.8` (тег `v5.2.5-rc.8`, коміт-stamp `8aacaac`, sourceCommit `36541ea`) —

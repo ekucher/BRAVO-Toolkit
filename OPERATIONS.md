@@ -1392,7 +1392,7 @@ discovery baseline або в останньому COMPLETE manifest, а тепе
 ## Профілі реставрації: 24/7 vs сервер робочого часу
 
 Планова реставрація моделі (`Restore.Day`/`Restore.Time`, типово нд
-03:00) обмежена вікном `Restore.WindowStart–WindowEnd` (типово
+21:00; у 5.2.x — 03:00) обмежена вікном `Restore.WindowStart–WindowEnd` (типово
 21:00–03:00). Пропущений слот (сервер був вимкнений) підхоплюється
 за профілем `maintenanceSettings.Restore.BootRestoreMode`:
 

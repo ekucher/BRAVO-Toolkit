@@ -77,12 +77,16 @@ backlog-нотатки; канонічний поточний пріоритет
       `BRAVO.local.config.example` (інший формат/назва). PLANNED, якщо
       Config v2 обиратиме саме `.psd1`-подання.
 - [x] Deterministic deep merge реалізовано (`Merge-BRAVOConfiguration`).
-- [ ] Config v2 schema validation (unknown-key rejection, type
-      validation, `configSchemaVersion = 2`) — **не реалізовано**,
-      PLANNED (`configSchemaVersion` лишається `1`).
-- [ ] Config v2 як non-executing data-only формат для `BRAVO.config`
-      **не реалізовано** — сам `BRAVO.config` досі виконуваний
-      PowerShell-скрипт (крок B4 у #154).
+- [x] Config v2 schema validation — реалізовано: типи site-шару
+      перевіряються fail-closed (#154 B2, PR #183,
+      `modules/BRAVO.Configuration/BRAVO.Configuration.Schema.psm1`),
+      версійний контракт `configSchemaVersion` site-файлу — #154 B3,
+      PR #184. Невідомий кінцевий сегмент — попередження, а не відмова
+      (рішення D3). `VERSION.json.configSchemaVersion` лишається `1`.
+- [ ] Config v2 як non-executing data-only формат для `BRAVO.config` —
+      ціль змінено (Issue #216): 5.3 не читає `BRAVO.config` у
+      звичайному (AUTO) запуску, з пакета його прибрано (#154, B4-2).
+      Лишається виконання legacy-файла через явний `-ConfigPath` (#281).
 - [x] `BRAVO.local.config` читається non-executing AST-парсером
       (#154, B1): `ConvertFrom-BRAVOConfigurationDataFileText`
       (`modules/BRAVO.Configuration/BRAVO.Configuration.DataFile.psm1`)
@@ -108,11 +112,9 @@ backlog-нотатки; канонічний поточний пріоритет
       не існує; PLANNED як частина migration-етапу.
 - [ ] Міграція (dry-run/backup/rollback) — **не реалізована**;
       `BRAVO_CONFIG_MIGRATE.ps1` не існує. PLANNED.
-- [ ] Self-test для v2-схеми (unknown keys, type mismatch, array
-      replacement, nullable values, security downgrade) — P0 Foundation
-      self-test покриває security-downgrade-інваріант і merge-семантику
-      сьогоднішнього формату; v2-schema-специфічні кейси PLANNED разом
-      зі схемою.
+- [x] Self-test для v2-схеми — перевірки схеми й авторизації site-шару
+      (`selftest/BRAVO_SELF_TEST.Configuration.ps1`) разом із
+      регресійною матрицею 5.3-шляху (#154 B7, PR #317).
 - [x] `BRAVO_SETUP.ps1`, `BRAVO_ARCHIV.ps1`, `BRAVO_HEALTH.ps1`,
       `BRAVO_MAINTENANCE.ps1` і scheduler-контракт працюють через один
       canonical loader pipeline (`BRAVO_CONFIG_LOADER.ps1` +
@@ -236,7 +238,10 @@ Launcher і updater виконуються до runtime-перевірки ко�
 
 ## FEAT-003 — Віддалена телеметрія парку серверів через HTTPS/443
 
-**Статус:** planned  
+**Статус:** частково реалізовано як `modules/BRAVO.Operations` (PR #225);
+розбіжності з описом нижче (API-ключ замість HMAC, heartbeat без завдання
+Планувальника) — `ROADMAP.md`, розділ P2.2. Критерії нижче описують
+початковий план і заднім числом не переписані.  
 **Пріоритет:** high  
 **Залежності:** базові етапи не залежать від FEAT-001/FEAT-002; передавання `deploymentId`, config schema/fingerprint та versioned config metadata інтегрується після FEAT-001/FEAT-002.
 
