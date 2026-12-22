@@ -733,6 +733,16 @@ function Limit-BRAVONotificationPayload {
     return $limitedMessage
 }
 
+function Test-BRAVONotificationPayloadFits {
+    # Чи пройде повідомлення без скорочення: та сама межа й те саме
+    # маскування, що в ConvertTo-BRAVONotificationPayloadText.
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Message)
+
+    $safe = Protect-BRAVOEgressText -Text $Message -Channel 'notification/size-check'
+    return ([bool]$safe.Omitted -or ([string]$safe.Text).Length -le $script:BRAVONotificationSafePayloadLimit)
+}
+
 function ConvertTo-BRAVONotificationPayloadText {
     [CmdletBinding()]
     param(

@@ -2059,9 +2059,14 @@ function Test-BRAVOBazaSyncStatusSuccess {
 
 function Get-BRAVOBazaSyncResultDetail {
     # Файли й кількість за категоріями циклу одним рядком: для журналу,
-    # помилки й сповіщення. Порожньо, коли сказати нічого.
+    # помилки. Порожньо, коли сказати нічого. Для сповіщення — -AsLines і
+    # межа переліку невдалих перейменувань; повний перелік — у журналі.
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][object]$SyncResult)
+    param(
+        [Parameter(Mandatory = $true)][object]$SyncResult,
+        [int]$MaximumRenameFailures = [int]::MaxValue,
+        [switch]$AsLines
+    )
 
     $status = [string]$SyncResult.Status
     # Статус показує лише одну категорію, а в циклі їх може бути кілька:
@@ -2081,8 +2086,12 @@ function Get-BRAVOBazaSyncResultDetail {
         $absentCount = @($archivedMutations.RemoteAbsent).Count
         if ($renamedCount -gt 0) { $detailParts.Add("попередні версії збережено на SFTP як *.replaced_<дата>: $renamedCount") }
         if ($absentCount -gt 0) { $detailParts.Add("попередньої версії під цим іменем на SFTP уже немає: $absentCount") }
-        foreach ($renameFailure in @($archivedMutations.Failures)) {
+        $renameFailures = @($archivedMutations.Failures)
+        foreach ($renameFailure in @($renameFailures | Select-Object -First $MaximumRenameFailures)) {
             $detailParts.Add("не вдалося перейменувати попередню версію на SFTP: $($renameFailure.RelativePath): $($renameFailure.Error)")
+        }
+        if ($renameFailures.Count -gt $MaximumRenameFailures) {
+            $detailParts.Add("не вдалося перейменувати: ще $($renameFailures.Count - $MaximumRenameFailures), повний перелік у журналі")
         }
         if ($status -eq 'MUTATION_AUTO_ARCHIVED') { $detailParts.Add('нові версії передасть наступний цикл') }
     }
@@ -2102,6 +2111,7 @@ function Get-BRAVOBazaSyncResultDetail {
     if ($status -ne 'INCOMPATIBLE_NAME' -and @($SyncResult.IncompatibleFiles).Count -gt 0) {
         $detailParts.Add("також несумісні з SFTP імена: $(@($SyncResult.IncompatibleFiles).Count)")
     }
+    if ($AsLines) { return $detailParts.ToArray() }
     return ($detailParts.ToArray() -join '; ')
 }
 
@@ -2123,18 +2133,30 @@ function Get-BRAVOBazaAutoArchiveEvent {
         @($SyncResult.AutoArchivedMutations.RenamedRemote).Count -eq 0) { return }
 
     $archivedCount = @($SyncResult.AutoArchivedMutations.Accepted).Count
-    $detailText = Protect-BRAVOLogSecret -Text "$($SyncResult.Status): $(Get-BRAVOBazaSyncResultDetail -SyncResult $SyncResult)"
-    if ($Provider -eq 'discord') {
-        $detailText = $detailText -replace '([\\*_~|>`])', '\$1'
-    } else {
-        # Slack трактує <...> як посилання.
-        $detailText = $detailText.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
-    }
+    $failedCount = @($SyncResult.AutoArchivedMutations.Failures).Count
+    $summaryText = "Автоматично заархівовано: $(Format-BRAVOUkrainianCount -Count $archivedCount -One 'файл' -Few 'файли' -Many 'файлів')."
+    if ($failedCount -gt 0) { $summaryText += " Не вдалося: $failedCount." }
+    # Сповіщення скорочується по межі рядка (Limit-BRAVONotificationPayload),
+    # тому кожна подробиця — окремий рядок обмеженої довжини. Маскування —
+    # ДО обрізання: уламок секрету маскувальник уже не впізнав би.
+    $maximumDetailLength = 250
+    $detailLines = @(
+        foreach ($detailLine in @("Статус циклу: $($SyncResult.Status)") + @(Get-BRAVOBazaSyncResultDetail -SyncResult $SyncResult -MaximumRenameFailures 3 -AsLines)) {
+            $detailText = [string](Protect-BRAVOEgressText -Text ([string]$detailLine -replace '\s*[\r\n]+\s*', ' ') -Channel 'notification/baza-auto-archive').Text
+            if ($detailText.Length -gt $maximumDetailLength) { $detailText = $detailText.Substring(0, $maximumDetailLength) + '…' }
+            if ($Provider -eq 'discord') {
+                $detailText -replace '([\\*_~|>`])', '\$1'
+            } else {
+                # Slack трактує <...> як посилання.
+                $detailText.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+            }
+        }
+    )
     return [pscustomobject]@{
         ComponentName = $ComponentName
         ArchivedCount = $archivedCount
-        SummaryText = "Автоматично заархівовано: $(Format-BRAVOUkrainianCount -Count $archivedCount -One 'файл' -Few 'файли' -Many 'файлів')."
-        DetailText = $detailText
+        SummaryText = $summaryText
+        DetailLines = $detailLines
         ActionText = 'перевірити, чи зміна цих файлів легітимна.'
     }
 }
@@ -2176,7 +2198,7 @@ function Send-BRAVOBazaAutoArchiveNotification {
             -InstitutionName $InstitutionName `
             -InstitutionCode $InstitutionCode `
             -HostInformation (Get-HostInformation) `
-            -ResultLines @($ArchiveEvent.SummaryText, $ArchiveEvent.DetailText) `
+            -ResultLines (@($ArchiveEvent.SummaryText) + @($ArchiveEvent.DetailLines)) `
             -Timestamp (Get-Date) `
             -ProductName 'BRAVO Archive' `
             -Version $Version `

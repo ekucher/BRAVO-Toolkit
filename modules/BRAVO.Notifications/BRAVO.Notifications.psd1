@@ -19,6 +19,7 @@
         'Resolve-BRAVONotificationEndpoint',
         'Format-BRAVONotificationListSummary',
         'Limit-BRAVONotificationPayload',
+        'Test-BRAVONotificationPayloadFits',
         'ConvertTo-BRAVONotificationPayloadText',
         'Send-BRAVONotificationChunks',
         'Send-BRAVONotification'

@@ -13,7 +13,10 @@
   (звіт стає «СПРАВНО, Є ПОПЕРЕДЖЕННЯ» і йде маршрутом `WARNING`); якщо жоден із них не йде, Health надсилає одне
   окреме `WARNING`, а коли Health вимкнено чи відкладено — `BRAVO_ARCHIV`. Коди завершення, статуси й стан Health не
   змінено, зокрема коли сповіщення не доставлено. Текст події й надсилання має одна реалізація в `BRAVO.BazaSync`;
-  нових ключів конфігурації немає. Self-test: `Health/BazaAutoArchiveNotifiedOnce[*]`,
+  нових ключів конфігурації немає. Подія не витісняє з алерту опису інших проблем: якщо вона не вміщується в межу
+  довжини, її надіслано окремо; невдалих перейменувань у сповіщенні названо до трьох, усі — у журналі. Збій Health
+  після власної синхронізації BAZA події не губить. Self-test: `Health/BazaAutoArchiveNotifiedOnce[*]`,
+  `Health/BazaAutoArchiveNeverDisplacesProblemsAtLimit[*]`, `BazaSync/AutoArchive*`,
   `Health/BazaAutoArchiveShownInSuccessReport`, `BazaSync/NightlyAutoArchive*`.
 - **Fix: Archive: рядок помилки BAZA губив причини.** Для `MUTATION_VIOLATION` текст двигуна (зокрема «не вдалося
   зберегти стан») і причина невдалого перейменування замінювались загальною фразою. Тепер вони лишаються, а інші

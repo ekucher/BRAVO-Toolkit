@@ -2737,7 +2737,7 @@
                     param($Text, $KnownSecret, $SecretSet, $Channel)
                     return [pscustomobject]@{ Text = [string]$Text; Masked = $false; Omitted = $false; Reason = ''; Length = ([string]$Text).Length }
                 }
-                function Get-HostInformation { return [pscustomobject]@{ Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
+                function Get-HostInformation { return [pscustomobject]@{ MachineName = 'HOST'; Hostname = 'HOST'; LocalIPAddresses = @('192.0.2.1'); LocalIP = '192.0.2.1'; PublicIP = $null } }
                 # Маршрут, формат і розбиття — справжні з BRAVO.Notifications;
                 # замінено лише Credential Manager і сам webhook-запит.
                 function Get-BRAVOCredentialSecret { param([string]$Target) return "fake-webhook:$Target" }
@@ -3180,6 +3180,54 @@
                 @($sbNightlyFail.Messages | Where-Object { $_ -like 'WARNING|*' -or $_ -like 'ERROR|*' }).Count -eq 0
             ) -Name 'BazaSync/NightlyAutoArchiveNotificationFailureKeepsExitCode' `
               -Failure "збій сповіщення в нічному прогоні — INFO, інакше код 0 стає 10; Messages=$($sbNightlyFail.Messages -join ' / ')"
+            # Межа довжини окремого сповіщення: справжні побудова й скорочення.
+            # Маршрутизація — зі старої конфігурації без NotificationRouting:
+            # значення бере справжній вираз BRAVO.Configuration.Derivation.
+            $sbDerivationAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.Derivation.psm1'), [ref]$null, [ref]$null)
+            $sbRoutingAst = $sbDerivationAst.Find({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$global:backupMonitoring.NotificationRouting' }, $true)
+            $sbLegacyRouting = & ([scriptblock]::Create("param(`$bravoSettings) Set-StrictMode -Version Latest; $($sbRoutingAst.Right.Extent.Text)")) @{ InstitutionName = 'SITE' }
+            $sbLimitNames = { param($Prefix, $Count) for ($i = 1; $i -le $Count; $i++) { "$Prefix$i-" + ('n' * 230) + '.pdf' } }
+            $sbLimitArchived = @(& $sbLimitNames 'ok' 18); $sbLimitFailed = @(& $sbLimitNames 'bad' 7)
+            $sbLimitResult = [pscustomobject]@{
+                Status = 'MUTATION_VIOLATION'; Error = 'помилка двигуна'
+                MutationViolations = @(($sbLimitArchived + $sbLimitFailed) | ForEach-Object { [pscustomobject]@{ RelativePath = $_ } })
+                AutoArchivedMutations = [pscustomobject]@{ Accepted = $sbLimitArchived; RenamedRemote = $sbLimitArchived; RemoteAbsent = @(); Failures = @($sbLimitFailed | ForEach-Object { [pscustomobject]@{ RelativePath = $_; Error = 'Permission denied' } }) }
+                FailedFiles = @(); AuditDriftFiles = @(); RemoteConflicts = @(); IncompatibleFiles = @()
+            }
+            $sbLimit = & $sbModule {
+                param($Result, $Routing)
+                Set-StrictMode -Version Latest
+                $backupMonitoring = @{ InstitutionName = 'SITE'; InstitutionCode = '000'; NotificationRouting = $Routing; NotificationCredentialTargets = @{} }
+                $sbHadVersion = Test-Path -LiteralPath 'Variable:global:ScriptVersion'
+                if (-not $sbHadVersion) { $global:ScriptVersion = 'self-test' }
+                $script:Messages.Clear(); $script:Notifications.Clear()
+                Send-BAZAAutoArchiveAlert -SyncResult $Result -ComponentName 'BAZA_APP' 3>$null
+                if (-not $sbHadVersion) { Remove-Variable -Name ScriptVersion -Scope Global }
+                [pscustomobject]@{
+                    Notifications = $script:Notifications.ToArray(); Messages = $script:Messages.ToArray()
+                    DetailLines = @((Get-BRAVOBazaAutoArchiveEvent -SyncResult $Result -ComponentName 'BAZA_APP').DetailLines)
+                    LogDetail = Get-BRAVOBazaSyncResultDetail -SyncResult $Result
+                }
+            } $sbLimitResult $sbLegacyRouting
+            $sbLimitText = [string]@($sbLimit.Notifications | ForEach-Object { $_.Message })[0]
+            Test-BRAVOCondition -Condition (
+                @($sbLimit.Notifications).Count -eq 1 -and
+                $sbLimitText.Contains('BAZA_APP — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: 18') -and $sbLimitText.Contains('Автоматично заархівовано: 18 файлів. Не вдалося: 7.') -and
+                $sbLimitText.Contains('змінено вже підтверджені файли: 25') -and $sbLimitText.Contains('bad1-') -and $sbLimitText.Contains('BRAVO_ARCHIV.log')
+            ) -Name 'BazaSync/AutoArchiveAlertKeepsSummaryAndDetailsAtLimit' `
+              -Failure "окреме сповіщення на межі довжини має зберегти підсумок, перші подробиці й журнал: $sbLimitText"
+            Test-BRAVOCondition -Condition (
+                @($sbLimit.DetailLines | Where-Object { $_ -like '*bad*' -and $_ -like 'не вдалося перейменувати попередню*' }).Count -eq 3 -and
+                @($sbLimit.DetailLines | Where-Object { $_ -like '*ще 4, повний перелік у журналі' }).Count -eq 1 -and
+                @($sbLimit.DetailLines | Where-Object { $_.Length -gt 300 }).Count -eq 0 -and
+                @($sbLimitFailed | Where-Object { -not $sbLimit.LogDetail.Contains($_) }).Count -eq 0
+            ) -Name 'BazaSync/AutoArchiveFailureListLimitedInAlertFullInLog' `
+              -Failure "сповіщення: 3 невдалі перейменування і «ще 4»; журнал — усі 7; lines=$($sbLimit.DetailLines -join ' / ')"
+            Test-BRAVOCondition -Condition (
+                [string]$sbLegacyRouting.WARNING -eq 'alerts' -and @($sbLimit.Notifications).Count -eq 1 -and
+                $sbLimit.Notifications[0].WebhookUrl -eq 'fake-webhook:BRAVO_DISCORD_ALERTS_URL'
+            ) -Name 'BazaSync/AutoArchiveAlertWorksWithoutNotificationRoutingKeyUnderStrictMode' `
+              -Failure "стара конфігурація без NotificationRouting під StrictMode: сповіщення має піти в alerts; Messages=$($sbLimit.Messages -join ' / ') Url=$(@($sbLimit.Notifications | ForEach-Object { $_.WebhookUrl }) -join ',')"
             $sbMainText = [string]$sbFunctionAsts['Main'].Extent.Text
             $sbHealthCallIndex = $sbMainText.IndexOf('$healthCheckResult = Invoke-BRAVOHealthCheck @healthParameters')
             Test-BRAVOCondition -Condition (
