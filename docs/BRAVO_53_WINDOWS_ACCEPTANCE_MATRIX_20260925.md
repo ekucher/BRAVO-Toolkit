@@ -6,9 +6,12 @@
 
 ## Призначення й межі документа
 
-CI цього репозиторію виконує self-test лише на `windows-latest` (одна ОС —
-Windows Server 2025, інші версії Windows не перевіряються) і **не покриває**
-системну поведінку реального хоста: VSS/`diskshadow.exe`, Task Scheduler,
+Автоматичний CI цього репозиторію виконує self-test лише на `windows-latest`
+(одна ОС — Windows Server 2025, інші версії Windows не перевіряються).
+Окремо є ручний `.github/workflows/host-11-selftest.yml`: повний self-test на
+self-hosted раннері `HOST-11`, який запускає лише власник через
+`workflow_dispatch`; він доповнює CI, а не замінює його. Жоден із цих прогонів
+**не покриває** системну поведінку реального хоста: VSS/`diskshadow.exe`, Task Scheduler,
 Credential Manager, service lifecycle, boot-послідовність. Цей документ —
 виконувана матриця real-server acceptance для 5.3 (Config V2 cutover,
 issue #216) і для нової фічі BSYSTEM Operations (PR #225,
@@ -22,16 +25,16 @@ issue #216) і для нової фічі BSYSTEM Operations (PR #225,
 
 ## Джерело істини щодо support tiers
 
-Задокументовано в `README.md` (розділ «Підтримувані версії Windows»,
-рядки 60-94) і реалізовано канонічно в
+Задокументовано в `README.md` (розділ «Підтримувані версії Windows») і реалізовано канонічно в
 `modules\BRAVO.Compatibility\BRAVO.Compatibility.psm1`
-(`Get-BRAVOOSSupportTier`, підтверджено читанням коду, рядки 671-696):
+(`Get-BRAVOOSSupportTier`, підтверджено читанням коду). Підсумковий tier —
+нижчий із двох: рівня ОС (`$osTier`) і рівня PowerShell (`$psTier`).
 
 | Tier | Системи | Джерело |
 |---|---|---|
-| **Supported** | Windows Server 2019+ (build ≥ 17763), Windows 10/11 (клієнтські, будь-який build), PowerShell 5.1 | README.md:64, BRAVO.Compatibility.psm1:676-681 |
-| **Legacy best-effort** | Windows Server 2012 R2 (6.3), Windows Server 2016 і ранішні білди гілки 10.0 на Server (build < 17763) — без гарантій, лише попередження | README.md:65, BRAVO.Compatibility.psm1:674-679 |
-| **Unsupported** | Windows 7, Windows Server 2008 R2, PowerShell 3.0 — production-запуск блокується (exit `30`), потребує `BRAVO_ALLOW_UNSUPPORTED_OS=1` для свідомого обходу | README.md:66, BRAVO.Compatibility.psm1:672-673, 702-710 |
+| **Supported** | Windows Server 2019+ (build ≥ 17763), Windows 10/11 (клієнтські, будь-який build); PowerShell 5.1 | README.md, таблиця рівнів; `$osTier`, `$psTier` |
+| **Legacy best-effort** | Windows Server 2012 (6.2), Windows Server 2012 R2 (6.3), Windows 8/8.1 (6.2/6.3), Windows Server 2016 і раніші білди гілки 10.0 на Server (build < 17763); PowerShell 4.0 — без гарантій, лише попередження | README.md, таблиця рівнів; `$osTier`, `$psTier` |
+| **Unsupported** | Windows 7, Windows Server 2008 R2 і старіші; PowerShell 3.x і старіше, PowerShell 5.0 (потрібен WMF 5.1) — production-запуск блокується (exit `30`), потребує `BRAVO_ALLOW_UNSUPPORTED_OS=1` для свідомого обходу | README.md, таблиця рівнів; `$osTier`, `$psTier` |
 
 Важливо: код визначає tier **не по конкретному номеру білда Windows
 10/11**, а по тому, `ProductType` (сервер/клієнт). Будь-яка клієнтська
@@ -39,8 +42,8 @@ Windows 10/11 — завжди `Supported`, незалежно від білда
 з відомим застереженням README про `diskshadow.exe` (окрема, незалежна
 від tier проблема — стосується лише багатотомних джерел архіву).
 
-Уточнення: код відносить до `LegacyBestEffort` також Windows Server 2012
-(6.2), Windows 8/8.1 і PowerShell 4.0, а до `Unsupported` — PowerShell 5.0.
+Первісна редакція таблиці не називала Windows Server 2012, Windows 8/8.1,
+PowerShell 4.0 і PowerShell 5.0, хоча код їх класифікує. Таблицю вище,
 README.md і SECURITY.md приведено у відповідність до цієї класифікації.
 
 ## Що реально доступно в цьому середовищі
