@@ -26746,6 +26746,69 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
             ) `
             -Name "SizeSanity/NoHistoryIsNotTreatedAsAnomaly" `
             -Failure "перший backup компонента (без історії валідних архівів) не повинен вважатися аномалією"
+
+        # #573: швидкий шлях без хешування не сміє змінювати рішення.
+        & {
+            $tailRoot = Join-Path $sizeSanityTestRoot 'wrong-hash-tail'
+            [void][IO.Directory]::CreateDirectory($tailRoot)
+            foreach ($i in 1..2) {
+                $path = New-BRAVOSizeSanityFixtureArchive -Directory $tailRoot -Name "SMALL_$i.mdz" -Bytes 2000 -LastWriteTime (Get-Date).AddDays(-$i)
+                [IO.File]::WriteAllText("$path.sha512", ('A' * 128) + " *SMALL_$i.mdz")
+            }
+            foreach ($i in 3..4) {
+                [void](New-BRAVOSizeSanityFixtureArchive -Directory $tailRoot -Name "LARGE_$i.mdz" -Bytes 100000 -LastWriteTime (Get-Date).AddDays(-$i))
+            }
+            $tailResult = Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 20000 -HistoryDirectory $tailRoot `
+                -ArchiveFilter '*.mdz' -HashFileExtension '.sha512' -HistoryCount 2 -MinimumBytes 1024 -MaxSizeDropPercent 50
+            Test-BRAVOCondition `
+                -Condition ([bool]$tailResult.IsAnomaly -and $tailResult.MedianHistoricalBytes -eq 100000) `
+                -Name 'SizeSanity/OlderValidLargeArchivesBehindWrongHashTailStillFlagAnomaly' `
+                -Failure "останні N малих архівів з неправильним хешем не повинні приховувати падіння відносно старших великих валідних; anomaly=$($tailResult.IsAnomaly), median=$($tailResult.MedianHistoricalBytes)"
+
+            $bigRoot = Join-Path $sizeSanityTestRoot 'wrong-hash-largest'
+            [void][IO.Directory]::CreateDirectory($bigRoot)
+            [void](New-BRAVOSizeSanityFixtureArchive -Directory $bigRoot -Name 'VALID.mdz' -Bytes 10000 -LastWriteTime (Get-Date).AddDays(-2))
+            $bigPath = New-BRAVOSizeSanityFixtureArchive -Directory $bigRoot -Name 'BIG.mdz' -Bytes 100000 -LastWriteTime (Get-Date).AddDays(-1)
+            [IO.File]::WriteAllText("$bigPath.sha512", ('A' * 128) + ' *BIG.mdz')
+            $bigResult = Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 9000 -HistoryDirectory $bigRoot `
+                -ArchiveFilter '*.mdz' -HashFileExtension '.sha512' -HistoryCount 5 -MinimumBytes 1024 -MaxSizeDropPercent 50
+            Test-BRAVOCondition `
+                -Condition (
+                    -not [bool]$bigResult.IsAnomaly -and
+                    $bigResult.HistorySampleCount -eq 1 -and
+                    $bigResult.MedianHistoricalBytes -eq 10000
+                ) `
+                -Name 'SizeSanity/WrongHashLargestArchiveDoesNotChangeDecision' `
+                -Failure "найбільший архів з коректним форматом sidecar, але неправильним хешем, не повинен входити в медіану; anomaly=$($bigResult.IsAnomaly), samples=$($bigResult.HistorySampleCount), median=$($bigResult.MedianHistoricalBytes)"
+
+            # Лічильник хешувань живе в окремому екземплярі модуля, який
+            # нижче вивантажується разом із підміною.
+            $hashSpyModule = Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -Force -PassThru -ErrorAction Stop
+            try {
+                $hashCalls = & $hashSpyModule {
+                    param($Directory)
+                    $script:sizeSanityHashCalls = 0
+                    function script:Get-BRAVOFileHash {
+                        param([string]$Path, [string]$Algorithm = 'SHA512')
+                        $script:sizeSanityHashCalls++
+                        BRAVO.Compatibility\Get-BRAVOFileHash -Path $Path -Algorithm $Algorithm
+                    }
+                    $common = @{ HistoryDirectory = $Directory; ArchiveFilter = '*.mdz'; HashFileExtension = '.sha512' }
+                    [void](Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 95000 @common)
+                    $normal = $script:sizeSanityHashCalls
+                    [void](Test-BRAVOBackupSizeAnomaly -NewArchiveBytes 20000 @common)
+                    [pscustomobject]@{ Normal = $normal; Dropped = $script:sizeSanityHashCalls - $normal }
+                } $sizeSanityTestRoot
+                # Dropped > 0 — контроль, що лічильник справді під'єднано.
+                Test-BRAVOCondition `
+                    -Condition ($hashCalls.Normal -eq 0 -and $hashCalls.Dropped -gt 0) `
+                    -Name 'SizeSanity/NormalSizeArchiveDoesNotHashHistory' `
+                    -Failure "новий архів звичайного розміру не повинен хешувати історію; викликів: звичайний=$($hashCalls.Normal), замалий=$($hashCalls.Dropped)"
+            } finally {
+                Remove-Module -Name 'BRAVO.ArchiveHelpers' -Force -ErrorAction SilentlyContinue
+                Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -Force -ErrorAction Stop
+            }
+        }
     } finally {
         if (Test-Path -LiteralPath $sizeSanityTestRoot) {
             Remove-Item -LiteralPath $sizeSanityTestRoot -Recurse -Force -ErrorAction SilentlyContinue
