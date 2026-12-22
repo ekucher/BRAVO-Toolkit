@@ -645,12 +645,7 @@ function Get-BRAVODeployLegacyConfigDecision {
                 'нові дефолти 5.3 для: ' + ($factory.ToArray() -join ', ') +
                 '. Якщо старе значення потрібне, перенесіть його в BRAVO.local.config.'
         }
-        if ($unknown.Count -gt 0) {
-            $severity = 'Warning'
-            $message += $(if ($message.EndsWith('.')) { ' ' } else { '. ' }) +
-                'У BRAVO.config змінено ключі, яких 5.3 не читає: ' + ($unknown.ToArray() -join ', ') +
-                '. Переносити їх марно; перевірте, чи не потрібне інше налаштування.'
-        }
+        if ($unknown.Count -gt 0) { $severity = 'Warning' }
     } elseif ($overrideUsed) {
         $severity = 'Warning'
         $message = 'BRAVO.config НЕ ПЕРЕНЕСЕНО, ОНОВЛЕННЯ ТРИВАЄ ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults). ' +
@@ -679,6 +674,11 @@ function Get-BRAVODeployLegacyConfigDecision {
             $(if ([string]::IsNullOrWhiteSpace($DeltaError)) { '' } else { ' (' + $DeltaError + ')' }) +
             '. Runtime не змінено. Без порівняння оновлення могло б мовчки перевести сервер на дефолти. ' +
             'Свідомо продовжити без нього можна з -AcceptConfigDefaults.'
+    }
+    if ($unknown.Count -gt 0) {
+        $message += $(if ($message.EndsWith('.')) { ' ' } else { '. ' }) +
+            'У BRAVO.config змінено ключі, яких 5.3 не читає: ' + ($unknown.ToArray() -join ', ') +
+            '. Переносити їх марно; перевірте, чи не потрібне інше налаштування.'
     }
 
     return [pscustomobject]@{

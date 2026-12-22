@@ -4841,7 +4841,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
                 (@($legacyMixed.DeniedPaths) -join ',') -eq 'archiveParams,schedulerSettings.RunAsUser' -and
                 (@($legacyMixed.RejectedPaths) -join ',') -eq 'backupConsistency.Mode' -and
                 (@($legacyMixed.UnknownPaths) -join ',') -eq 'maintenanceSettings.General.ObjectName' -and
-                $legacyMixed.Message.Contains('НЕ переносьте') -and $legacyMixed.Message.Contains('configSchemaVersion = 2') -and
+                $legacyMixed.Message.Contains('НЕ переносьте') -and $legacyMixed.Message.Contains('maintenanceSettings.General.ObjectName') -and $legacyMixed.Message.Contains('configSchemaVersion = 2') -and
                 -not $legacyMixed.Message.Contains('HIDDEN-VALUE')
             ) `
             -Name "Deploy/LegacyConfigForbiddenKeysAreNamedSeparately" `
