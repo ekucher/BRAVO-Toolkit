@@ -491,6 +491,11 @@ function Get-BRAVODirectories {
 }
 
 function Get-BRAVOFileHash {
+    # #498: власне хешування через FileStream з буфером 1 MiB замість
+    # Get-FileHash (читає по 4 KB). Контракт той самий: -LiteralPath,
+    # відсутній шлях кидає виняток, каталог мовчки дає нічого (як Get-FileHash),
+    # фабрика хешера в тому ж порядку, що й Get-FileHash, для сумісності з FIPS
+    # (${Algorithm}CryptoServiceProvider, а не SHA512Managed).
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)][string]$Path,
@@ -498,29 +503,49 @@ function Get-BRAVOFileHash {
         [string]$Algorithm = "SHA512"
     )
 
-    if (Test-BRAVOCommandAvailable -Name "Get-FileHash") {
-        return Get-FileHash -LiteralPath $Path -Algorithm $Algorithm -ErrorAction Stop
-    }
-
+    $bufferSize = 1048576  # #498: 1 MiB, а не 4 MiB (LOH, 32-бітні хости)
     $stream = $null
     $hasher = $null
     try {
-        $stream = [System.IO.File]::Open(
-            $Path,
-            [System.IO.FileMode]::Open,
-            [System.IO.FileAccess]::Read,
-            [System.IO.FileShare]::Read
-        )
-        $hasher = [System.Security.Cryptography.HashAlgorithm]::Create($Algorithm)
+        $resolved = @(Resolve-Path -LiteralPath $Path -ErrorAction Stop | ForEach-Object { $_.ProviderPath })
+        if ($resolved.Count -ne 1) {
+            throw "Шлях має вказувати рівно на один елемент: $Path"
+        }
+        $p = $resolved[0]
+        if (Test-Path -LiteralPath $p -PathType Container) {
+            return
+        }
+
+        $hasherType = "System.Security.Cryptography.${Algorithm}CryptoServiceProvider" -as [Type]
+        if ($null -ne $hasherType) {
+            $hasher = New-Object -TypeName $hasherType.FullName
+        } else {
+            $algorithmType = "System.Security.Cryptography.$Algorithm" -as [Type]
+            if ($null -ne $algorithmType) {
+                $hasher = $algorithmType::Create()
+            }
+        }
         if ($null -eq $hasher) {
             throw "Алгоритм хешування не підтримується: $Algorithm"
         }
+        $stream = New-Object -TypeName System.IO.FileStream -ArgumentList @(
+            $p,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read,
+            [int]$bufferSize,
+            [System.IO.FileOptions]::SequentialScan
+        ) -ErrorAction Stop
         $hashBytes = $hasher.ComputeHash($stream)
         return New-Object PSObject -Property @{
             Algorithm = $Algorithm
             Hash = ([System.BitConverter]::ToString($hashBytes)).Replace("-", "")
-            Path = (Resolve-Path -LiteralPath $Path).Path
+            Path = $p
         }
+    } catch {
+        # Помилка конструктора (statement-terminating) без зовнішнього try інакше
+        # дала б мовчазний $null; перекидаємо як завершальний виняток.
+        throw
     } finally {
         if ($null -ne $hasher) {
             $hasher.Dispose()
@@ -2763,6 +2788,96 @@ function Get-BRAVOTaskStateName {
         4 { return "RUNNING" }
         default { return [string]$State }
     }
+}
+
+# --- Виключення з архівації й SFTP-синхронізації (#561) ---
+#
+# Шаблони вже перевірено валідатором ExclusionPatternList (лише ім'я або
+# відносний шаблон із * і ?). Семантика збігу та сама, що в 7-Zip -xr@:
+# шаблон без роздільника — ім'я файла чи каталогу на будь-якому рівні;
+# шаблон із роздільником — відносний шлях, що закінчується на будь-якому рівні.
+# Збіглий каталог виключається цілком (усередину не заходимо).
+
+function Test-BRAVOExclusionMatch {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory = $true)][string]$RelativePath,
+        [AllowEmptyCollection()][string[]]$Patterns
+    )
+    $normalized = $RelativePath.Replace('/', '\').Trim('\')
+    $name = @($normalized -split '\\')[-1]
+    foreach ($pattern in @($Patterns)) {
+        if ([string]::IsNullOrEmpty($pattern)) { continue }
+        $normalizedPattern = $pattern.Replace('/', '\')
+        if ($normalizedPattern.IndexOf('\') -lt 0) {
+            if ($name -like $normalizedPattern) { return $true }
+        } elseif ($normalized -like $normalizedPattern -or $normalized -like ('*\' + $normalizedPattern)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-BRAVOExclusionMatchCount {
+    # Скільки файлів і каталогів джерела підпадає під виключення — для журналу.
+    # Обхід через .NET, reparse-каталоги не проходяться; недоступний каталог
+    # не зупиняє підрахунок (рахується окремо).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [AllowEmptyCollection()][string[]]$Patterns
+    )
+    $rootPath = $Path.TrimEnd('*').TrimEnd('\')
+    $result = [pscustomobject]@{ Files = 0; Directories = 0; Inaccessible = 0 }
+    if (@($Patterns).Count -eq 0 -or -not [System.IO.Directory]::Exists($rootPath)) { return $result }
+    $pending = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
+    $pending.Push((New-Object System.IO.DirectoryInfo($rootPath)))
+    while ($pending.Count -gt 0) {
+        $directory = $pending.Pop()
+        try {
+            $entries = $directory.GetFileSystemInfos()
+        } catch {
+            $result.Inaccessible++
+            continue
+        }
+        foreach ($entry in $entries) {
+            $relative = $entry.FullName.Substring($rootPath.Length).TrimStart('\')
+            $isDirectory = (($entry.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0)
+            if (Test-BRAVOExclusionMatch -RelativePath $relative -Patterns $Patterns) {
+                if ($isDirectory) { $result.Directories++ } else { $result.Files++ }
+                continue
+            }
+            if ($isDirectory -and ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $pending.Push([System.IO.DirectoryInfo]$entry)
+            }
+        }
+    }
+    return $result
+}
+
+function ConvertTo-BRAVOWinSCPExclusionMask {
+    # Маска виключень WinSCP для synchronize / CompareDirectories / PutFiles:
+    # '|' + умови через ';'. Для кожного шаблону — і файл ('p'), і каталог
+    # ('p/'). Лише імена: маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом і
+    # не прив'язується до кореня синхронізації (EXCL-02), тож шаблон із
+    # роздільником — виняток (fail closed), а не '*/p'.
+    # Порожній список — $null (маска не задається, поведінка не змінюється).
+    # Метасимволи масок (| ; , < > [ ] : =) і лапки валідатор уже відхилив.
+    [CmdletBinding()]
+    param([AllowEmptyCollection()][string[]]$Patterns)
+    $conditions = New-Object System.Collections.Generic.List[string]
+    foreach ($pattern in @($Patterns)) {
+        if ([string]::IsNullOrEmpty($pattern)) { continue }
+        if ($pattern.IndexOf('\') -ge 0 -or $pattern.IndexOf('/') -ge 0) {
+            throw 'Шаблон виключення зі шляхом не можна передати в маску WinSCP (вона не прив''язується до кореня синхронізації); використовуйте лише імена.'
+        }
+        $maskPattern = $pattern
+        $conditions.Add($maskPattern)
+        $conditions.Add($maskPattern + '/')
+    }
+    if ($conditions.Count -eq 0) { return $null }
+    return ('|' + ($conditions.ToArray() -join ';'))
 }
 
 # --- Windows Cloud Files (On-demand sync) у джерелах бекапу (#560, фаза 1) ---
