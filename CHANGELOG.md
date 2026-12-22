@@ -12,6 +12,197 @@
   «Generated with/by» AI-інструментів, посилання на сесії й чати та службову адресу AI-провайдера. Історія до
   гейту виключена фіксованою базовою лінією; невизначений діапазон чи відсутня базова лінія — помилка (fail
   closed). Self-test `Governance/CommitAttribution.*`, `Governance/NoAgentFilesInTree.EarlyCiStep*`.
+- **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
+- **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
+  site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не
+  змінюється): `componentSettings.Archive.Exclusions.MODEL` / `.BLOG` / `.BRAVOEXCH` і
+  `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW`. Елемент — лише ім'я або відносний шаблон із `*`
+  і `?`; відхиляються абсолютні шляхи, `..`, порожні сегменти, кінцевий роздільник, керівні символи, пробіли на краях,
+  лапки й `` ` ``, `| ; , < > [ ] : = %`, префікси `-`, `@`, `!` (для `@eaDir` — `?eaDir`) і сегменти на `.*` (`*.*`,
+  `name.*`: WinSCP і 7-Zip трактують їх як «будь-який файл», зокрема без розширення — пишіть `*` або `name*`); повідомлення не повторює
+  значення. Ті самі правила повторно перевіряються в runtime (`Test-BRAVOExclusionPattern`) перед передачею в
+  інструмент — fail closed. 7-Zip отримує виключення лише через list-файл (`-scsUTF-8 "-xr@<файл>"`, UTF-8 без BOM,
+  поруч із тимчасовим архівом у `.work`, прибирається після 7-Zip): шаблон без роздільника — ім'я файла чи каталогу на
+  будь-якому рівні. Порожній список — рядок аргументів 7-Zip байт-у-байт попередній. Журнал показує застосовані
+  виключення й кількість збігів у джерелі (файли/каталоги). SFTP-синхронізація BAZA: legacy `synchronize` отримує
+  окремий токен `-filemask="|..."`, лише коли список непорожній (`sftpSynchronizationOptions` не змінюється);
+  `CompareDirectories` до/після й у Health — `TransferOptions.FileMask`; incremental-режим фільтрує виключене на рівні
+  знімка, плану й повного аудиту (не завантажується, не видаляється, не рахується «несинхронізованим» чи «новим після
+  cutoff»); перевірка сумісності імен і `RequireNonEmptyBAZASource` ігнорують виключене. Списки BAZA резолвить один
+  спільний `Get-BRAVOBazaSettingsEffective`. Нові функції: `Test-BRAVOExclusionPattern`
+  (`BRAVO.Configuration.Schema`), `Test-BRAVOExclusionMatch`, `Get-BRAVOExclusionMatchCount`,
+  `ConvertTo-BRAVOWinSCPExclusionMask` (`BRAVO.Compatibility`). Контракт авторизації 284→289 листів
+  (`ALLOW_WITH_VALIDATOR` 28→33). Self-test: `Authorization/ExclusionPattern*`, `Archive/Exclusion*`, `BazaSync/Exclusion*`.
+  Поза обсягом: `BRAVO_BAZA_RECONCILE.ps1` (звіт мутацій і реконсиляція) списків виключень не враховує.
+- **Feat: виявлення віртуальних файлів Windows Cloud Files у джерелах бекапу й класифікація збоїв 7-Zip (#560,
+  CF-01, фаза 1).** Клієнти синхронізації на Cloud Files API (Synology Drive, OneDrive, Google Drive, Dropbox) у
+  режимі On-demand лишають у джерелі віртуальні файли («лише онлайн»: `RECALL_ON_DATA_ACCESS` 0x400000 /
+  `RECALL_ON_OPEN` 0x40000). 7-Zip від SYSTEM із VSS-знімка не може прочитати їх без запущеного
+  клієнта й завершувався кодом 2 без зрозумілої причини. BRAVO_ARCHIV тепер до VSS і 7-Zip обходить джерело
+  MODEL/BLOG/BRAVOEXCH явно через .NET (вміст не читається, гідратація не запускається; віртуальний каталог, зокрема сам корінь джерела, не відкривається; заповнений каталог Cloud Files — reparse point без `RECALL_ON_*` — обходиться всередині зареєстрованого кореня синхронізації, junction/symlink — ні, зокрема всередині кореня, щоб посилання на предка не дало циклу; межа глибини — 256 рівнів). Віртуальний корінь джерела визначається за атрибутами ще до перевірки шляхів і SYSTEM read probe, які перелічували б його вміст. `OFFLINE` + reparse без `RECALL_ON_*` (HSM, storage tiering, dedup) віртуальним файлом не вважається. Нове site-налаштування
+  `backupConsistency.CloudPlaceholderPolicy` (`ALLOW_WITH_VALIDATOR`, `Fail` | `Warn`, дефолт `Fail`): `Fail` — компонент
+  не архівується (етап `CLOUDFILES`, причина `CloudPlaceholdersInSource`, кількість і перші 20 файлів у журналі,
+  рядок причини в консолі й «РЕЗУЛЬТАТ», `ReasonCode` у manifest generation, решта компонентів архівується —
+  generation INCOMPLETE); `Warn` — WARNING і архівація. Корінь синхронізації з
+  `HKLM\...\Explorer\SyncRootManager`, що перетинається з джерелом, — WARNING. Відомий stderr 7-Zip класифікується в код
+  причини з підказкою замість голого «код 2»: `CloudFilesProviderUnavailable` (`The cloud file provider is not running`),
+  `SourceAccessDenied`, `SourceFileLocked`, `SourcePathTooLong` (з російськими/українськими формами системних
+  текстів); код потрапляє в журнал, «РЕЗУЛЬТАТ», manifest і фінальну подію Operations (`componentReasons`, а також `details` кроку архівації). Health показує код причини поруч з етапом збою generation
+  (`BRAVOEXCH/CLOUDFILES (CloudPlaceholdersInSource)`) і попереджає про корінь On-demand у джерелі бекапу;
+  `BRAVO_TASKS_DIAGNOSE.ps1` має розділ `=== CLOUD FILES У ДЖЕРЕЛАХ БЕКАПУ ===` (лише читання). На Windows без Cloud Files
+  API (до Windows 10 1709, зокрема Windows 7 / Server 2016) перевірка пропускається з INFO. Нові функції — у
+  `BRAVO.Compatibility` (`Get-BRAVOCloudFilesSupport`, `Test-BRAVOCloudFilesPlaceholderAttributes`,
+  `Get-BRAVOCloudFilesSyncRoots`, `Get-BRAVOCloudFilesSourceState`, `Get-BRAVOSevenZipFailureReason`). Self-test:
+  `Archive/CloudFiles*`, `Archive/CloudPlaceholderPreflightPolicies`, `Archive/SevenZipStderrClassifiedToReasonCode`,
+  `Health/ManifestFailedStageShowsReasonCode`; контракт авторизації 284→285 листів (`ALLOW_WITH_VALIDATOR` 28→29);
+  guard `SevenZipClassifier/SingleCanonicalClassifierUsedByBothCallers` явно дозволяє другого власника літерала
+  «зайнятий файл» (класифікатор причин створення архіву). Поза обсягом (наступні фази): політика `Skip` зі списком
+  виключень, ті самі перевірки для SFTP BAZA, NAS/SMB і ротації журналів.
+- **Security: розкатка більше не розпаковує комплект у `C:\Temp` (#545, AUD-AG14-001, P0).**
+  `deploy\Update-BRAVOServer.ps1` і `deploy\Install-BRAVOServer.ps1` створювали staging у
+  `C:\Temp\BRAVO_UPDATE` / `C:\Temp\BRAVO_INSTALL` звичайним `New-Item`. Каталог `C:\Temp` може створити й
+  контролювати будь-який локальний користувач, тож архів між `Get-FileHash` і `Expand-Archive` чи staged-файли
+  перед robocopy можна було підмінити, і цей код далі виконувався від SYSTEM. Тепер staging — щоразу новий
+  каталог у `$env:SystemRoot\Temp`, створений одразу з DACL «лише Administrators і SYSTEM, без успадкування»
+  (власник Administrators; наявний каталог чи інший DACL — відмова до розпакування). Архів копіюється туди до
+  звірки SHA-256 і розпаковується з тієї самої копії. Перед першою зміною runtime staged-дерево звіряється з
+  усіма записами перевіреної копії архіву (кожен файл будь-якого розширення за SHA-256; зайвий, відсутній файл
+  чи reparse point — відмова), а потім із `RUNTIME_MANIFEST.json` комплекту: файл, змінений після хешування,
+  зупиняє розкатку. Обидва скрипти беруть звірку з нового `deploy\BRAVO.Deploy.Staging.ps1` (fail-closed без
+  нього). Приватний каталог оновлювач створює helper-ом звідти, інсталятор — наявним
+  `New-BRAVOInstallPrivateDirectory` (#434). `-StagingRoot` ігнорується з попередженням. Self-test:
+  `Deploy/StagingNotInUserCreatableTemp`, `Deploy/UpdaterStagingPrivateBeforeFirstWrite`,
+  `Deploy/InstallerStagingPrivateBeforeFirstWrite`, `Deploy/StagedTreeVerifiedBeforeFirstRuntimeChange`,
+  `Deploy/StagedTreeMatchesArchiveCoversEveryFile`, `Deploy/StagedFileChangedAfterHashIsRefused`,
+  `Deploy/PrivateStagingDirectoryProtectedOrRefused`.
+  `deploy\Update-BRAVO52.ps1` (#530) у цю гілку не входить, і для нього виправлення не перевірено.
+
+- **Feat: `BRAVO_TASKS_DIAGNOSE.ps1` показує, які завдання BRAVO досі передають `-ConfigPath` на legacy
+  `BRAVO.config` (#281, доказ B5 для #154; лише читання).** Новий розділ
+  `=== LEGACY -ConfigPath У ЗАВДАННЯХ BRAVO ===` обходить дерево Планувальника, читає XML завдань з
+  Exec-дією `powershell.exe`/`pwsh.exe` і `BRAVO_*.ps1` та розбирає аргументи: `-File`, `-Command`,
+  `-EncodedCommand`, шлях у лапках і без, скорочення й alias-и та позиційне значення, що прив'язуються до
+  `-ConfigPath` (за `param()` скрипта з Action). Ціль класифікується: `LegacyPrimary` (існуючий файл, який
+  loader приймає через `Test-BravoLegacyConfiguration`), `Local` (`BRAVO.local.config`; `[WARN]`, бо loader
+  виконує його як legacy primary і завантаження ламається), `Missing`, `Unknown` (зокрема динамічний виклик,
+  `cmd.exe`-обгортка, профільні змінні середовища); для `LegacyPrimary` рядок `[WARN]` містить дію
+  оператора. `[PASS]` без `-ConfigPath` видається лише для повністю змодельованої дії (allowlist: `-File
+  <BRAVO_*.ps1>` або один літеральний виклик у `-Command`, усі токени прив'язано `param()`); решта, що згадує
+  `BRAVO_*.ps1`, — `Unknown` (зокрема `powershell.exe` без `-NoProfile`, бо профіль акаунта завдання може задати
+  `ConfigPath` через `$PSDefaultParameterValues`; голе ім'я `BRAVO_*.ps1` у `-Command` без `.\` чи абсолютного
+  шляху; помилка доступу чи вводу-виводу під час перевірки файлу `-ConfigPath` — це `Unknown`, а не `Missing`).
+  Дії `pwsh.exe` не моделюються (`Unknown`); опції `powershell.exe` розпізнаються за мінімальними префіксами 5.1,
+  `-PSConsoleFile` — `Unknown`; значення `-InputFormat`/`-OutputFormat` (Text|XML), `-ExecutionPolicy` (імена політик) і `-WindowStyle` перевіряються, недопустиме значення або `-Version` — `Unknown`; `%змінні%` в аргументах розкриваються до розбору (стабільні) або дають `Unknown` (решта), подвоєні лапки всередині лапок — `Unknown` (неоднозначність argv), `Exec.Command` через змінну середовища, що згадує `BRAVO_*.ps1`, — `Unknown`; `[PASS]` лише для скрипта з каталогу поточного комплекту (`-TrustedRuntimeRoot`) і лише коли текст самого скрипта доводить cutover: або він сам викликає `Import-BravoConfiguration` з `-DisallowLegacyPrimaryAutoDetect` у кожному виклику, або це відомий тонкий entrypoint (`BRAVO_ARCHIV`/`MAINTENANCE`/`HEALTH`/`DATA_RESTORE`), що викликає `Invoke-BRAVO<Domain>Entrypoint`, а доменний runtime-файл поруч (`modules\BRAVO.<Domain>\BRAVO.<Domain>.Runtime.ps1`) робить такий виклик; застарілий чи довільний `BRAVO_*.ps1` у тому ж каталозі без такого доказу, а також інша інсталяція — `Unknown`. Fail-closed (`Unknown`, а не хибний `[PASS]`/`LegacyPrimary`) також для: `powershell.exe` не зі штатного `%SystemRoot%\System32` чи `SysWOW64` (`C:\Tools\powershell.exe`, голе ім'я з PATH); обгорток `cmd.exe`/`%ComSpec%` з `-EncodedCommand` (будь-яке скорочення, зокрема `-e`, `-ec`, `-enc`) — payload не декодується; `%ProgramFiles%`, коли діагностику запущено як 32-бітний процес на 64-бітній ОС; `WorkingDirectory` не у формі `X:\...` (`\dir`, `X:dir`); значення параметра поза `ValidateSet` скрипта (порівняння без урахування регістру; значення не виводиться) та будь-яких інших атрибутів валідації (`ValidateScript`/`Pattern`/`Range`/`Length`/`Count`, `Allow*`), результат яких статично не визначити; явного значення для switch у режимі `-File` (`-NoPause:$false`). Якщо частину Планувальника не вдалося прочитати, `BRAVO_TASKS_DIAGNOSE.ps1` не друкує «завдань BRAVO не знайдено» як остаточний висновок, а виводить `[WARN]` з кількістю непрочитаних елементів. Безпека читання: сканер відкриває файли (скрипт, ціль `-ConfigPath`) лише всередині `-TrustedRuntimeRoot` і лише за локальним шляхом `X:\...` без reparse point, чий кожен існуючий компонент захищений від підміни недовіреними суб'єктами за ACL (власник і Allow-ACE: лише SYSTEM, Administrators, TrustedInstaller, поточний користувач); UNC/пристрійні/мережеві шляхи, шлях поза коренем, незахищений шлях — `Unknown` без звернення до диска/мережі (тож `LegacyPrimary`/`Local`/`Missing` видаються лише для файлів усередині каталогу комплекту). Сирі аргументи/токени не виводяться у звіті. У завданні з кількома діями рядок звіту містить номер дії (`[action N]`). Логіка винесена в новий модуль `modules/BRAVO.SchedulerDiagnostics`; entrypoint лише друкує
+  розділ. Нічого не змінює (ні завдань, ні файлів), не потребує UAC (працює з `-InspectOnly`), не змінює
+  код виходу. Прив'язку параметрів скрипта змодельовано суворіше: обов'язковий (`Mandatory`) параметр без
+  значення та значення, не доведене сумісним із типом параметра (`[int]` тощо), дають `Unknown`; прямий
+  `powershell.exe -EncodedCommand` із нерозкритою змінною середовища — `Unknown`, а не мовчазний пропуск; номер
+  `[action N]` рахується серед усіх дій завдання (разом із не-Exec). Також `Unknown`: `powershell.exe` з нерозкритою змінною середовища в `-Command`/`-File` (після розкриття там може опинитися виклик `BRAVO_*.ps1`), недоведене значення загальних параметрів `-ErrorAction`/`-WarningAction`/`-InformationAction` (допустимі `Stop`, `Continue`, `SilentlyContinue`, `Inquire`, `Ignore`; числа й `Suspend` не моделюються) і `-OutBuffer` (невід'ємний `Int32`), а також скрипт з наборами параметрів (`ParameterSetName`/`DefaultParameterSetName`). Те саме правило нерозкритої змінної середовища діє й для обгорток `cmd.exe` та дій, у яких сама `Exec.Command` містить `%VAR%`, навіть без згадки `BRAVO_*.ps1`; пара `%...%` у `-Command` (зокрема псевдонім `%` для ForEach-Object) теж дає обережний `Unknown`, код виходу не змінюється. Позитивний вердикт `NoConfigPath` дається лише незміненому канонічному entrypoint-у: SHA-256 скрипта (і його доменного runtime-файла, якщо entrypoint делегує) має збігатися із записом `RUNTIME_MANIFEST.json` поточного runtime, а AST-доказ захищеного виклику loader-а лишається додатковою перевіркою; змінений, невідомий чи відсутній у маніфесті скрипт, відсутній або пошкоджений маніфест — `Unknown` (рішення власника 2026-10-23 замість дедалі складнішого розбору динамічних викликів). Шлях `-ConfigPath`/`-File` з пробілами на початку чи в кінці (у лапках) — `Unknown`, без обрізання. `SupportsShouldProcess` оцінюється за значенням: `$false` робить `-WhatIf`/`-Confirm` недоступними, нелітеральне значення — `Unknown`. Класифікацію наявних `BRAVO_*.ps1` не змінено.
+  Поведінку loader-а й підтримку `-ConfigPath` на legacy-файл не змінено: рішення #281 за
+  власником. Self-test: `TaskConfigPath/*` на синтетичних XML-завданнях. Порядок використання як доказу —
+  `OPERATIONS.md`, «Завдання, що досі передають `-ConfigPath` на legacy `BRAVO.config`».
+
+- **Test/CI: загрозова матриця гейта `LEGACY_READER_ISOLATION` і закриття прогалин alias та типізованої змінної (#239).**
+  `docs/design/BRAVO_LEGACY_READER_GATE_THREAT_MATRIX.md` описує класи обходу гейта, його результат
+  (DETECTED / MISSED / FALSE-POSITIVE), компенсуючі контролі та рішення. Кожен виконуваний рядок матриці (122)
+  закріплений характеризаційним self-test `ReleaseGate/LegacyReaderMatrix/*` на синтетичному тексті, рядок X2
+  зафіксований як відомий ліміт; відомі обмеження
+  позначені `KnownLimit` і фіксують поточний результат, тож покращення гейта стане свідомим оновленням тесту.
+  У `ci/BRAVOConfigV2CutoverGates.ps1` виправлено лише прогалини 3 і 8 з #239: виклик рідера через
+  `Set-Alias`/`New-Alias` (позиційна й іменована форми, `-Option`, switch-псевдоніми `-vb`/`-db`/`-wi`/`-cf`) і через типізовану змінну
+  (`[string]$r = '...'`). Прогалини 1, 2, 4, 5, 6, 7 не змінювались (рішення власника: без dataflow-аналізу).
+  Рев'ю PR #497: значення літерала в дужках чи з кастом (`Set-Alias rdr ('Read-...')`,
+  `[string]$r = ('Read-...')`) тепер розгортає одна спільна функція (будь-який каст розгортається незалежно від типу); матриця виправлена: X2
+  (`& 'iex' '...'`) не закритий сканером заборонених шаблонів і записаний як відомий ліміт, а K4 обмежений
+  файлами, що ще не підключають loader. Друге рев'ю PR #497: ціль команди в дужках (`& ('rdr')`, `& ($cmd)`, `& ('Read-...')`) тепер розгортається гейтом; K1 і K2 у матриці звужено до їхнього фактичного охоплення (шлях Configurator; прапорець на `Import-BravoConfiguration`). Третє рев'ю: ціль через каст і дужки (`& ([string]$cmd)`, `& ('Set-Alias') rdr Read-...`) та виклик `& ${function:Read-...}` ловляться, K5 звужено до змін розгорнутого дерева; виконуваних рядків матриці 122 (залишок function-drive нормалізується, додано `${alias:...}`; залишкові ліміти G8/G9 зафіксовані).
+  Production-дерево проходить гейт без нових хибних спрацювань; runtime-поведінка BRAVO не змінилась.
+
+- **Fix: status-файли — код 20 дає `WARNINGS`, ранні виходи не лишають старий `OK` (#479, #478; мінімальний
+  порт PR #493 у схемі v1).** Нова `Get-BRAVOExitCodeStatus` (`BRAVO.ExitCodes`) — єдине відображення код ->
+  `status`, деривоване з severity: 0 -> `OK`, 10 і 20 -> `WARNINGS`, решта -> `ERROR`. Раніше Health, відкладений
+  через зайнятий ресурс (20), писав `ERROR`, хоча severity — WARNING (рішення власника D-A). `BRAVO.Status` сам
+  імпортує `BRAVO.ExitCodes`, тож запис статусу не залежить від сесії викликача. Ранні виходи Maintenance
+  (конфігурація 30, креденшли 31, цілісність інструментів 32, середовище 90) і Archive (конфігурація 30, права 36)
+  тепер пишуть статус із `details.earlyTermination`, коли каталог стану вже відомий; помилка запису не змінює код
+  завершення. `schemaVersion` лишається 1, набір значень `status` не змінено. Не входять (відкладено до 5.3):
+  запис статусу прогонами `-RecoverServices` без роботи/заблокованими, міжпроцесне блокування статус-файла і
+  збереження сильнішої помилки. Self-test `Status/*` (мапінг, exit 20, чистий runspace без ExitCodes, статичні
+  allowlist-и сирих exit, fail-soft helper-и). Ранній запис статусу виконується лише коли спільний operation lock
+  вільний (короткочасне захоплення того самого lock-файла на час запису): інакше статус екземпляра, що працює, не
+  перезаписується (лише журнал).
+
+- **Fix: спостережуваність retention — видимий прогрес аудиту generation і перевірки SHA512 (#498).**
+  `Remove-BRAVOExpiredBackupGenerations` тепер пише INFO про старт аудиту ще до переліку й читання
+  manifest-ів, а потім підсумок інвентаризації: кількість generation, з них COMPLETE, прострочені за віком
+  до захисту N (COMPLETE і failed/incomplete), окремо стан прапорців видалення (`enableArchiveDeletion`,
+  `enableFailedArchiveDeletion`) і причину, чому повна перевірка SHA512 потрібна або не потрібна. Прострочені,
+  дозволені до видалення та фактично видалені — різні величини: фактично видалені показує лише підсумок
+  «Аудит retention». Перед
+  кожною повною перевіркою SHA512 лог містить generation ID, номер спроби, скільки verified знайдено з N і
+  логічний обсяг архівів; після неї — результат і тривалість (Stopwatch). Фінальний рядок «Аудит retention»
+  зберігає всі наявні поля та їхній порядок; у кінець дописано: перевірено SHA512 (generation), логічний
+  обсяг перевірених архівів (сума розмірів файлів, а не виміряний дисковий I/O), тривалість SHA512 і
+  тривалість retention. Рішення про видалення чи захист не змінено: lazy-hash уже був у developer — SHA512
+  рахується лише при `enableArchiveDeletion = $true` і наявності простроченої COMPLETE, від найновіших до N
+  verified; issue описує стару 5.2.4 (f8fa5aa). Гарантії безпеки #335 без змін, нових ключів конфігурації
+  немає. Self-test: розширено fixture-тести реальної функції в `selftest/BRAVO_SELF_TEST.ManifestStorage.ps1`
+  (облік конкретних хешованих шляхів, свіжі generation без жодного SHA512, сценарії пошкоджених та
+  недостатньо verified generation, пошкоджена COMPLETE між порогами під час активного SHA512, збій читання
+  всередині `Get-BRAVOFileHash`, перевірка логів).
+
+- **Perf: `Get-BRAVOFileHash` читає файл буфером 1 MiB замість `Get-FileHash` (#498).**
+  `Get-BRAVOFileHash` (`modules/BRAVO.Compatibility`) більше не делегує Windows PowerShell 5.1 `Get-FileHash`,
+  який читає по 4 KB. Хеш рахується через `FileStream` з буфером 1 MiB і `FileOptions.SequentialScan`, тому
+  кількість викликів ReadFile на файл під час перевірки SHA512 N найновіших generation у retention зменшується
+  приблизно в 256 разів. Зміна стосується всіх викликачів (створення архіву, retention, Maintenance, Health,
+  перевірки інструментів DataRestore). Контракт не змінено: ті самі значення хешу; семантика `-LiteralPath` через
+  `Resolve-Path` (ProviderPath); будь-який збій (відсутній, заблокований або нечитабельний файл) завершується
+  terminating-винятком навіть без зовнішнього try/catch (до виправлення помилка конструктора `FileStream` без
+  зовнішнього try дала б тихий порожній результат, 855e3998); для каталогу результату немає і помилки теж немає
+  (як у `Get-FileHash`); `FileShare.Read`; фабрика хешера в тому ж порядку, що й у `Get-FileHash`
+  (`<Alg>CryptoServiceProvider` першим, сумісність із FIPS); результат `Algorithm`/`Hash` (верхній
+  регістр)/`Path`. Рішення retention і гарантії безпеки #335 без змін, нових ключів конфігурації немає,
+  контракт журналу не змінено (поле `FileHashProvider` у стартовому записі лишається як є). Не перевірено:
+  фактичне зменшення дискових IOPS чи часу на store, подібному до production (кеш Windows з read-ahead уже
+  об'єднує послідовні читання; стенда немає), тому прискорення в разах не заявляється. Не входить (лишається
+  відкритим у #498): кешування результатів перевірки в manifest і перенесення retention після SFTP-вивантаження.
+  Self-test: `Compatibility/FileHashMatchesOracleAllAlgorithms`, `FileHashKnownAnswerSha512`,
+  `FileHashLiteralBracketPath`, `FileHashMissingFileThrows`, `FileHashDirectoryReturnsNothing`,
+  `FileHashExclusiveLockThrows`, `FileHashConcurrentReaderSucceeds`, `FileHashReleasesHandle`,
+  `FileHashResultShape`, `FileHashStaticContract`, `FileHashFailureIsTerminatingWithoutOuterTry`,
+  `FileHashFipsAlgorithmSelection`, `FileHashFipsFilterAppliedToAllLoops`. Oracle-порівняння і перевірка форми
+  результату пропускають MD5 на хості лише з FIPS (один спільний відфільтрований список алгоритмів), тому self-test
+  там не переривається.
+
+- **Fix: retention backup generation fail-closed для недоступного каталогу компонента і чужого імені за записаним
+  шляхом.** `Resolve-BRAVORetentionGenerationManifest` мав дві прогалини (присутні й у 5.2.6):
+  (1) якщо записаний у manifest шлях збігався з канонічним, файла за ним не було, а каталог компонента був
+  недоступний (відключений том, мережевий шлях), файл рахувався «уже видаленим» — manifest простроченої generation
+  видалявся з SUCCESS «файлів, яких уже не було: N», і архів на недоступному томі ставав сиротою. Тепер такий
+  компонент дає WARNING «каталог компонента недоступний», generation не видаляється; коли каталог доступний, а
+  файла немає, поведінка без змін. (2) Існуючий файл за записаним шляхом приймався без identity-gate за
+  NameTemplate, тож пошкоджений або підмінений manifest простроченої generation міг видалити архів поточної. Тепер
+  діє той самий gate, що для перебудованого шляху і для відновлення (`Get-BRAVOVerifiedGenerationArchive`);
+  без NameTemplate поведінка не змінилась. Self-test
+  `BackupConsistency/SameRecordedPathUnavailableDestinationKeepsManifest`,
+  `BackupConsistency/SameRecordedPathAvailableDestinationMissingFileStillDeletes`,
+  `ManifestStorage/ExistingRecordedPathStillChecksNameTemplate`.
+
+- **Fix: багатотомний VSS (diskshadow) при ручному запуску з профілю з не-ASCII `%TEMP%`.** Відомий дефект
+  5.2.5/5.2.6: сценарій diskshadow (UTF-8 без BOM) і `SET METADATA` у `%TEMP%` diskshadow читає як ANSI/OEM,
+  кирилиця в шляху ламала сценарій (diskshadow 3 -> Archive 40). Тепер сценарій і metadata-.cab кладуться в
+  `%TEMP%`, лише якщо шлях ASCII, інакше в `%SystemRoot%\Temp` (з пробою запису); якщо придатного каталогу немає —
+  керована помилка VSS без live-архівації. Сценарій перевіряється на ASCII-чистоту і пишеться ASCII. Завдання
+  Планувальника під SYSTEM не зачеплені. Обхід для 5.2.6 (ASCII `TEMP`/`TMP` або запуск завданням) більше не
+  потрібен. Self-test `Archive/VSSDiskshadowWorkDir*`, `Archive/VSSDiskshadowScriptIsAsciiInAsciiDirectory`.
+
+- **Fix: Maintenance у local-only конфігурації більше не завершується кодом 10 через відкладену передачу Trace.**
+  При `componentSettings.SFTP.Enabled = false` добові архіви Trace і exchangAPI оновлюються локально, а передача
+  відкладається; раніше це логувалося WARNING «SFTP-сесія недоступна» для кожної дати backlog, і Maintenance щоночі
+  давав `SuccessWithWarnings` (10). Тепер для свідомо вимкненого SFTP це INFO «SFTP вимкнено конфігурацією»; при
+  увімкненому, але недоступному SFTP WARNING лишається. Джерела `.out` і надалі не видаляються без підтвердженої
+  передачі (політику не змінено). Self-test `TraceArchive/RemoteDisabledDeferralLogsInfoNotWarning`,
+  `TraceArchive/SessionUnavailableStillWarns`, `TraceArchive/RuntimeCallsPassRemoteDisabledFromStorageEffective`.
 
 - **Release: збирання з lightweight-тега відхиляється (D8).**
   `ci/New-BRAVOReleaseArtifact.ps1` з `-ExpectedTag` перевіряє, що тег annotated, і інакше падає з маркером
@@ -31,6 +222,38 @@
   показує окремий `[WARN] Служби` з причиною і продовжує решту перевірок. Поведінка з доступним
   переліком служб не змінилась. Регресія: self-test `DryRun/ServiceEnumerationDeniedIsWarnNotFatal`
   (suite `ServiceQuiescence`); наскрізно — `LocalOnly/DryRunRendersExplicitDisabledForBothDestinations`.
+
+- **Fix(security): `Set-BRAVOProtectedRuntimeAcl` fail-closed на reparse point (#482).** Функція дотримується
+  того самого reparse-КОНТРАКТУ, що й `Set-BRAVOProtectedDataDirectoryAcl` (спільний предикат
+  `Test-BRAVOPathIsReparsePoint`, перевірка кожного компонента шляху окремо), але не тієї самої схеми.
+  Відмінності: (1) дерево спочатку повністю перелічується, і лише потім починається `Set-Acl`;
+  (2) ланцюг перевіряється до кореня диска (новий `Get-BRAVOReparsePointInPathChain`); (3) перевірки власника
+  компонентів немає; (4) reparse point усередині дерева тепер ФАТАЛЬНИЙ (data-directory helper пропускає такі
+  елементи з `WARNING`). Якщо runtime-корінь, будь-який його предок або будь-який елемент усередині дерева
+  є junction/symlink, інсталятор кидає помилку з назвою шляху й дією оператора ДО першого `Set-Acl`; той самий
+  ланцюг перевіряється strict-режимом (`-Strict`: зниклий компонент теж небезпечний; семантика
+  `Test-BRAVOPathIsReparsePoint` для data-directory helper-а не змінена) безпосередньо перед переліком кожного
+  каталогу й повторно перед кожним `Set-Acl`, і зміна на будь-якому рівні також перериває встановлення (throw, не
+  пропуск). Комплект не постачає reparse point, а runtime виконує SYSTEM.
+  Вплив на сумісність: встановлення, де шлях runtime-кореня містить reparse point у предках (mount point,
+  junctioned-шлях), тепер завершується відмовою - перенесіть runtime на шлях без посилань. Так само відмовою
+  завершується встановлення, де junction створено ВСЕРЕДИНІ runtime-дерева (наприклад, `LOGS`, перенесений на
+  інший том через junction): раніше `Set-Acl` проходив крізь таке посилання, тепер - `throw` з назвою шляху.
+  Елементи runtime з крапкою або пробілом у кінці імені (створюються лише через `\\?\`; Windows звертається до них
+  під іншим іменем) і елементи із зарезервованими іменами пристроїв (`CON`, `NUL`, `COM1`, `nul.txt` тощо) теж
+  призводять до відмови ДО першого `Set-Acl`. `BRAVO_TASKS_INSTALL.ps1 -ValidateOnly` (гейти `Install-BRAVOServer` /
+  `Update-BRAVOServer`) не застосовує ACL, тому тепер попереджає (`WARNING`) про reparse point на шляху runtime;
+  без цього гейт проходив, а крок `BRAVO_SETUP -Action Scheduler` оновлення падав і запускав відкат при кожному
+  оновленні. Поведінка для
+  звичайних шляхів та `Set-BRAVOProtectedDataDirectoryAcl` не змінена. OPERATIONS: дескриптори, відкриті до
+  зачистки ACL, лишаються чинними - зупиняти завдання/сесії на час перевстановлення; THREAT_MODEL: hardlink
+  (обидва напрямки) - залишковий ризик, `fsutil behavior` не змінюється. Відкрита знахідка (вікно між перевіркою й `Set-Acl`) очікує рішення власника, див. THREAT_MODEL. Self-test: 12 нових перевірок
+  `Scheduler/RuntimeAclNormalPathUnchanged`, `RuntimeAclRefusesJunctionRoot`, `RuntimeAclRefusesJunctionAncestor`,
+  `RuntimeAclRefusesJunctionChild`, `RuntimeAclRefusesSymlinkRootAndAncestor`,
+  `RuntimeAclRefusesDeepJunctionChildNonAsciiPath`, `RuntimeAclMidRunSwapThrows`,
+  `RuntimeAclPreflightEnumerationSwapThrows`, `RuntimeAclVanishedComponentThrows`, `RuntimeAclRefusesTrailingDotOrSpaceName`,
+  `RuntimeAclRefusesReservedDeviceName`, `RuntimeAclValidateOnlyWarnsOnReparseRoot`; `Scheduler/ProtectedRuntimeRecursiveAcl`
+  перевизначено як AST-перевірку тіла функції (повний обхід, перевірка ланцюга перед кожним `Set-Acl`).
 
 - **Security: guard ідентифікаторів ловить значення, злите з іншим словом на межі регістру.**
   `ci/Test-BRAVOForbiddenPattern.ps1` другим проходом ділить токен ще й на межах регістру (`BRAVO-HostNameLogs` ->

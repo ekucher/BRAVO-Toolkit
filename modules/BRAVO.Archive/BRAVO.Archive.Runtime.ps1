@@ -80,7 +80,62 @@ if (-not (Test-Path -LiteralPath $archiveHelpersPath -PathType Leaf)) {
 }
 Import-Module -Name $archiveHelpersPath -ErrorAction Stop
 
+# #478: запис status-файла для ранніх виходів конфігурації Archive (30/36) —
+# best-effort, ДО exit. Раніше ці виходи завершували процес без запису, і
+# BRAVO_STATUS_Archive.json лишався з попереднім "OK". Це scriptblock, а не
+# function: Write-BRAVOArchiveOperationStatus (нижче, для Main) ще не
+# визначена на цей момент, а нове визначення функції ДО preamble зсунуло б
+# початок регіону orchestration-проби self-test (вона стартує з першої
+# функції тіла). Виклик — `& $writeArchiveEarlyExitStatus <код> '<причина>'`,
+# сам `Exit <код>` лишається буквальним у місці виклику. Fail-soft: помилка
+# запису (в т.ч. $stateRoot ще не визначено) лише логується і не змінює код
+# завершення. Не використовується для: пересилання -HealthCheckOnly у
+# BRAVO_HEALTH (Health пише власний статус), коду дочірнього елевованого
+# процесу (статус пише він), lock-busy / catch-up skip і фінального exit.
+$writeArchiveEarlyExitStatus = {
+    param([int]$ExitCode, [string]$EarlyExitReason)
 
+    try {
+        # BRAVO_STATUS_Archive.json — статус НІЧНОЇ копії: -SyncBAZA його не
+        # перезаписує (як і Write-BRAVOArchiveOperationStatus).
+        if ((Test-Path variable:SyncBAZA) -and $SyncBAZA) { return }
+        $earlyStartedAtVariable = Get-Variable -Name scriptStartTime -ErrorAction SilentlyContinue
+        # ARCH-001: ранній вихід іде ДО Enter-BRAVOArchiveProcessLock — статус
+        # пишемо лише коли спільний operation lock вільний (короткочасно
+        # захоплюємо той самий файл тими ж Open-параметрами). Зайнятий або
+        # невизначений стан — fail-closed: не пишемо, лише лог.
+        $earlyLockStream = $null
+        try {
+            # Як в Enter-BRAVOArchiveProcessLock: на свіжій установці каталогу lock ще немає.
+            $earlyLockDirectory = Split-Path -Path ([string]$operationLockSettings.Path) -Parent
+            if (-not (Test-Path -LiteralPath $earlyLockDirectory -PathType Container)) {
+                [void](New-Item -ItemType Directory -Path $earlyLockDirectory -Force -ErrorAction Stop)
+            }
+            $earlyLockStream = [System.IO.File]::Open([string]$operationLockSettings.Path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+        } catch {
+            throw 'operation lock зайнятий іншим екземпляром або недоступний — статус не записано (захист від перезапису статусу іншого екземпляра)'
+        }
+        try {
+            Write-BRAVOOperationStatus `
+                -StateRoot $stateRoot `
+                -Operation Archive `
+                -ExitCode $ExitCode `
+                -ExitCodeName (Get-BRAVOExitCodeName -Code $ExitCode) `
+                -StartedAt $(if ($null -ne $earlyStartedAtVariable -and $earlyStartedAtVariable.Value -is [datetime]) { $earlyStartedAtVariable.Value } else { Get-Date }) `
+                -Details @{ earlyTermination = $true; earlyExitReason = $EarlyExitReason }
+        } finally {
+            $earlyLockStream.Dispose()
+        }
+    } catch {
+        try {
+            Write-Log "ПОПЕРЕДЖЕННЯ: не вдалося записати machine-readable status-файл Archive: $($_.Exception.Message)" -Level "WARNING"
+        } catch {
+            # Телеметрія не змінює exit code.
+        }
+    }
+    # Фінальна Operations-подія у finally читає $script:processExitCode.
+    $script:processExitCode = $ExitCode
+}
 
 # Compatibility forwarding for callers that still use BRAVO_ARCHIV -HealthCheckOnly.
 # New callers and Task Scheduler use BRAVO_HEALTH.ps1 directly.
@@ -163,7 +218,9 @@ try {
 } catch {
     Write-Host "ПОМИЛКА: Не вдалося завантажити конфiгурацiю: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -ForegroundColor Red
     # Контракт BRAVO.ExitCodes: 30 = InvalidConfiguration, як у Maintenance
-    # і DataRestore для тієї самої відмови (раніше — голий 1).
+    # і DataRestore для тієї самої відмови (раніше — голий 1). #478: статус
+    # пише helper (якщо $stateRoot уже відомий; інакше fail-soft без запису).
+    & $writeArchiveEarlyExitStatus 30 'ConfigurationLoad'
     Exit 30
 }
 
@@ -223,6 +280,7 @@ try {
     }
 } catch {
     Write-Host "ПОМИЛКА: Некоректна конфігурація перевірки вільного місця: $($_.Exception.Message)" -ForegroundColor Red
+    & $writeArchiveEarlyExitStatus 30 'FreeSpaceConfiguration'
     Exit 30
 }
 
@@ -257,6 +315,7 @@ if ($requireAdministrator) {
             Write-Host "UAC запит вiдхилено або сталася помилка: $($_.Exception.Message)" -ForegroundColor $logColors.ERROR
             Write-Host "Запустiть PowerShell з правами адмiнiстратора вручну" -ForegroundColor $logColors.WARNING
             # Контракт BRAVO.ExitCodes: 36 = PrivilegeRequired (раніше — голий 1).
+            & $writeArchiveEarlyExitStatus 36 'PrivilegeRequired'
             Exit 36
         }
     }
@@ -455,12 +514,14 @@ if ($credentialHelperLoaded) {
         Write-Host "ПОМИЛКА: Некоректні локальні параметри установи у Credential Manager: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" `
             -ForegroundColor $logColors.ERROR
         # Контракт BRAVO.ExitCodes: 30 = InvalidConfiguration (раніше — голий 1).
+        & $writeArchiveEarlyExitStatus 30 'InstitutionSettings'
         exit 30
     }
 } elseif ($institutionSettingsRequired) {
     Write-Host "ПОМИЛКА: Не вдалося завантажити локальні параметри установи: $($script:institutionSettingsInitializationError)" `
         -ForegroundColor $logColors.ERROR
     # Контракт BRAVO.ExitCodes: 30 = InvalidConfiguration (раніше — голий 1).
+    & $writeArchiveEarlyExitStatus 30 'InstitutionSettings'
     exit 30
 }
 
@@ -1466,7 +1527,27 @@ function Resolve-BRAVORetentionGenerationManifest {
             if ($null -eq $recordedProperty) { continue }
             $recordedPath = [string]$recordedProperty.Value
             if ([string]::IsNullOrWhiteSpace($recordedPath)) { continue }
+            # Суфікс імені, який NameTemplate дає для ЦІЄЇ generation (той
+            # самий identity gate, що в Get-BRAVOVerifiedGenerationArchive).
+            $expectedSuffix = ''
+            if (-not [string]::IsNullOrWhiteSpace($nameTemplate)) {
+                try { $expectedSuffix = $nameTemplate -f '', $generationId } catch { $expectedSuffix = '' }
+            }
+            if ($fieldName -eq 'HashPath' -and -not [string]::IsNullOrEmpty($expectedSuffix)) {
+                $expectedSuffix += $hashExtension
+            }
             if (Test-Path -LiteralPath $recordedPath -PathType Leaf) {
+                # Існуючий записаний файл теж перевіряється за NameTemplate:
+                # підмінений manifest із ім'ям архіву іншої (поточної)
+                # generation інакше видалив би чужий архів. Без NameTemplate
+                # (порожній суфікс) перевірити нічого - поведінка без змін.
+                $existingLeaf = [IO.Path]::GetFileName($recordedPath)
+                if (-not [string]::IsNullOrEmpty($expectedSuffix) -and
+                    ($existingLeaf.Length -le $expectedSuffix.Length -or
+                    -not $existingLeaf.EndsWith($expectedSuffix, [StringComparison]::Ordinal))) {
+                    $unresolvedReasons += "${componentName}: ім'я '$existingLeaf' не належить generation $generationId за NameTemplate"
+                    continue
+                }
                 if (Test-BRAVOBackupArtifactPathSafe -Path $recordedPath -BackupRoot $BackupRoot) {
                     $resolvedComponent.$fieldName = $recordedPath
                 } else {
@@ -1483,16 +1564,15 @@ function Resolve-BRAVORetentionGenerationManifest {
             $recordedFull = try { [IO.Path]::GetFullPath($recordedPath) } catch { $recordedPath }
             $canonicalFull = try { [IO.Path]::GetFullPath($canonicalPath) } catch { $canonicalPath }
             if ([string]::Equals($recordedFull, $canonicalFull, [StringComparison]::OrdinalIgnoreCase)) {
-                # Перебудови немає: файла просто вже немає (як до #335).
+                # Перебудови немає: файла за записаним шляхом немає. "Уже
+                # видалено" це доводить лише доступний каталог компонента
+                # (як до #335); недоступний том осиротив би архів.
+                if (-not (Test-Path -LiteralPath $destination -PathType Container)) {
+                    $unresolvedReasons += "${componentName}: каталог компонента недоступний ($destination)"
+                    continue
+                }
                 $resolvedComponent.$fieldName = $recordedPath
                 continue
-            }
-            $expectedSuffix = ''
-            if (-not [string]::IsNullOrWhiteSpace($nameTemplate)) {
-                try { $expectedSuffix = $nameTemplate -f '', $generationId } catch { $expectedSuffix = '' }
-            }
-            if ($fieldName -eq 'HashPath' -and -not [string]::IsNullOrEmpty($expectedSuffix)) {
-                $expectedSuffix += $hashExtension
             }
             if ([string]::IsNullOrEmpty($expectedSuffix) -or
                 $leaf.Length -le $expectedSuffix.Length -or
@@ -1697,6 +1777,14 @@ function Remove-BRAVOExpiredBackupGenerations {
         $invalidRetentionDays = if ($failedArchiveRetentionDays -gt 0) { [int]$failedArchiveRetentionDays } else { 30 }
         $validCutoff = (Get-Date).AddDays(-$validRetentionDays)
         $invalidCutoff = (Get-Date).AddDays(-$invalidRetentionDays)
+        # Спостережуваність (#498): старт етапу до читання manifest-ів, щоб
+        # оператор не бачив "тиші" між COMPLETE і підсумком. Телеметрія лише
+        # пише в лог і не бере участі в жодному рішенні нижче.
+        $retentionStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-BRAVOLog -Component 'CLEANUP' -Message (
+            "Retention: старт аудиту generation у $BackupRoot " +
+            "(archiveRetentionDays=$validRetentionDays; failedArchiveRetentionDays=$invalidRetentionDays)"
+        ) -Level 'INFO'
         $records = @()
         $referencedArchiveNames = @{}
         # dev.14: MANIFESTS-first reader (з fallback на legacy корінь
@@ -1842,19 +1930,89 @@ function Remove-BRAVOExpiredBackupGenerations {
             [int]$minimumRetainedVerifiedBackups
         } else { 1 }
         $protectedGenerationIds = @()
-        $hashVerificationNeeded = [bool]$enableArchiveDeletion -and (@($records | Where-Object {
+        $expiredCompleteCount = @($records | Where-Object {
             $_.IsComplete -and $_.TimeKnown -and $_.UnresolvedTypes.Count -eq 0 -and
             $_.GenerationId -ne $CurrentGenerationId -and $_.StartedAt -lt $validCutoff
-        }).Count -gt 0)
+        }).Count
+        $hashVerificationNeeded = [bool]$enableArchiveDeletion -and ($expiredCompleteCount -gt 0)
+        $hashCandidateRecords = @($records | Where-Object {
+            $_.IsComplete -and $_.TimeKnown -and $_.UnresolvedTypes.Count -eq 0 -and $_.ArtifactProblems.Count -eq 0
+        } | Sort-Object StartedAt -Descending)
+
+        # Підсумок інвентаризації (#498): лише лічильники для оператора.
+        # "Прострочено за віком" - до врахування захисту N і прапорців
+        # видалення; стан прапорців показано окремо, а фактично видалені
+        # generation - лише в підсумку "Аудит retention". Прапорець
+        # failed-видалення читається без винятку під StrictMode: телеметрія
+        # не повинна зупиняти retention там, де рішення його не читає.
+        $failedDeletionEnabled = [bool](Get-Variable -Name 'enableFailedArchiveDeletion' -ValueOnly -ErrorAction SilentlyContinue)
+        $expiredFailedCount = @($records | Where-Object {
+            ($_.Status -eq 'FAILED' -or $_.Status -eq 'INCOMPLETE') -and $_.TimeKnown -and
+            $_.UnresolvedTypes.Count -eq 0 -and $_.GenerationId -ne $CurrentGenerationId -and
+            $_.StartedAt -lt $invalidCutoff
+        }).Count
+        $hashDecisionReason = if (-not [bool]$enableArchiveDeletion) {
+            'SHA512 не потрібен: enableArchiveDeletion=false, COMPLETE за віком не видаляються'
+        } elseif (-not $hashVerificationNeeded) {
+            "SHA512 не потрібен: немає COMPLETE, придатної до видалення за віком (archiveRetentionDays=$validRetentionDays)"
+        } else {
+            "SHA512 потрібен: є прострочені COMPLETE; перевірка від найновіших, доки не знайдено " +
+            "$minimumRetainedCount verified (придатних до перевірки: $($hashCandidateRecords.Count))"
+        }
+        Write-BRAVOLog -Component 'CLEANUP' -Message (
+            "Retention: інвентаризація — generation=$($records.Count) " +
+            "(COMPLETE=$(@($records | Where-Object { $_.IsComplete }).Count)); " +
+            "прострочено за віком (до захисту N): COMPLETE=$expiredCompleteCount, failed/incomplete=$expiredFailedCount; " +
+            "видалення за віком: COMPLETE — $(if ([bool]$enableArchiveDeletion) { 'увімкнено' } else { 'вимкнено' }) (enableArchiveDeletion), " +
+            "failed/incomplete — $(if ($failedDeletionEnabled) { 'увімкнено' } else { 'вимкнено' }) (enableFailedArchiveDeletion); " +
+            "$hashDecisionReason; фактично видалені — у підсумку «Аудит retention»; минуло " +
+            $retentionStopwatch.Elapsed.TotalSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + ' с'
+        ) -Level 'INFO'
+
+        $hashAttemptCount = 0
+        [long]$hashedArchiveBytes = 0
+        $hashStageElapsed = [TimeSpan]::Zero
         if ($hashVerificationNeeded) {
-            foreach ($record in @($records | Where-Object {
-                $_.IsComplete -and $_.TimeKnown -and $_.UnresolvedTypes.Count -eq 0 -and $_.ArtifactProblems.Count -eq 0
-            } | Sort-Object StartedAt -Descending)) {
+            $hashStageStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+            foreach ($record in $hashCandidateRecords) {
                 if ($protectedGenerationIds.Count -ge $minimumRetainedCount) { break }
-                if (Test-BRAVOGenerationManifestVerified -Manifest $record.Manifest) {
+                # Логічний обсяг = сума розмірів файлів архівів generation,
+                # а не виміряний дисковий I/O: перевірка може зупинитися на
+                # першому невідповідному компоненті. Збій підрахунку не
+                # впливає на перевірку.
+                $hashAttemptCount++
+                [long]$attemptArchiveBytes = 0
+                foreach ($component in @(Get-BRAVOGenerationManifestComponents -Manifest $record.Manifest)) {
+                    try {
+                        $attemptArchiveBytes += (New-Object System.IO.FileInfo -ArgumentList ([string]$component.ArchivePath)).Length
+                    } catch {
+                        # Лише телеметрія: недоступні метадані файлу не логуються
+                        # окремо, бо саму перевірку нижче це не змінює, а її
+                        # результат (і WARNING про пошкодження) лог уже містить.
+                    }
+                }
+                $hashedArchiveBytes += $attemptArchiveBytes
+                Write-BRAVOLog -Component 'CLEANUP' -Message (
+                    "Retention: повна перевірка SHA512 generation $($record.GenerationId) " +
+                    "(спроба $hashAttemptCount; verified знайдено $($protectedGenerationIds.Count)/$minimumRetainedCount; " +
+                    "логічний обсяг архівів " +
+                    ($attemptArchiveBytes / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture) + ' МБ)'
+                ) -Level 'INFO'
+                $attemptStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+                $attemptVerified = Test-BRAVOGenerationManifestVerified -Manifest $record.Manifest
+                $attemptStopwatch.Stop()
+                $attemptSeconds = $attemptStopwatch.Elapsed.TotalSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+                if ($attemptVerified) {
                     $protectedGenerationIds += $record.GenerationId
+                    Write-BRAVOLog -Component 'CLEANUP' -Message (
+                        "Retention: generation $($record.GenerationId) — SHA512 збігається, захищено " +
+                        "$($protectedGenerationIds.Count)/$minimumRetainedCount; тривалість $attemptSeconds с"
+                    ) -Level 'INFO'
                     continue
                 }
+                Write-BRAVOLog -Component 'CLEANUP' -Message (
+                    "Retention: generation $($record.GenerationId) — перевірку SHA512 не пройдено; тривалість $attemptSeconds с"
+                ) -Level 'INFO'
                 $corruptGenerationIds += $record.GenerationId
                 Write-BRAVOLog -Component 'CLEANUP' -Message (
                     "Пошкоджена резервна копія $($record.GenerationId): статус COMPLETE, але SHA512 архіву не " +
@@ -1862,6 +2020,8 @@ function Remove-BRAVOExpiredBackupGenerations {
                     "і не видаляється як невдала"
                 ) -Level 'WARNING'
             }
+            $hashStageStopwatch.Stop()
+            $hashStageElapsed = $hashStageStopwatch.Elapsed
         }
 
         foreach ($record in @($records | Sort-Object StartedAt)) {
@@ -1981,18 +2141,28 @@ function Remove-BRAVOExpiredBackupGenerations {
         # сильніше за +, тому без них форматувався ЛИШЕ другий рядок — в
         # операторському лозі HOST-11 перша половина вийшла з літеральними
         # "{0}/{1}/{2}" (діагностика без чисел, помічено на acceptance).
+        # Поля {9}-{12} (#498) лише дописані в кінець: наявні поля і їхній
+        # порядок не змінюються. Обсяг — сума розмірів файлів архівів
+        # перевірених generation, а не виміряний дисковий I/O.
+        $retentionStopwatch.Stop()
         Write-BRAVOLog -Component 'CLEANUP' -Message (
             ("Аудит retention: generation оцінено={0}; захищено (verified)={1} [{2}]; " +
              "пошкоджено (COMPLETE, не пройшли перевірку)={3}; " +
              "збережено (невідомий тип компонента)={4}; " +
              "видалено (COMPLETE, прострочено)={5}; " +
              "видалено (failed/incomplete, прострочено)={6}; " +
-             "помилок видалення={7}; архівів без manifest-а={8}") -f
+             "помилок видалення={7}; архівів без manifest-а={8}; " +
+             "перевірено SHA512 (generation)={9}; логічний обсяг перевірених архівів={10}; " +
+             "тривалість SHA512={11} с; тривалість retention={12} с") -f
             $records.Count, $protectedGenerationIds.Count,
             $(if ($hashVerificationNeeded) { $protectedGenerationIds -join ', ' } else { 'SHA512 не потрібен' }),
             $corruptGenerationIds.Count, $unresolvedGenerationIds.Count,
             $deletedVerifiedExpiredCount, $deletedFailedIncompleteCount,
-            $failedDeletionIds.Count, $unreferencedArchives.Count
+            $failedDeletionIds.Count, $unreferencedArchives.Count,
+            $hashAttemptCount,
+            (($hashedArchiveBytes / 1GB).ToString('0.00', [Globalization.CultureInfo]::InvariantCulture) + " ГБ ($hashedArchiveBytes байт)"),
+            $hashStageElapsed.TotalSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture),
+            $retentionStopwatch.Elapsed.TotalSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
         ) -Level 'INFO'
         return ($failedDeletionIds.Count -eq 0)
     } catch {
@@ -2780,6 +2950,47 @@ function Remove-BRAVOVSSDiskshadowOrphanedShadow {
     }
 }
 
+function Get-BRAVOVSSDiskshadowWorkDirectory {
+    # diskshadow.exe читає сценарій (/s) як ANSI/OEM, а не UTF-8: шлях зі
+    # SET METADATA з кирилицею (ручний запуск з профілю з не-ASCII %TEMP%)
+    # ламається і дає diskshadow exit 3 -> Archive 40. Тому сценарій і
+    # metadata-.cab кладуться лише в каталог із ПОВНІСТЮ ASCII-шляхом:
+    # %TEMP%, якщо він ASCII, інакше %SystemRoot%\Temp (diskshadow і так
+    # потребує адмін-прав; завдання Планувальника під SYSTEM мають
+    # TEMP=C:\Windows\Temp). Той самий принцип ASCII-перевірки, що й у
+    # New-BRAVOManualLaunchers. Немає придатного каталогу -> $null, і
+    # викликач зупиняється керованою помилкою (live-fallback не існує).
+    param(
+        [string]$TempPath = [IO.Path]::GetTempPath(),
+        [string]$SystemRootPath = $env:SystemRoot
+    )
+
+    $asciiPattern = '^[\x20-\x7E]+$'
+    if (-not [string]::IsNullOrWhiteSpace($TempPath) -and $TempPath -cmatch $asciiPattern) {
+        return $TempPath
+    }
+
+    if ([string]::IsNullOrWhiteSpace($SystemRootPath)) {
+        return $null
+    }
+    $systemTemp = Join-Path $SystemRootPath 'Temp'
+    if ($systemTemp -cmatch $asciiPattern -and (Test-Path -LiteralPath $systemTemp -PathType Container)) {
+        $probePath = Join-Path $systemTemp ("BRAVO_diskshadow_probe_{0}.tmp" -f [guid]::NewGuid().ToString("N"))
+        try {
+            [IO.File]::WriteAllText($probePath, 'probe')
+            return $systemTemp
+        } catch {
+            # Каталог недоступний для запису: кандидата відхилено.
+            return $null
+        } finally {
+            if (Test-Path -LiteralPath $probePath -PathType Leaf) {
+                Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    return $null
+}
+
 function New-BRAVOVSSDiskshadowSnapshotSet {
     param([Parameter(Mandatory = $true)][string[]]$VolumeRoots)
 
@@ -2792,7 +3003,16 @@ function New-BRAVOVSSDiskshadowSnapshotSet {
         )
     }
 
-    $scriptPath = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_diskshadow_{0}.txt" -f [guid]::NewGuid().ToString("N"))
+    $workDirectory = Get-BRAVOVSSDiskshadowWorkDirectory
+    if ([string]::IsNullOrWhiteSpace($workDirectory)) {
+        throw (
+            "Багатотомний VSS Snapshot Set потребує diskshadow.exe, який читає сценарій лише в ANSI/OEM, " +
+            "а ні TEMP ($env:TEMP), ні %SystemRoot%\Temp не є доступним каталогом з ASCII-шляхом " +
+            "(типово: ручний запуск з профілю з кирилицею у шляху). Live-архівацію без знімка не виконано. " +
+            "Запустіть архівацію завданням Планувальника (SYSTEM) або задайте ASCII-шлях у TEMP/TMP поточного користувача."
+        )
+    }
+    $scriptPath = Join-Path $workDirectory ("BRAVO_diskshadow_{0}.txt" -f [guid]::NewGuid().ToString("N"))
     # SET METADATA обов'язковий (5.2.1): без нього diskshadow.exe у
     # backup-контексті пише VSS writer metadata .cab з автоіменем
     # (NN-DD.MM.YYYY-HH_--_HOSTNAME.cab) у ПОТОЧНИЙ РОБОЧИЙ КАТАЛОГ
@@ -2802,7 +3022,7 @@ function New-BRAVOVSSDiskshadowSnapshotSet {
     # 2026-08-26). BRAVO ці метадані не використовує (контекст
     # NOWRITERS), тому файл спрямовується в TEMP і прибирається у finally
     # разом зі сценарієм.
-    $metadataPath = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_diskshadow_meta_{0}.cab" -f [guid]::NewGuid().ToString("N"))
+    $metadataPath = Join-Path $workDirectory ("BRAVO_diskshadow_meta_{0}.cab" -f [guid]::NewGuid().ToString("N"))
 
     # Одноразове best-effort прибирання ВЖЕ накопичених metadata-.cab від
     # попередніх версій (до SET METADATA вище): у каталозі комплекту вони
@@ -2841,11 +3061,21 @@ function New-BRAVOVSSDiskshadowSnapshotSet {
     # навіть тоді, коли Snapshot Set створено успішно.
     $lines.Add("EXIT")
 
+    # У сценарії лише літери томів (Get-BRAVOVSSVolumeRoot приймає тільки
+    # X:\), alias і шляхи з $workDirectory — усе ASCII, тож ASCII-кодування
+    # дає ті самі байти, що й UTF-8 без BOM. Перевірка fail-closed: будь-який
+    # інший символ зупинив би запуск до diskshadow, а не зіпсував би шлях.
+    foreach ($scriptLine in $lines) {
+        if ($scriptLine -cnotmatch '^[\x20-\x7E]*$') {
+            throw "Сценарій diskshadow містить не-ASCII символи, які diskshadow.exe прочитає некоректно: $scriptLine"
+        }
+    }
+
     $volumeShadows = $null
     $snapshotSetId = $null
     $knownShadowIds = Get-BRAVOVSSExistingShadowIdMap
     try {
-        [IO.File]::WriteAllLines($scriptPath, $lines.ToArray(), (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllLines($scriptPath, $lines.ToArray(), [Text.Encoding]::ASCII)
 
         $processInfo = New-Object System.Diagnostics.ProcessStartInfo
         $processInfo.FileName = $diskshadowPath
@@ -3375,7 +3605,8 @@ function Remove-BRAVOTemporaryArchiveArtifacts {
     if ([string]::IsNullOrWhiteSpace($TemporaryArchivePath)) {
         return
     }
-    foreach ($artifactPath in @($TemporaryArchivePath, ($TemporaryArchivePath + $hashFileExtension))) {
+    # #561: list-файл виключень 7-Zip (Get-BRAVOArchiveExclusionListPath) — теж артефакт generation.
+    foreach ($artifactPath in @($TemporaryArchivePath, ($TemporaryArchivePath + $hashFileExtension), (Get-BRAVOArchiveExclusionListPath -TemporaryArchivePath $TemporaryArchivePath))) {
         if (Test-Path -LiteralPath $artifactPath -PathType Leaf) {
             try {
                 Remove-Item -LiteralPath $artifactPath -Force -ErrorAction Stop
@@ -3489,6 +3720,128 @@ function Remove-BRAVOOrphanedTemporaryArchiveArtifacts {
     }
 }
 
+function Invoke-BRAVOArchiveCloudPlaceholderPreflight {
+    # #560: віртуальні файли Cloud Files (On-demand sync) у джерелі
+    # MODEL/BLOG/BRAVOEXCH виявляються ДО VSS і 7-Zip. 7-Zip від SYSTEM із
+    # VSS-знімка не може їх прочитати без запущеного клієнта синхронізації й
+    # падав кодом 2 без зрозумілої причини. Сканується живе джерело (дешевше
+    # й без VSS-symlink); вміст файлів не читається, гідратація не
+    # запускається.
+    #   Policy Fail (дефолт) — компонент НЕ архівується, причина
+    #                          CloudPlaceholdersInSource (Blocked=$true);
+    #   Policy Warn          — WARNING і архівація продовжується.
+    # Windows без Cloud Files API (до 10 1709, зокрема Win7) — INFO і пропуск.
+    # -AttributeReader, -OSVersion і -SyncRootRegistryPath — лише для self-test.
+    param(
+        [object[]]$Archives,
+        [string]$Policy,
+        [scriptblock]$AttributeReader,
+        [Version]$OSVersion,
+        [string]$SyncRootRegistryPath,
+        [int]$MaxListed = 20
+    )
+
+    $effectivePolicy = if ([string]::Equals($Policy, 'Warn', [StringComparison]::OrdinalIgnoreCase)) { 'Warn' } else { 'Fail' }
+    $support = if ($null -ne $OSVersion) { Get-BRAVOCloudFilesSupport -OSVersion $OSVersion } else { Get-BRAVOCloudFilesSupport }
+    if (-not $support.Supported) {
+        Write-BRAVOLog -Component 'CLOUDFILES' -Message $support.Reason -Level 'INFO'
+        return @()
+    }
+    $syncRoots = @($(if ([string]::IsNullOrWhiteSpace($SyncRootRegistryPath)) {
+        Get-BRAVOCloudFilesSyncRoots
+    } else {
+        Get-BRAVOCloudFilesSyncRoots -RegistryPath $SyncRootRegistryPath
+    }))
+    $findings = New-Object System.Collections.Generic.List[object]
+    foreach ($archive in @($Archives)) {
+        $type = [string]$archive.Type
+        $stateParameters = @{ Path = [string]$archive.Source; MaxListed = $MaxListed; SyncRoots = $syncRoots }
+        if ($null -ne $AttributeReader) { $stateParameters['AttributeReader'] = $AttributeReader }
+        $state = Get-BRAVOCloudFilesSourceState @stateParameters
+        foreach ($root in @($state.SyncRootsInSource)) {
+            Write-BRAVOLog -Component 'CLOUDFILES' -Level 'WARNING' -Message (
+                "{0}: корінь синхронізації Cloud Files {1} ({2}, On-demand={3}) перетинається з джерелом бекапу {4}" -f
+                $type, $root.Provider, $root.Path, $root.OnDemand, $state.Path)
+        }
+        if ($state.InaccessibleCount -gt 0) {
+            Write-BRAVOLog -Component 'CLOUDFILES' -Level 'WARNING' -Message (
+                "{0}: перевірку віртуальних файлів не виконано для {1} недоступних каталогів джерела {2}" -f
+                $type, $state.InaccessibleCount, $state.Path)
+        }
+        if ($state.PlaceholderCount -eq 0) { continue }
+        $listText = (@($state.Placeholders) -join '; ') + $(if ($state.Truncated) { '; ...' } else { '' })
+        $message = ("{0}: у джерелі {1} віртуальних файлів Cloud Files (On-demand sync): {2}. 7-Zip не прочитає їх без запущеного клієнта синхронізації. Перші: {3}" -f
+            $type, $state.Path, $state.PlaceholderCount, $listText)
+        if ($effectivePolicy -eq 'Fail') {
+            Write-BRAVOLog -Component 'CLOUDFILES' -Level 'ERROR' -Message ("CloudPlaceholdersInSource: {0}. Компонент не архівується (backupConsistency.CloudPlaceholderPolicy = Fail)." -f $message)
+        } else {
+            Write-BRAVOLog -Component 'CLOUDFILES' -Level 'WARNING' -Message ("CloudPlaceholdersInSource: {0}. Архівація продовжується (backupConsistency.CloudPlaceholderPolicy = Warn), 7-Zip може завершитися кодом 2." -f $message)
+        }
+        $findings.Add([pscustomobject]@{
+            Type = $type
+            Policy = $effectivePolicy
+            Blocked = ($effectivePolicy -eq 'Fail')
+            PlaceholderCount = [int]$state.PlaceholderCount
+            Placeholders = @($state.Placeholders)
+            Message = $message
+        })
+    }
+    return @($findings.ToArray())
+}
+
+function Get-BRAVOArchiveCloudPlaceholderRootTypes {
+    # #560: компоненти, корінь джерела яких сам є віртуальним каталогом Cloud
+    # Files. Лише атрибути кореня (Directory.Exists / File.GetAttributes
+    # вміст не перелічують); на ОС без Cloud Files API — порожньо.
+    # -OSVersion і -AttributeReader — лише для self-test.
+    param(
+        [object[]]$Archives,
+        [Version]$OSVersion,
+        [scriptblock]$AttributeReader
+    )
+    $support = if ($null -ne $OSVersion) { Get-BRAVOCloudFilesSupport -OSVersion $OSVersion } else { Get-BRAVOCloudFilesSupport }
+    if (-not $support.Supported) { return @() }
+    $types = New-Object System.Collections.Generic.List[string]
+    foreach ($archive in @($Archives)) {
+        $rootPath = ([string]$archive.Source).TrimEnd('*').TrimEnd('\')
+        if ([string]::IsNullOrWhiteSpace($rootPath)) { continue }
+        try {
+            if (-not [System.IO.Directory]::Exists($rootPath)) { continue }
+            $attributes = if ($null -ne $AttributeReader) {
+                [long](& $AttributeReader (New-Object System.IO.DirectoryInfo($rootPath)))
+            } else {
+                [long][int][System.IO.File]::GetAttributes($rootPath)
+            }
+        } catch {
+            continue
+        }
+        if (Test-BRAVOCloudFilesPlaceholderAttributes -Attributes $attributes) { $types.Add([string]$archive.Type) }
+    }
+    return @($types.ToArray())
+}
+
+function Get-BRAVOArchiveComponentReasons {
+    # #560: {component; reasonCode; reason} для компонентів, чий збій має
+    # класифікований код причини (ToolFailure.ReasonCode). Порядок — за назвою.
+    param([hashtable]$Results)
+    $reasons = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Results) { return @() }
+    foreach ($componentName in @($Results.Keys | Sort-Object)) {
+        $componentEntry = $Results[$componentName]
+        if ($null -eq $componentEntry -or $componentEntry -isnot [System.Collections.IDictionary]) { continue }
+        if (-not $componentEntry.Contains('ToolFailure')) { continue }
+        $toolFailure = $componentEntry['ToolFailure']
+        if ($null -eq $toolFailure -or $null -eq $toolFailure.PSObject.Properties['ReasonCode']) { continue }
+        if ([string]::IsNullOrWhiteSpace([string]$toolFailure.ReasonCode)) { continue }
+        $reasons.Add([ordered]@{
+            component = [string]$componentName
+            reasonCode = [string]$toolFailure.ReasonCode
+            reason = [string]$toolFailure.ReasonText
+        })
+    }
+    return @($reasons.ToArray())
+}
+
 function New-BRAVOArchiveCreationResult {
     # Створення й перевірка цілісності — ДВІ різні події, а не одна.
     # Раніше New-Archive повертав один bool на обидві, тому "архів створено,
@@ -3516,6 +3869,60 @@ function New-BRAVOArchiveCreationResult {
     }
 }
 
+function Get-BRAVOArchiveExclusionListPath {
+    # #561: list-файл виключень поруч із тимчасовим архівом у .work. Ім'я
+    # містить '.partial', тож залишок після краху прибирає штатна зачистка
+    # Remove-BRAVOOrphanedTemporaryArchiveArtifacts.
+    param([string]$TemporaryArchivePath)
+    if ([string]::IsNullOrWhiteSpace($TemporaryArchivePath)) { return $null }
+    return ($TemporaryArchivePath + '.exclude.txt')
+}
+
+function Get-BRAVOArchiveComponentExclusions {
+    # #561: componentSettings.Archive.Exclusions.<Component> або порожньо.
+    # Читання стійке до конфігурації без вузла (старий формат, тестовий seed)
+    # і до hashtable / pscustomobject.
+    param(
+        [Parameter(Mandatory = $true)][string]$Component,
+        [AllowNull()]$ComponentSettings
+    )
+    $current = $ComponentSettings
+    foreach ($segment in @('Archive', 'Exclusions', $Component)) {
+        if ($null -eq $current) { return @() }
+        if ($current -is [System.Collections.IDictionary]) {
+            if (-not $current.Contains($segment)) { return @() }
+            $current = $current[$segment]
+        } else {
+            $property = $current.PSObject.Properties[$segment]
+            if ($null -eq $property) { return @() }
+            $current = $property.Value
+        }
+    }
+    return @(@($current) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
+}
+
+function Write-BRAVOArchiveExclusionList {
+    # #561: перевіряє кожен шаблон тим самим правилом, що й валідатор
+    # конфігурації (Test-BRAVOExclusionPattern), і пише list-файл для 7-Zip
+    # (-xr@<файл> -scsUTF-8): UTF-8 без BOM, один шаблон на рядок. Значення
+    # ніколи не потрапляє в командний рядок. Недопустимий шаблон — виняток
+    # (fail closed): архів без заявлених виключень оператор не замовляв.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string[]]$Patterns
+    )
+    $index = 0
+    foreach ($pattern in $Patterns) {
+        $problem = Test-BRAVOExclusionPattern -Pattern $pattern
+        if ($null -ne $problem) {
+            throw ("виключення архівації [{0}]: {1}" -f $index, $problem)
+        }
+        $index++
+    }
+    $content = ($Patterns -join "`r`n") + "`r`n"
+    [IO.File]::WriteAllText($Path, $content, (New-Object System.Text.UTF8Encoding($false)))
+}
+
 function New-Archive {
     param(
         [string]$SourcePath,
@@ -3526,7 +3933,10 @@ function New-Archive {
         # Точний шлях створюваного файла. Використовується atomic-конвеєром:
         # архів спершу створюється як тимчасовий артефакт у .work і лише
         # після всіх перевірок публікується під фінальним іменем.
-        [string]$FullArchivePath
+        [string]$FullArchivePath,
+        # #561: list-файл виключень (Write-BRAVOArchiveExclusionList) або порожньо.
+        # Порожньо — аргументи 7-Zip байт-у-байт ті самі, що й без виключень.
+        [string]$ExclusionListPath
     )
 
     # Причина відмови для консольного РЕЗУЛЬТАТ (Причина:/Інструмент:/Код
@@ -3587,6 +3997,12 @@ function New-Archive {
 
         # -p без значення вмикає шифрування і читає пароль зі stdin.
         $arguments = "$effectiveArcParams -p `"$fullArchivePath`" `"$SourcePath`""
+        # #561: виключення — лише як шлях до list-файлу (-xr@: рекурсивно, на
+        # будь-якому рівні), кодування імен UTF-8. Самі шаблони в командний
+        # рядок не потрапляють; шлях list-файлу — наш власний каталог .work.
+        if (-not [string]::IsNullOrWhiteSpace($ExclusionListPath)) {
+            $arguments = "$effectiveArcParams -scsUTF-8 `"-xr@$ExclusionListPath`" -p `"$fullArchivePath`" `"$SourcePath`""
+        }
         Write-BRAVOLog -Component 'ARCHIVE' -Message "Команда: $ArcPath $arguments (пароль передається через stdin)" -Level "DEBUG"
         
         $processInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -3736,16 +4152,31 @@ function New-Archive {
             # $lastSevenZipOutput — це був останній непорожній рядок
             # $standardOutput, тобто підмножина того, що виклик вище вже
             # отримує цілим потоком; інших читачів у змінної не було.
+            # #560: відомий збій джерела в stderr (Cloud Files без провайдера,
+            # відмова в доступі, зайнятий файл, задовгий шлях) — код причини й
+            # підказка замість голого "код 2". Невідомий текст — як раніше.
+            $sevenZipFailureReason = Get-BRAVOSevenZipFailureReason -StandardError $errorOutput -StandardOutput $standardOutput
+            $sevenZipErrorText = "7-Zip код {0} — {1}" -f $toolExitInfo.ExitCode, $toolExitInfo.OperatorDescription
+            if ($null -ne $sevenZipFailureReason) {
+                Write-BRAVOLog -Component 'ARCHIVE' -Level 'ERROR' -Message (
+                    "{0}: {1} ({2})" -f $sevenZipFailureReason.ReasonCode, $sevenZipFailureReason.Hint, $sevenZipErrorText)
+                $sevenZipErrorText = "{0}: {1} ({2})" -f $sevenZipFailureReason.ReasonCode, $sevenZipFailureReason.Hint, $sevenZipErrorText
+            }
             $script:lastArchiveToolFailure = [pscustomobject]@{
                 Tool = '7-Zip'
                 ToolExitCodeText = "{0} — {1}" -f $toolExitInfo.ExitCode, $toolExitInfo.OperatorDescription
-                ReasonText = "7-Zip код {0} — {1}" -f $toolExitInfo.ExitCode, $toolExitInfo.OperatorDescription
+                ReasonCode = $(if ($null -ne $sevenZipFailureReason) { [string]$sevenZipFailureReason.ReasonCode } else { $null })
+                ReasonText = $(if ($null -ne $sevenZipFailureReason) {
+                    "{0}: {1}" -f $sevenZipFailureReason.ReasonCode, $sevenZipFailureReason.Hint
+                } else {
+                    "7-Zip код {0} — {1}" -f $toolExitInfo.ExitCode, $toolExitInfo.OperatorDescription
+                })
             }
             return (New-BRAVOArchiveCreationResult `
                 -ArchivePath $fullArchivePath `
                 -ExitCode ([int]$process.ExitCode) `
                 -ErrorStage 'CREATE' `
-                -Error ("7-Zip код {0} — {1}" -f $toolExitInfo.ExitCode, $toolExitInfo.OperatorDescription))
+                -Error $sevenZipErrorText)
         }
     } catch {
         Write-BRAVOLog -Component 'ARCHIVE' -Message "Помилка архiвацiї: $($_.Exception.Message)" -Level "ERROR"
@@ -3785,7 +4216,10 @@ function Invoke-BRAVOComponentBackup {
         [Parameter(Mandatory = $true)][string]$DestinationDirectory,
         [Parameter(Mandatory = $true)][string]$ArchiveName,
         [Parameter(Mandatory = $true)][string]$ArcPath,
-        [string]$ArcParams
+        [string]$ArcParams,
+        # #561: виключення з архіву цього компонента (componentSettings.Archive.
+        # Exclusions.<Component>). Порожньо — 7-Zip запускається як раніше.
+        [string[]]$Exclusions = @()
     )
 
     $result = [pscustomobject]@{
@@ -3840,11 +4274,36 @@ function Invoke-BRAVOComponentBackup {
             return $result
         }
 
-        $creationResult = New-Archive `
-            -SourcePath $SourcePath `
-            -FullArchivePath $result.TemporaryArchivePath `
-            -ArcPath $ArcPath `
-            -ArcParams $ArcParams
+        $exclusionListPath = $null
+        $effectiveExclusions = @(@($Exclusions) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+        if ($effectiveExclusions.Count -gt 0) {
+            $exclusionListPath = Get-BRAVOArchiveExclusionListPath -TemporaryArchivePath $result.TemporaryArchivePath
+            try {
+                Write-BRAVOArchiveExclusionList -Path $exclusionListPath -Patterns $effectiveExclusions
+            } catch {
+                $result.ErrorStage = 'CREATE'
+                $result.Error = "не вдалося застосувати виключення ${Component}: $($_.Exception.Message)"
+                Write-BRAVOLog -Component 'ARCHIVE' -Message $result.Error -Level "ERROR"
+                Remove-BRAVOTemporaryArchiveArtifacts -TemporaryArchivePath $result.TemporaryArchivePath
+                return $result
+            }
+            $exclusionMatch = Get-BRAVOExclusionMatchCount -Path $SourcePath -Patterns $effectiveExclusions
+            Write-BRAVOLog -Component 'ARCHIVE' -Level 'INFO' -Message (
+                "{0}: виключення з архіву ({1}): {2}; збігів у джерелі: файлів {3}, каталогів {4}" -f
+                $Component, $effectiveExclusions.Count, ($effectiveExclusions -join '; '), $exclusionMatch.Files, $exclusionMatch.Directories)
+        }
+        try {
+            $creationResult = New-Archive `
+                -SourcePath $SourcePath `
+                -FullArchivePath $result.TemporaryArchivePath `
+                -ArcPath $ArcPath `
+                -ArcParams $ArcParams `
+                -ExclusionListPath $exclusionListPath
+        } finally {
+            if ($null -ne $exclusionListPath -and (Test-Path -LiteralPath $exclusionListPath -PathType Leaf)) {
+                Remove-Item -LiteralPath $exclusionListPath -Force -ErrorAction SilentlyContinue
+            }
+        }
         $result.CreateSuccess = [bool]$creationResult.CreateSuccess
         $result.IntegritySuccess = [bool]$creationResult.IntegritySuccess
         $result.LegacyBomPasswordFallbackUsed = [bool]$creationResult.LegacyBomPasswordFallbackUsed
@@ -4036,6 +4495,10 @@ function Write-BRAVOBackupGenerationManifest {
             Status = $componentStatus
             ErrorStage = [string]$component.ErrorStage
             Error = [string]$component.Error
+            # #560: код причини (CloudPlaceholdersInSource,
+            # CloudFilesProviderUnavailable, ...) або $null.
+            ReasonCode = $(if ($null -ne $component.PSObject.Properties['ReasonCode'] -and
+                -not [string]::IsNullOrWhiteSpace([string]$component.ReasonCode)) { [string]$component.ReasonCode } else { $null })
         }
     }
 
@@ -4619,8 +5082,24 @@ function Get-BAZASFTPComparison {
         # Знімок циклу запитано, але він не вдався: LocalSnapshot тоді $null,
         # а об'єкти аудиту ДО перевіряються у хмарі в цій самій сесії
         # (Add-BAZASnapshotUnavailableEvidence).
-        [switch]$SnapshotUnavailable
+        [switch]$SnapshotUnavailable,
+        # #561: виключення SFTP-синхронізації компонента. Порожньо — порівняння
+        # як раніше (CompareDirectories з $null-опціями).
+        [string[]]$Exclusions = @()
     )
+
+    # #561: fail closed — шаблон, що потрапив повз валідатор конфігурації,
+    # до WinSCP не передається; порівняння не виконується.
+    foreach ($exclusionPattern in @($Exclusions)) {
+        $exclusionProblem = Test-BRAVOSyncExclusionPattern -Pattern $exclusionPattern
+        if ($null -ne $exclusionProblem) {
+            return [pscustomobject]@{
+                Success = $false
+                Error = "недопустимий шаблон виключення '$exclusionPattern': $exclusionProblem"
+                PendingFiles = @()
+            }
+        }
+    }
 
     $components = Get-BRAVOWinSCPDotNetComponents `
         -WinSCPAssemblyPath ([string]$winSCPAssemblyPath) `
@@ -4676,6 +5155,17 @@ function Get-BAZASFTPComparison {
             }
         }
 
+        # #561: маска виключень передається ЛИШЕ коли список непорожній, тож
+        # без виключень CompareDirectories викликається з $null, як раніше.
+        # Маска діє на обидві сторони порівняння — виключений файл не
+        # потрапляє ні до очікуваних передач, ні до «зайвих» у хмарі.
+        $compareTransferOptions = $null
+        $exclusionMask = ConvertTo-BRAVOWinSCPExclusionMask -Patterns $Exclusions
+        if (-not [string]::IsNullOrEmpty($exclusionMask)) {
+            $compareTransferOptions = New-Object WinSCP.TransferOptions
+            $compareTransferOptions.FileMask = $exclusionMask
+        }
+
         # removeFiles = false: додаткові файли у накопичувальній хмарі
         # не видаляються і не потрапляють до списку очікуваних передач.
         $comparison = @(
@@ -4686,7 +5176,7 @@ function Get-BAZASFTPComparison {
                 $false,
                 $mirror,
                 $criteria,
-                $null
+                $compareTransferOptions
             )
         )
 
@@ -4755,7 +5245,8 @@ function Get-BAZASFTPComparison {
                 -RemotePath $RemotePath `
                 -LocalSnapshot $LocalSnapshot `
                 -LocalPath $LocalPath `
-                -PreAuditPending @($PreAuditPending)
+                -PreAuditPending @($PreAuditPending) `
+                -Exclusions $Exclusions
         } elseif ($SnapshotUnavailable) {
             $comparisonResult = Add-BAZASnapshotUnavailableEvidence `
                 -ComparisonResult $comparisonResult `
@@ -5165,10 +5656,12 @@ function Add-BAZASnapshotConsistencyEvidence {
         # Залишок аудиту ДО: об'єкти під коренем, яких немає у знімку (зникли
         # до обходу), теж перевіряються у хмарі — наявність на диску зараз
         # не доводить, що їх передано.
-        [object[]]$PreAuditPending = @()
+        [object[]]$PreAuditPending = @(),
+        # #561: живе дерево звіряється зі знімком без виключених об'єктів.
+        [string[]]$Exclusions = @()
     )
 
-    $snapshotDrift = Compare-BRAVOBazaLocalSnapshotToLiveTree -Snapshot $LocalSnapshot -LocalDirectory $LocalPath
+    $snapshotDrift = Compare-BRAVOBazaLocalSnapshotToLiveTree -Snapshot $LocalSnapshot -LocalDirectory $LocalPath -Exclusions $Exclusions
     $snapshotOmitted = New-Object System.Collections.Generic.List[object]
     if ([bool]$snapshotDrift.Success -and -not [string]::IsNullOrWhiteSpace($LocalPath) -and
         $null -ne $LocalSnapshot.PSObject.Properties['Directories'] -and $null -ne $LocalSnapshot.Directories) {
@@ -5994,11 +6487,77 @@ function Get-BAZASynchronizationOutcome {
     }
 }
 
+function Get-BAZAComponentExclusionsFromSettings {
+    # #561: список виключень компонента з результату
+    # Get-BRAVOBazaSettingsEffective; відсутня властивість (старий формат
+    # результату, тестова заглушка) = порожній список, без винятку під StrictMode.
+    param(
+        [AllowNull()][object]$Settings,
+        [Parameter(Mandatory = $true)][string]$Component
+    )
+    if ($null -eq $Settings) { return @() }
+    $exclusionsProperty = $Settings.PSObject.Properties['Exclusions']
+    if ($null -eq $exclusionsProperty -or $null -eq $exclusionsProperty.Value) { return @() }
+    $componentProperty = $exclusionsProperty.Value.PSObject.Properties[$Component]
+    if ($null -eq $componentProperty -or $null -eq $componentProperty.Value) { return @() }
+    return @(@($componentProperty.Value) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) } | ForEach-Object { [string]$_ })
+}
+
+function Write-BAZAExclusionsApplied {
+    # #561: один запис у журналі на синхронізацію компонента — які шаблони
+    # застосовано і скільки локальних об'єктів вони пропускають. Порожній
+    # список нічого не пише (журнал без змін). Підрахунок — лише для журналу;
+    # збій обходу не зупиняє синхронізацію.
+    param(
+        [string]$Component,
+        [string]$LocalDirectory,
+        [string[]]$Exclusions = @()
+    )
+    if (@($Exclusions).Count -eq 0) { return }
+    $filesText = 'невідомо'
+    $directoriesText = 'невідомо'
+    try {
+        $matchCount = Get-BRAVOExclusionMatchCount -Path $LocalDirectory -Patterns $Exclusions
+        $filesText = [string]$matchCount.Files
+        $directoriesText = [string]$matchCount.Directories
+        if ([int]$matchCount.Inaccessible -gt 0) {
+            $filesText += " (недоступних каталогів під час підрахунку: $($matchCount.Inaccessible))"
+        }
+    } catch {
+        Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося підрахувати об'єкти, виключені з синхронізації ${Component}: $($_.Exception.Message)" -Level "WARNING"
+    }
+    Write-BRAVOLog -Component 'SFTP' -Message (
+        "Виключення SFTP-синхронізації ${Component}: шаблонів: $(@($Exclusions).Count) ($(@($Exclusions) -join '; ')); " +
+        "пропущено файлів: $filesText; каталогів: $directoriesText"
+    ) -Level "INFO"
+}
+
+function Test-BAZAPathExcludedByPatterns {
+    # #561: шлях виключений, якщо під шаблон потрапляє він сам АБО будь-який
+    # його каталог-предок (збіглий каталог WinSCP/7-Zip пропускає цілком).
+    # Так локальні перевірки (імена, непорожнє джерело) бачать те саме
+    # дерево, що й синхронізація з -filemask.
+    param(
+        [string]$RelativePath,
+        [string[]]$Patterns = @()
+    )
+    if (@($Patterns).Count -eq 0) { return $false }
+    $segments = @(($RelativePath.Replace('/', '\').Trim('\')) -split '\\')
+    $prefix = ''
+    foreach ($segment in $segments) {
+        $prefix = if ($prefix.Length -eq 0) { $segment } else { $prefix + '\' + $segment }
+        if (Test-BRAVOExclusionMatch -RelativePath $prefix -Patterns $Patterns) { return $true }
+    }
+    return $false
+}
+
 function Get-BAZARemoteNameCompatibilityIssues {
     param(
         [string]$LocalPath,
         [int]$MaximumFileUtf8Bytes = 255,
-        [int]$MaximumDirectoryUtf8Bytes = 255
+        [int]$MaximumDirectoryUtf8Bytes = 255,
+        # #561: виключені об'єкти не передаються, тож їхні задовгі імена не є проблемою.
+        [string[]]$Exclusions = @()
     )
 
     $issues = @()
@@ -6010,6 +6569,14 @@ function Get-BAZARemoteNameCompatibilityIssues {
                 -Force `
                 -ErrorAction Stop
         )
+        if (@($Exclusions).Count -gt 0) {
+            $exclusionRoot = ([string]$LocalPath).TrimEnd('\')
+            $localItems = @($localItems | Where-Object {
+                    -not (Test-BAZAPathExcludedByPatterns `
+                            -RelativePath $_.FullName.Substring($exclusionRoot.Length) `
+                            -Patterns $Exclusions)
+                })
+        }
         foreach ($localItem in $localItems) {
             $utf8ByteCount = [System.Text.Encoding]::UTF8.GetByteCount($localItem.Name)
             $maximumUtf8Bytes = if ($localItem.PSIsContainer) {
@@ -6592,7 +7159,10 @@ function Sync-FolderToSFTP {
         [string]$HostKey,
         [string]$LocalDirectory,
         [string]$RemoteDirectory,
-        [string]$ComponentName = "BAZA"
+        [string]$ComponentName = "BAZA",
+        # #561: виключення цього компонента (Synchronization.Exclusions.*).
+        # Порожньо — скрипт WinSCP і порівняння ті самі, що раніше.
+        [string[]]$Exclusions = @()
     )
 
     $script:lastBAZASyncOutcome = $null
@@ -6605,17 +7175,38 @@ function Sync-FolderToSFTP {
 
     Write-BRAVOLog -Component 'SFTP' -Message "Синхронiзацiя каталогу через WinSCP: $LocalDirectory -> $remotePath"
 
+    # #561: fail closed. Шаблон, що потрапив повз валідатор конфігурації, не
+    # передається до WinSCP: синхронізація не починається.
+    $Exclusions = @(@($Exclusions) | Where-Object { -not [string]::IsNullOrEmpty([string]$_) })
+    foreach ($exclusionPattern in $Exclusions) {
+        $exclusionProblem = Test-BRAVOSyncExclusionPattern -Pattern $exclusionPattern
+        if ($null -ne $exclusionProblem) {
+            Write-BRAVOLog -Component 'SFTP' -Message "SFTP-синхронiзацiю $ComponentName заблоковано: недопустимий шаблон виключення '$exclusionPattern' ($exclusionProblem)" -Level "ERROR"
+            return $false
+        }
+    }
+    $exclusionMask = ConvertTo-BRAVOWinSCPExclusionMask -Patterns $Exclusions
+
     if (-not (Test-Path -Path $LocalDirectory -PathType Container)) {
         Write-BRAVOLog -Component 'SFTP' -Message "Локальний каталог не знайдено: $LocalDirectory" -Level "ERROR"
         return $false
     }
 
     if ($synchronizationSafety.RequireNonEmptyBAZASource) {
+        # #561: «порожнє джерело» рахується без виключених об'єктів — інакше
+        # каталог, де лишилися самі виключені файли, пройшов би цей захист.
+        $sourceRootForExclusions = ([string]$LocalDirectory).TrimEnd('\')
         $firstSourceFile = Get-BRAVOFiles `
             -LiteralPath $LocalDirectory `
             -Recurse `
             -Force `
             |
+            Where-Object {
+                $Exclusions.Count -eq 0 -or
+                -not (Test-BAZAPathExcludedByPatterns `
+                        -RelativePath $_.FullName.Substring($sourceRootForExclusions.Length) `
+                        -Patterns $Exclusions)
+            } |
             Select-Object -First 1
         if ($null -eq $firstSourceFile) {
             Write-BRAVOLog -Component 'SFTP' -Message "SFTP-синхронiзацiю $ComponentName заблоковано: локальний каталог порожнiй або недоступний" -Level "ERROR"
@@ -6643,10 +7234,12 @@ function Sync-FolderToSFTP {
     } else {
         255
     }
+    Write-BAZAExclusionsApplied -Component $ComponentName -LocalDirectory $LocalDirectory -Exclusions $Exclusions
     $nameCompatibility = Get-BAZARemoteNameCompatibilityIssues `
         -LocalPath $LocalDirectory `
         -MaximumFileUtf8Bytes $fileNameUtf8Limit `
-        -MaximumDirectoryUtf8Bytes 255
+        -MaximumDirectoryUtf8Bytes 255 `
+        -Exclusions $Exclusions
     Write-BAZARemoteNameCompatibilityAudit `
         -CompatibilityResult $nameCompatibility `
         -ComponentName $ComponentName
@@ -6655,7 +7248,8 @@ function Sync-FolderToSFTP {
         -LocalPath $LocalDirectory `
         -RemotePath $remotePath `
         -RepositorySFTPUrl $RepositorySFTPUrl `
-        -HostKey $HostKey
+        -HostKey $HostKey `
+        -Exclusions $Exclusions
     Write-BAZASFTPComparisonAudit `
         -Comparison $comparisonBefore `
         -Stage "Before" `
@@ -6666,13 +7260,22 @@ function Sync-FolderToSFTP {
     # Не виконуємо mkdir: WinSCP повертає код 1, якщо каталог уже існує,
     # навіть коли option batch continue дозволяє перейти до синхронізації.
     # stat однозначно перевіряє каталог і не створює хибної помилки.
+    # #561: маска виключень — ОКРЕМИЙ ключ -filemask у лапках, лише для
+    # непорожнього списку. Вона не зливається з $sftpSynchronizationOptions
+    # (той — DENY_EXECUTION_CONTROL, не місце для даних користувача). Шаблони
+    # вже перевірено вище: лапок і метасимволів скрипту в масці немає.
+    $exclusionFilemaskToken = if ([string]::IsNullOrEmpty($exclusionMask)) {
+        ''
+    } else {
+        ' -filemask="' + $exclusionMask + '"'
+    }
     $winscpCommand = @"
 option confirm off
 open $RepositorySFTPUrl -hostkey="$HostKey" -timeout=$sftpConnectionTimeoutSeconds
 option batch abort
 stat "$remotePath"
 option batch continue
-synchronize remote $sftpSynchronizationOptions "$LocalDirectory" "$remotePath"
+synchronize remote $sftpSynchronizationOptions$exclusionFilemaskToken "$LocalDirectory" "$remotePath"
 exit
 "@
 
@@ -6717,7 +7320,8 @@ exit
         $cycleSnapshot = Get-BRAVOBazaLocalSnapshot `
             -LocalDirectory $LocalDirectory `
             -IncludeHiddenSystem `
-            -IncludeDirectories
+            -IncludeDirectories `
+            -Exclusions $Exclusions
         # Follow-up #501: межа старту передачі — після знімка, безпосередньо
         # перед стартом WinSCP. Новим вважається лише об'єкт, створений після неї.
         $syncStartBoundary = $null
@@ -6825,7 +7429,8 @@ exit
             -HostKey $HostKey `
             -LocalSnapshot $(if ($cycleSnapshot.Success) { $cycleSnapshot } else { $null }) `
             -PreAuditPending $(if ($null -ne $comparisonBefore -and $comparisonBefore.Success) { @($comparisonBefore.PendingFiles) } else { @() }) `
-            -SnapshotUnavailable:(-not $cycleSnapshot.Success)
+            -SnapshotUnavailable:(-not $cycleSnapshot.Success) `
+            -Exclusions $Exclusions
         $syncOutcome = Get-BAZASynchronizationOutcome `
             -WinSCPExitCode $winSCPExitCode `
             -ComparisonBefore $comparisonBefore `
@@ -6929,7 +7534,8 @@ exit
             -LocalPath $LocalDirectory `
             -RemotePath $remotePath `
             -RepositorySFTPUrl $RepositorySFTPUrl `
-            -HostKey $HostKey
+            -HostKey $HostKey `
+            -Exclusions $Exclusions
         Write-BAZASFTPComparisonAudit `
             -Comparison $comparisonAfterException `
             -Stage "After" `
@@ -6976,7 +7582,9 @@ function New-BRAVOBazaArchiveFullAuditProvider {
         [Parameter(Mandatory = $true)][string]$LocalDirectory,
         [Parameter(Mandatory = $true)][string]$RemotePath,
         [Parameter(Mandatory = $true)][string]$RepositorySFTPUrl,
-        [Parameter(Mandatory = $true)][string]$HostKey
+        [Parameter(Mandatory = $true)][string]$HostKey,
+        # #561: виключення компонента для повного аудиту (та сама маска, що й у sync).
+        [string[]]$Exclusions = @()
     )
 
     $capturedComparisonCommand = Get-Command `
@@ -6991,6 +7599,7 @@ function New-BRAVOBazaArchiveFullAuditProvider {
     $capturedRemotePath = $RemotePath
     $capturedSftpUrl = $RepositorySFTPUrl
     $capturedHostKey = $HostKey
+    $capturedExclusions = @($Exclusions)
 
     return {
         param($Snapshot)
@@ -6998,13 +7607,15 @@ function New-BRAVOBazaArchiveFullAuditProvider {
             -LocalPath $capturedLocalDirectory `
             -RemotePath $capturedRemotePath `
             -RepositorySFTPUrl $capturedSftpUrl `
-            -HostKey $capturedHostKey
+            -HostKey $capturedHostKey `
+            -Exclusions $capturedExclusions
         return & $capturedConvertAuditCommand `
             -ComparisonSuccess $comparison.Success `
             -ComparisonError $comparison.Error `
             -PendingFiles $comparison.PendingFiles `
             -LocalDirectory $capturedLocalDirectory `
-            -LocalSnapshot $Snapshot
+            -LocalSnapshot $Snapshot `
+            -Exclusions $capturedExclusions
     }.GetNewClosure()
 }
 
@@ -7024,16 +7635,23 @@ function Invoke-BRAVOBazaIncrementalSync {
     $normalizedRemoteDirectory = $RemoteDirectory.Replace("\", "/").Trim("/")
     $remotePath = if ([string]::IsNullOrWhiteSpace($normalizedRemoteDirectory)) { "/" } else { "/$normalizedRemoteDirectory" }
 
-    $fullAuditProvider = New-BRAVOBazaArchiveFullAuditProvider `
-        -LocalDirectory $LocalDirectory `
-        -RemotePath $remotePath `
-        -RepositorySFTPUrl $sftpUrl `
-        -HostKey $sftpHostKey
-
     # Одна canonical точка інтерпретації для Archive/Health/DryRun
     # (Get-BRAVOBazaSettingsEffective, BRAVO.ArchiveRuntime) — StateRoot з
     # можливим override, MutationPolicy, FullAuditEnabled/EveryDays.
     $bazaSettingsEffective = Get-BRAVOBazaSettingsEffective
+    # #561: виключення цього компонента з тієї самої точки (читання стійке до
+    # відсутнього вузла). Вони доходять і до повного аудиту (провайдер), і до
+    # сесії синхронізації (знімок/план), тож розходження між ними неможливе.
+    $componentExclusions = Get-BAZAComponentExclusionsFromSettings -Settings $bazaSettingsEffective -Component $Component
+    Write-BAZAExclusionsApplied -Component $Component -LocalDirectory $LocalDirectory -Exclusions $componentExclusions
+
+    $fullAuditProvider = New-BRAVOBazaArchiveFullAuditProvider `
+        -LocalDirectory $LocalDirectory `
+        -RemotePath $remotePath `
+        -RepositorySFTPUrl $sftpUrl `
+        -HostKey $sftpHostKey `
+        -Exclusions $componentExclusions
+
     $mutationPolicy = $bazaSettingsEffective.MutationPolicy
     $autoArchiveMutationThreshold = $bazaSettingsEffective.AutoArchiveMutationThreshold
     $stateRootPath = $bazaSettingsEffective.StateRoot
@@ -7093,7 +7711,8 @@ function Invoke-BRAVOBazaIncrementalSync {
         -FullAuditProvider $fullAuditProvider `
         -FullAuditEveryDays $fullAuditEveryDays `
         -ForceFullAudit:$ForceFullAudit `
-        -WriteCheckpoint
+        -WriteCheckpoint `
+        -Exclusions $componentExclusions
 }
 
 function Invoke-BRAVOBazaCanonicalSync {
@@ -7166,13 +7785,25 @@ function Invoke-BRAVOBazaCanonicalSync {
         }
     } elseif ($mode -eq 'Legacy') {
         Write-BRAVOLog -Component 'SFTP' -Message "BAZA.Mode = Legacy: синхронізація $ComponentName через legacy mirror (synchronize remote -mirror) без MutationPolicy/incremental-стану" -Level "WARNING"
+        # #561: виключення компонента з єдиної точки інтерпретації. Невалідний
+        # шаблон — виняток резолвера: legacy-синхронізація не стартує (fail closed).
+        $legacyExclusions = @()
+        try {
+            $legacyExclusions = @(Get-BAZAComponentExclusionsFromSettings -Settings (Get-BRAVOBazaSettingsEffective) -Component $Component)
+        } catch {
+            $outcome.Error = "виключення SFTP-синхронізації відхилено: $($_.Exception.Message)"
+            Write-BRAVOLog -Component 'SFTP' -Message $outcome.Error -Level "ERROR"
+            $outcome.Status = 'LEGACY_FAILED'
+            return $outcome
+        }
         $legacySuccess = Sync-FolderToSFTP `
             -WinSCPPath $winSCPPath `
             -RepositorySFTPUrl $sftpUrl `
             -HostKey $sftpHostKey `
             -LocalDirectory $LocalDirectory `
             -RemoteDirectory $RemoteDirectory `
-            -ComponentName $ComponentName
+            -ComponentName $ComponentName `
+            -Exclusions $legacyExclusions
         $outcome.Success = [bool]$legacySuccess
         $outcome.Status = if ($outcome.Success) { 'LEGACY_OK' } else { 'LEGACY_FAILED' }
         if ($null -ne $script:lastBAZASyncOutcome) {
@@ -9119,11 +9750,24 @@ function Main {
         }
     }
 
+    # #560: джерело, корінь якого сам є віртуальним каталогом Cloud Files,
+    # визначається лише за атрибутами кореня — ДО Test-PathWithLog ('<src>\*'
+    # розгортає wildcard переліком) і SYSTEM read probe (EnumerateFileSystemEntries).
+    # Перелік такого каталогу запустив би провайдер (гідратація) або впав би під
+    # SYSTEM, і компонент вибув би як «шлях відсутній» замість
+    # CloudPlaceholdersInSource. Для нього обидві перевірки пропускаються, а
+    # рішення ухвалює preflight Cloud Files нижче (рев'ю #560).
+    $cloudPlaceholderRootTypes = @(Get-BRAVOArchiveCloudPlaceholderRootTypes -Archives $enabledArchives)
     foreach ($archive in $enabledArchives) {
-        $sourceAvailable = Test-PathWithLog `
-            -Path $archive.Source `
-            -Description "Джерело архiву $($archive.Type) мiстить данi" `
-            -CreateIfMissing $false
+        $sourceAvailable = if ($cloudPlaceholderRootTypes -contains [string]$archive.Type) {
+            $null = Write-BRAVOLog -Component 'PATHS' -Level 'INFO' -Message ("Джерело архiву {0} ({1}) — віртуальний каталог Cloud Files: перевірку вмісту пропущено, рішення ухвалить preflight Cloud Files" -f $archive.Type, $archive.Source)
+            $true
+        } else {
+            Test-PathWithLog `
+                -Path $archive.Source `
+                -Description "Джерело архiву $($archive.Type) мiстить данi" `
+                -CreateIfMissing $false
+        }
         $destinationAvailable = Test-PathWithLog `
             -Path $archive.Destination `
             -Description "Каталог архiву $($archive.Type)" `
@@ -9285,6 +9929,8 @@ function Main {
 
     $sourceProbeTargets = New-Object System.Collections.Generic.List[object]
     foreach ($archive in $enabledArchives) {
+        # #560: віртуальний корінь Cloud Files не відкриваємо (див. вище).
+        if ($cloudPlaceholderRootTypes -contains [string]$archive.Type) { continue }
         [void]$sourceProbeTargets.Add([pscustomobject]@{
             Path = [string]$archive.Source; Owner = 'Archive'; Component = [string]$archive.Type
         })
@@ -9521,6 +10167,74 @@ function Main {
     $generationFinalizationFailureReason = $null
 
     try {
+        # #560: віртуальні файли Cloud Files у джерелі — до VSS і 7-Zip.
+        # Компонент із ними за політикою Fail отримує власний результат-відмову
+        # (ErrorStage CLOUDFILES, причина CloudPlaceholdersInSource) і в manifest
+        # generation, а решта архівується (generation INCOMPLETE).
+        if ($readyArchives.Count -gt 0) {
+            # Ключ може бути відсутнім у конфігурації, зібраній не канонічним
+            # pipeline (старий формат, тестовий seed): тоді діє дефолт Fail.
+            $cloudPlaceholderPolicy = 'Fail'
+            if ($backupConsistency -is [System.Collections.IDictionary]) {
+                if ($backupConsistency.Contains('CloudPlaceholderPolicy')) { $cloudPlaceholderPolicy = [string]$backupConsistency['CloudPlaceholderPolicy'] }
+            } elseif ($null -ne $backupConsistency -and $null -ne $backupConsistency.PSObject.Properties['CloudPlaceholderPolicy']) {
+                $cloudPlaceholderPolicy = [string]$backupConsistency.CloudPlaceholderPolicy
+            }
+            $cloudPlaceholderFindings = @(Invoke-BRAVOArchiveCloudPlaceholderPreflight `
+                -Archives $readyArchives `
+                -Policy $cloudPlaceholderPolicy)
+            $cloudBlockedTypes = @()
+            foreach ($cloudFinding in @($cloudPlaceholderFindings | Where-Object { $_.Blocked })) {
+                $cloudBlockedTypes += [string]$cloudFinding.Type
+                $cloudArchive = @($readyArchives | Where-Object { [string]$_.Type -eq [string]$cloudFinding.Type })[0]
+                $cloudError = 'CloudPlaceholdersInSource: ' + [string]$cloudFinding.Message
+                $generationResults.Add([pscustomobject]@{
+                    Component = [string]$cloudFinding.Type
+                    GenerationId = $generationId
+                    OriginalSourcePath = [string]$cloudArchive.Source
+                    SnapshotSourcePath = $null
+                    TemporaryArchivePath = $null
+                    ArchivePath = $null
+                    HashPath = $null
+                    CreateSuccess = $false
+                    IntegritySuccess = $false
+                    HashSuccess = $false
+                    ArchiveSize = $null
+                    SHA512 = $null
+                    ErrorStage = 'CLOUDFILES'
+                    Error = $cloudError
+                    ReasonCode = 'CloudPlaceholdersInSource'
+                })
+                $results[[string]$cloudFinding.Type] = @{
+                    ArchiveSuccess = $false
+                    HashSuccess = $false
+                    CreateSuccess = $false
+                    IntegritySuccess = $false
+                    GenerationId = $generationId
+                    ErrorStage = 'CLOUDFILES'
+                    Error = $cloudError
+                    ToolFailure = [pscustomobject]@{
+                        Tool = 'Cloud Files'
+                        ToolExitCodeText = $null
+                        ReasonCode = 'CloudPlaceholdersInSource'
+                        ReasonText = ("CloudPlaceholdersInSource: {0} віртуальних файлів у джерелі {1}" -f $cloudFinding.PlaceholderCount, $cloudFinding.Type)
+                    }
+                }
+                Write-BRAVOArchiveStep `
+                    -Name ("Архівація {0}" -f $cloudFinding.Type) `
+                    -Status 'ERROR' `
+                    -Details ("CloudPlaceholdersInSource: {0} віртуальних файлів" -f $cloudFinding.PlaceholderCount) `
+                    -Duration ([timespan]::Zero)
+                Write-BRAVOOperatorReason `
+                    -Reason ("CloudPlaceholdersInSource: у джерелі {0} віртуальних файлів Cloud Files (On-demand sync)" -f $cloudFinding.PlaceholderCount) `
+                    -Details ("Компонент {0} не архівовано. Вимкніть On-demand для каталогу або зробіть файли «завжди на цьому пристрої»; перелік — у журналі." -f $cloudFinding.Type)
+                $operationFailed = $true
+            }
+            if ($cloudBlockedTypes.Count -gt 0) {
+                $readyArchives = @($readyArchives | Where-Object { $cloudBlockedTypes -notcontains [string]$_.Type })
+            }
+        }
+
         if ($readyArchives.Count -gt 0) {
             Write-Log "==="
             Write-Log "=== VSS SNAPSHOT SET ДЛЯ GENERATION $generationId ==="
@@ -9621,7 +10335,8 @@ function Main {
                     -DestinationDirectory $archive.Destination `
                     -ArchiveName $archiveName `
                     -ArcPath $arcPath `
-                    -ArcParams $archiveParams
+                    -ArcParams $archiveParams `
+                    -Exclusions @(Get-BRAVOArchiveComponentExclusions -Component ([string]$archive.Type) -ComponentSettings $componentSettings)
             } catch {
                 Write-Log "Не вдалося виконати узгоджену VSS-архівацію $($archive.Type): $($_.Exception.Message)" -Level "ERROR"
                 $componentResult = [pscustomobject]@{
@@ -9640,6 +10355,14 @@ function Main {
                     ErrorStage = 'VSS'
                     Error = $_.Exception.Message
                 }
+            }
+            # #560: код причини класифікованого збою 7-Zip — у manifest
+            # generation, щоб Health назвав причину, а не лише етап CREATE.
+            if ($null -ne $script:lastArchiveToolFailure -and
+                $null -ne $script:lastArchiveToolFailure.PSObject.Properties['ReasonCode'] -and
+                -not [string]::IsNullOrWhiteSpace([string]$script:lastArchiveToolFailure.ReasonCode) -and
+                $null -eq $componentResult.PSObject.Properties['ReasonCode']) {
+                $componentResult | Add-Member -NotePropertyName 'ReasonCode' -NotePropertyValue ([string]$script:lastArchiveToolFailure.ReasonCode)
             }
             $generationResults.Add($componentResult)
 
@@ -9738,9 +10461,14 @@ function Main {
             } else {
                 'OK'
             }
+            # #560: код класифікованої причини збою 7-Zip — у Details кроку,
+            # тобто й в історії етапів фінальної події Operations.
+            $archiveStepReasonCode = $(if ($archiveStepStatus -eq 'ERROR' -and $null -ne $script:lastArchiveToolFailure -and
+                $null -ne $script:lastArchiveToolFailure.PSObject.Properties['ReasonCode']) { [string]$script:lastArchiveToolFailure.ReasonCode } else { '' })
             Write-BRAVOArchiveStep `
                 -Name ("Архівація {0}" -f $archive.Type) `
                 -Status $archiveStepStatus `
+                -Details $archiveStepReasonCode `
                 -Duration $archiveStepDuration
 
             # Component-деталі (docs/OPERATOR_CONSOLE_UX.md §2): показуються
@@ -10636,6 +11364,9 @@ function Main {
                 # $emptyDirs (BRAVO.Maintenance.Runtime.ps1). Спрацьовувало на кожному
                 # прогоні: подія в Operations не доходила взагалі.
                 stages = $script:BRAVOArchiveStepHistory.ToArray()
+                # #560: класифіковані причини збою компонентів (код і підказка),
+                # щоб сповіщення Operations несло причину навіть без Health.
+                componentReasons = @(Get-BRAVOArchiveComponentReasons -Results $results)
             }
         }
     } catch {
@@ -10694,13 +11425,21 @@ function Main {
             -GenerationFinalizationFailureReason $generationFinalizationFailureReason
     } elseif ($null -ne $firstFailedComponent) {
         $failedResult = $results[$firstFailedComponent.Type]
-        $summaryReason = switch ([string]$failedResult.ErrorStage) {
+        # #560: класифікована причина (код + підказка) має пріоритет над
+        # загальним текстом етапу — оператор бачить, ЩО робити.
+        $failedToolFailure = $failedResult.ToolFailure
+        $failedReasonCode = $(if ($null -ne $failedToolFailure -and $null -ne $failedToolFailure.PSObject.Properties['ReasonCode']) {
+            [string]$failedToolFailure.ReasonCode
+        } else { '' })
+        $summaryReason = if (-not [string]::IsNullOrWhiteSpace($failedReasonCode)) {
+            "{0} ({1})" -f [string]$failedToolFailure.ReasonText, $firstFailedComponent.Type
+        } else { switch ([string]$failedResult.ErrorStage) {
             'VSS' { "VSS SNAPSHOT SET FAILED for $($firstFailedComponent.Type)" }
             'INTEGRITY' { "Integrity test failed for $($firstFailedComponent.Type)" }
             'HASH' { "SHA512 generation/verification failed for $($firstFailedComponent.Type)" }
             'PUBLISH' { "Atomic publish failed for $($firstFailedComponent.Type)" }
             default { "Не вдалося створити архів $($firstFailedComponent.Type)" }
-        }
+        } }
         $toolFailure = $results[$firstFailedComponent.Type].ToolFailure
         if ($null -ne $toolFailure) {
             $summaryTool = $toolFailure.Tool

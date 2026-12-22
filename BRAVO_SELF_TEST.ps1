@@ -1438,6 +1438,63 @@ function Write-BRAVOSelfTestTimingSummary {
     }
     Write-Host "------------------------------------------------------------------------"
     Write-BRAVOResultBlankLine
+
+    # OPT-02: opt-in профіль (BRAVO_SELFTEST_PROFILE=1), лише ПІСЛЯ незмінного
+    # блоку вище; без змінної середовища друкується тільки він. Нічого не
+    # обгортає й не збирає під час прогону: працює над вже накопиченими
+    # секціями ($script:BRAVOSelfTestSections) і процесними лічильниками
+    # ОС/CLR, тому не впливає ні на тривалість, ні на результат перевірок.
+    # Лічильники ParseFile/читань/дочірніх процесів/Start-Sleep навмисно НЕ
+    # збираються: це потребувало б обгортання сотень викликів або підміни
+    # вбудованих команд, які ізоляційні перевірки (#337) вважають забрудненням.
+    if ($env:BRAVO_SELFTEST_PROFILE -eq '1') {
+        $profileSections = $script:BRAVOSelfTestSections.ToArray()
+        $profileChildMs = @{}
+        $profileTopLevelMs = 0.0
+        foreach ($profileSection in $profileSections) {
+            if ([string]::IsNullOrEmpty($profileSection.Parent)) {
+                $profileTopLevelMs += $profileSection.DurationMs
+            } else {
+                if (-not $profileChildMs.ContainsKey($profileSection.Parent)) { $profileChildMs[$profileSection.Parent] = 0.0 }
+                $profileChildMs[$profileSection.Parent] += $profileSection.DurationMs
+            }
+        }
+        $profileRows = @(foreach ($profileSection in $profileSections) {
+                $profileChild = 0.0
+                if ($profileChildMs.ContainsKey($profileSection.Name)) { $profileChild = $profileChildMs[$profileSection.Name] }
+                [pscustomobject]@{
+                    Name   = $profileSection.Name
+                    Suite  = $profileSection.Suite
+                    Status = $profileSection.Status
+                    Checks = $profileSection.ChecksExecuted
+                    WallMs = $profileSection.DurationMs
+                    SelfMs = $profileSection.DurationMs - $profileChild
+                }
+            })
+        $profileTotalMs = $script:selfTestTotalStopwatch.Elapsed.TotalMilliseconds
+        Write-Host "Profile (BRAVO_SELFTEST_PROFILE=1): top 20 sections by self time"
+        Write-Host "Self = wall секції мінус wall вкладених секцій; час поза секціями не входить."
+        Write-Host "------------------------------------------------------------------------"
+        Write-Host ("{0,-58} {1,-11} {2,7} {3,9} {4,9}" -f 'Section', 'Suite', 'Checks', 'Wall(s)', 'Self(s)')
+        Write-Host "------------------------------------------------------------------------"
+        foreach ($profileRow in @($profileRows | Sort-Object -Property SelfMs -Descending | Select-Object -First 20)) {
+            Write-Host ("{0,-58} {1,-11} {2,7} {3,9:N1} {4,9:N1}" -f `
+                $profileRow.Name, $profileRow.Suite, $profileRow.Checks, ($profileRow.WallMs / 1000.0), ($profileRow.SelfMs / 1000.0))
+        }
+        Write-Host "------------------------------------------------------------------------"
+        Write-Host ("Sections: {0}; top-level sections wall: {1:N1}s of {2:N1}s total; outside sections: {3:N1}s" -f `
+            $profileRows.Count, ($profileTopLevelMs / 1000.0), ($profileTotalMs / 1000.0), (($profileTotalMs - $profileTopLevelMs) / 1000.0))
+        try {
+            $profileProcess = [Diagnostics.Process]::GetCurrentProcess()
+            Write-Host ("Process: peak working set {0:N0} MB; cpu {1:N1}s; managed heap {2:N0} MB; GC gen0/1/2 {3}/{4}/{5}" -f `
+                ($profileProcess.PeakWorkingSet64 / 1MB), $profileProcess.TotalProcessorTime.TotalSeconds,
+                ([GC]::GetTotalMemory($false) / 1MB), [GC]::CollectionCount(0), [GC]::CollectionCount(1), [GC]::CollectionCount(2))
+        } catch {
+            Write-Host ("Process: лічильники недоступні: {0}" -f $_.Exception.Message)
+        }
+        Write-Host "Parse/read/child-process/Start-Sleep лічильники не збираються (див. docs/engineering/selftest-performance/baseline.md)."
+        Write-BRAVOResultBlankLine
+    }
 }
 
 # P0 fail-fast/telemetry: канонічний ЄДИНИЙ фінальний reporting/exit
@@ -2333,6 +2390,108 @@ function Get-BRAVOSelfTestAstTypePredicate {
     return $predicate
 }
 
+# Предикат "ім'я вузла належить набору" для FindAll (OPT-03/OPT-07): теж
+# компілюється в .NET-делегат, а не викликає scriptblock на кожному вузлі.
+# Пропускає ЗАВЖДИ FunctionDefinitionAst, а VariableExpressionAst і CommandAst -
+# лише коли VariablePath.UserPath / GetCommandName() є в наборі (порівняння
+# за правилами самого набору). Це фільтр-надмножина: подальша класифікація
+# вузлів лишається в аналізаторі без змін. Кешу тут немає: набір залежить від
+# конкретного аналізу, предикат будується щоразу.
+function Get-BRAVOSelfTestAstNameFilterPredicate {
+    param([Parameter(Mandatory = $true)][System.Collections.Generic.HashSet[string]]$Name)
+
+    $predicate = $null
+    try {
+        $nodeParameter = [Linq.Expressions.Expression]::Parameter([Management.Automation.Language.Ast], 'node')
+        $setConstant = [Linq.Expressions.Expression]::Constant($Name, [System.Collections.Generic.HashSet[string]])
+        $containsMethod = [System.Collections.Generic.HashSet[string]].GetMethod('Contains', [Type[]]@([string]))
+        $variableType = [Management.Automation.Language.VariableExpressionAst]
+        $commandType = [Management.Automation.Language.CommandAst]
+        $userPath = [Linq.Expressions.Expression]::Property(
+            [Linq.Expressions.Expression]::Property([Linq.Expressions.Expression]::Convert($nodeParameter, $variableType), 'VariablePath'),
+            'UserPath')
+        $commandName = [Linq.Expressions.Expression]::Call(
+            [Linq.Expressions.Expression]::Convert($nodeParameter, $commandType),
+            $commandType.GetMethod('GetCommandName', [Type[]]@()))
+        $variableTest = [Linq.Expressions.Expression]::AndAlso(
+            [Linq.Expressions.Expression]::TypeIs($nodeParameter, $variableType),
+            [Linq.Expressions.Expression]::Call($setConstant, $containsMethod, [Linq.Expressions.Expression[]]@($userPath)))
+        $commandTest = [Linq.Expressions.Expression]::AndAlso(
+            [Linq.Expressions.Expression]::TypeIs($nodeParameter, $commandType),
+            [Linq.Expressions.Expression]::Call($setConstant, $containsMethod, [Linq.Expressions.Expression[]]@($commandName)))
+        $body = [Linq.Expressions.Expression]::OrElse(
+            [Linq.Expressions.Expression]::OrElse(
+                [Linq.Expressions.Expression]::TypeIs($nodeParameter, [Management.Automation.Language.FunctionDefinitionAst]),
+                $variableTest),
+            $commandTest)
+        $predicate = [Linq.Expressions.Expression]::Lambda(
+            [Func[Management.Automation.Language.Ast, bool]],
+            $body,
+            [Linq.Expressions.ParameterExpression[]]@($nodeParameter)
+        ).Compile()
+    } catch {
+        # Linq.Expressions недоступні: повільніший предикат з тією самою семантикою.
+        $fallbackNames = $Name
+        $predicate = {
+            param($node)
+            if ($node -is [Management.Automation.Language.FunctionDefinitionAst]) { return $true }
+            if ($node -is [Management.Automation.Language.VariableExpressionAst]) { return $fallbackNames.Contains($node.VariablePath.UserPath) }
+            if ($node -is [Management.Automation.Language.CommandAst]) {
+                $fallbackCommandName = $node.GetCommandName()
+                return ($null -ne $fallbackCommandName -and $fallbackNames.Contains($fallbackCommandName))
+            }
+            return $false
+        }.GetNewClosure()
+    }
+    return $predicate
+}
+
+# Предикат "форма визначення" для FindAll (OPT-03/OPT-07): FunctionDefinitionAst
+# і змінні, чий безпосередній батько може зробити їх ціллю присвоєння,
+# змінною foreach чи параметром (Assignment, Convert, ArrayLiteral, ForEach,
+# Parameter). Надмножина справжніх визначень: точну перевірку (Left,
+# Variable, вкладення Convert/ArrayLiteral) робить сам аналізатор.
+function Get-BRAVOSelfTestAstDefinitionShapePredicate {
+    $parentTypes = @(
+        [Management.Automation.Language.AssignmentStatementAst],
+        [Management.Automation.Language.ConvertExpressionAst],
+        [Management.Automation.Language.ArrayLiteralAst],
+        [Management.Automation.Language.ForEachStatementAst],
+        [Management.Automation.Language.ParameterAst])
+    $predicate = $null
+    try {
+        $nodeParameter = [Linq.Expressions.Expression]::Parameter([Management.Automation.Language.Ast], 'node')
+        $parentExpression = [Linq.Expressions.Expression]::Property($nodeParameter, 'Parent')
+        $parentTest = $null
+        foreach ($parentType in $parentTypes) {
+            $typeTest = [Linq.Expressions.Expression]::TypeIs($parentExpression, $parentType)
+            if ($null -eq $parentTest) { $parentTest = $typeTest } else { $parentTest = [Linq.Expressions.Expression]::OrElse($parentTest, $typeTest) }
+        }
+        $body = [Linq.Expressions.Expression]::OrElse(
+            [Linq.Expressions.Expression]::TypeIs($nodeParameter, [Management.Automation.Language.FunctionDefinitionAst]),
+            [Linq.Expressions.Expression]::AndAlso(
+                [Linq.Expressions.Expression]::TypeIs($nodeParameter, [Management.Automation.Language.VariableExpressionAst]),
+                $parentTest))
+        $predicate = [Linq.Expressions.Expression]::Lambda(
+            [Func[Management.Automation.Language.Ast, bool]],
+            $body,
+            [Linq.Expressions.ParameterExpression[]]@($nodeParameter)
+        ).Compile()
+    } catch {
+        $fallbackParentTypes = $parentTypes
+        $predicate = {
+            param($node)
+            if ($node -is [Management.Automation.Language.FunctionDefinitionAst]) { return $true }
+            if (-not ($node -is [Management.Automation.Language.VariableExpressionAst])) { return $false }
+            foreach ($fallbackParentType in $fallbackParentTypes) {
+                if ($node.Parent -is $fallbackParentType) { return $true }
+            }
+            return $false
+        }.GetNewClosure()
+    }
+    return $predicate
+}
+
 # #219 (частина B): ЗОВНІШНІЙ try охоплює і основне тіло, і хвіст. Його
 # catch/finally — гарантований термінальний шлях: будь-який виняток поза
 # секціями або збій самого звіту закінчується звітом (чи мінімальним
@@ -3073,6 +3232,411 @@ $broken = Invoke-SuspensionScenario -LogPath (Join-Path $TestRoot 'broken.log') 
     } finally {
         if (Test-Path -LiteralPath $toolIntegrityTestRoot -PathType Container) {
             [IO.Directory]::Delete($toolIntegrityTestRoot, $true)
+        }
+    }
+
+    # #498 regression tests (added after the implementation, not TDD):
+    # Get-BRAVOFileHash hashes via FileStream (1 MiB buffer) instead of Get-FileHash.
+    # Module-qualified calls (#219): the global export may be cleared in -Suite runs.
+    $fileHashTestRoot = Join-Path `
+        -Path ([IO.Path]::GetTempPath()) `
+        -ChildPath ("BRAVO_FILEHASH_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+    try {
+        [void][IO.Directory]::CreateDirectory($fileHashTestRoot)
+        $fileHashAlgorithms = @("MD5", "SHA1", "SHA256", "SHA384", "SHA512")
+        $fileHashHexLengths = @{ MD5 = 32; SHA1 = 40; SHA256 = 64; SHA384 = 96; SHA512 = 128 }
+        $fileHashNoBom = New-Object Text.UTF8Encoding($false)
+
+        # 1. Oracle comparison across sizes and algorithms.
+        $fileHashOracleMismatch = ""
+        # One FIPS-aware algorithm list, used by every algorithm loop below
+        # (MD5CryptoServiceProvider throws on FIPS-enforcing hosts).
+        $fileHashSelectAlgorithms = {
+            param([bool]$FipsOnly)
+            if ($FipsOnly) {
+                return @($fileHashAlgorithms | Where-Object { $_ -ne "MD5" })
+            }
+            return @($fileHashAlgorithms)
+        }
+        $fileHashFipsOnly = [bool][System.Security.Cryptography.CryptoConfig]::AllowOnlyFipsAlgorithms
+        $fileHashSupportedAlgorithms = @(& $fileHashSelectAlgorithms $fileHashFipsOnly)
+        $fileHashOracleNote = ""
+        if ($fileHashFipsOnly) {
+            $fileHashOracleNote = " (MD5 skipped: FIPS-only host)"
+        }
+        try {
+            $fileHashRandom = New-Object System.Random(498)
+            $fileHashGetFileHash = Get-Command -Name "Get-FileHash" -CommandType Cmdlet, Function -ErrorAction SilentlyContinue
+            foreach ($fileHashSize in @(0, 1, 4095, 4096, 4097, 1048575, 1048576, 1048577, 3158073)) {
+                $fileHashBytes = New-Object byte[] $fileHashSize
+                $fileHashRandom.NextBytes($fileHashBytes)
+                $fileHashOraclePath = Join-Path $fileHashTestRoot ("oracle_{0}.bin" -f $fileHashSize)
+                [IO.File]::WriteAllBytes($fileHashOraclePath, $fileHashBytes)
+                foreach ($fileHashAlg in $fileHashSupportedAlgorithms) {
+                    $fileHashOracleHasher = New-Object -TypeName ("System.Security.Cryptography.{0}CryptoServiceProvider" -f $fileHashAlg)
+                    try {
+                        $fileHashExpected = ([BitConverter]::ToString($fileHashOracleHasher.ComputeHash([IO.File]::ReadAllBytes($fileHashOraclePath)))).Replace("-", "")
+                    } finally {
+                        $fileHashOracleHasher.Dispose()
+                    }
+                    $fileHashActual = [string](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashOraclePath -Algorithm $fileHashAlg).Hash
+                    if ($fileHashActual -cne $fileHashExpected) {
+                        $fileHashOracleMismatch = "size=$fileHashSize alg=$fileHashAlg actual=$fileHashActual expected=$fileHashExpected"
+                        break
+                    }
+                    if ($null -ne $fileHashGetFileHash) {
+                        $fileHashBuiltin = [string](& $fileHashGetFileHash -LiteralPath $fileHashOraclePath -Algorithm $fileHashAlg).Hash
+                        if ($fileHashActual -cne $fileHashBuiltin) {
+                            $fileHashOracleMismatch = "size=$fileHashSize alg=$fileHashAlg actual=$fileHashActual Get-FileHash=$fileHashBuiltin"
+                            break
+                        }
+                    }
+                }
+                if ($fileHashOracleMismatch -ne "") { break }
+            }
+        } catch {
+            $fileHashOracleMismatch = "exception: $($_.Exception.Message)"
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashOracleMismatch -eq "") `
+            -Name "Compatibility/FileHashMatchesOracleAllAlgorithms" `
+            -Failure "Get-BRAVOFileHash differs from the CryptoServiceProvider/Get-FileHash oracle: $fileHashOracleMismatch$fileHashOracleNote"
+
+        # 2. Known-answer SHA512.
+        $fileHashKatEmpty = Join-Path $fileHashTestRoot "kat_empty.bin"
+        $fileHashKatAbc = Join-Path $fileHashTestRoot "kat_abc.bin"
+        [IO.File]::WriteAllBytes($fileHashKatEmpty, (New-Object byte[] 0))
+        [IO.File]::WriteAllText($fileHashKatAbc, "abc", $fileHashNoBom)
+        $fileHashKatEmptyActual = [string](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashKatEmpty -Algorithm SHA512).Hash
+        $fileHashKatAbcActual = [string](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashKatAbc -Algorithm SHA512).Hash
+        Test-BRAVOCondition `
+            -Condition (
+                $fileHashKatEmptyActual -ceq "CF83E1357EEFB8BDF1542850D66D8007D620E4050B5715DC83F4A921D36CE9CE47D0D13C5D85F2B0FF8318D2877EEC2F63B931BD47417A81A538327AF927DA3E" -and
+                $fileHashKatAbcActual -ceq "DDAF35A193617ABACC417349AE20413112E6FA4E89A97EA20A9EEEE64B55D39A2192992A274FC1A836BA3C23A3FEEBBD454D4423643CE80E2A9AC94FA54CA49F"
+            ) `
+            -Name "Compatibility/FileHashKnownAnswerSha512" `
+            -Failure "SHA512 known answers differ: empty=$fileHashKatEmptyActual abc=$fileHashKatAbcActual"
+
+        # 3. Literal bracket path.
+        $fileHashBracketDir = Join-Path $fileHashTestRoot "[x]"
+        [void][IO.Directory]::CreateDirectory($fileHashBracketDir)
+        $fileHashBracketPath = Join-Path $fileHashBracketDir "a[1].bin"
+        [IO.File]::WriteAllText($fileHashBracketPath, "abc", $fileHashNoBom)
+        $fileHashBracketActual = ""
+        try {
+            $fileHashBracketActual = [string](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashBracketPath -Algorithm SHA512).Hash
+        } catch {
+            $fileHashBracketActual = "exception: $($_.Exception.Message)"
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashBracketActual -ceq $fileHashKatAbcActual -and $fileHashBracketActual.Length -eq 128) `
+            -Name "Compatibility/FileHashLiteralBracketPath" `
+            -Failure "a path with [ ] must be treated literally; got: $fileHashBracketActual"
+
+        # 4. Missing file throws.
+        $fileHashMissingThrew = $false
+        try {
+            [void](BRAVO.Compatibility\Get-BRAVOFileHash -Path (Join-Path $fileHashTestRoot "missing.bin") -Algorithm SHA256)
+        } catch {
+            $fileHashMissingThrew = $true
+        }
+        Test-BRAVOCondition `
+            -Condition $fileHashMissingThrew `
+            -Name "Compatibility/FileHashMissingFileThrows" `
+            -Failure "a missing file must throw, as Get-FileHash does"
+
+        # 5. Directory returns nothing, without an exception.
+        $fileHashDirThrew = $false
+        $fileHashDirResult = "unset"
+        try {
+            $fileHashDirResult = BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashBracketDir -Algorithm SHA256
+        } catch {
+            $fileHashDirThrew = $true
+        }
+        Test-BRAVOCondition `
+            -Condition (-not $fileHashDirThrew -and $null -eq $fileHashDirResult) `
+            -Name "Compatibility/FileHashDirectoryReturnsNothing" `
+            -Failure "a directory must produce no output and no exception (threw=$fileHashDirThrew)"
+
+        # 6/7/8. Sharing behaviour and handle release.
+        $fileHashShareRaw = New-Object byte[] 70000
+        (New-Object System.Random(7)).NextBytes($fileHashShareRaw)
+        $fileHashSharePath = Join-Path $fileHashTestRoot "share.bin"
+        [IO.File]::WriteAllBytes($fileHashSharePath, $fileHashShareRaw)
+        $fileHashShareExpected = ""
+        $fileHashShareHasher = New-Object -TypeName System.Security.Cryptography.SHA256CryptoServiceProvider
+        try {
+            $fileHashShareExpected = ([BitConverter]::ToString($fileHashShareHasher.ComputeHash($fileHashShareRaw))).Replace("-", "")
+        } finally {
+            $fileHashShareHasher.Dispose()
+        }
+
+        $fileHashLockThrew = $false
+        $fileHashLockReleaseOpened = $false
+        $fileHashLockStream = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            try {
+                [void](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashSharePath -Algorithm SHA256)
+            } catch {
+                $fileHashLockThrew = $true
+            }
+        } finally {
+            $fileHashLockStream.Dispose()
+        }
+        Test-BRAVOCondition `
+            -Condition $fileHashLockThrew `
+            -Name "Compatibility/FileHashExclusiveLockThrows" `
+            -Failure "a file exclusively locked (FileShare.None) by another handle must make hashing throw"
+
+        $fileHashReaderOk = $false
+        $fileHashReaderHash = ""
+        $fileHashReaderStream = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            try {
+                $fileHashReaderHash = [string](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashSharePath -Algorithm SHA256).Hash
+                $fileHashReaderOk = ($fileHashReaderHash -ceq $fileHashShareExpected)
+            } catch {
+                $fileHashReaderHash = "exception: $($_.Exception.Message)"
+            }
+        } finally {
+            $fileHashReaderStream.Dispose()
+        }
+        Test-BRAVOCondition `
+            -Condition $fileHashReaderOk `
+            -Name "Compatibility/FileHashConcurrentReaderSucceeds" `
+            -Failure "hashing must succeed while another reader (Read/Share.Read) holds the file; got: $fileHashReaderHash"
+
+        $fileHashReleaseAfterSuccess = $false
+        $fileHashReleaseAfterFailure = $false
+        try {
+            [void](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashSharePath -Algorithm SHA256)
+            $fileHashProbe = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $fileHashProbe.Dispose()
+            $fileHashReleaseAfterSuccess = $true
+        } catch {
+            $fileHashReleaseAfterSuccess = $false
+        }
+        $fileHashFailLock = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            try {
+                [void](BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashSharePath -Algorithm SHA256)
+            } catch {
+                $null = $_
+            }
+        } finally {
+            $fileHashFailLock.Dispose()
+        }
+        try {
+            $fileHashProbe2 = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $fileHashProbe2.Dispose()
+            $fileHashReleaseAfterFailure = $true
+        } catch {
+            $fileHashReleaseAfterFailure = $false
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashReleaseAfterSuccess -and $fileHashReleaseAfterFailure) `
+            -Name "Compatibility/FileHashReleasesHandle" `
+            -Failure "the file handle must be released after a successful call (ok=$fileHashReleaseAfterSuccess) and after a failed call (ok=$fileHashReleaseAfterFailure)"
+
+        # 9. Result shape.
+        $fileHashShapeProblem = ""
+        foreach ($fileHashAlg in $fileHashSupportedAlgorithms) {
+            $fileHashShape = BRAVO.Compatibility\Get-BRAVOFileHash -Path $fileHashSharePath -Algorithm $fileHashAlg
+            $fileHashShapeNames = @($fileHashShape.PSObject.Properties | ForEach-Object { $_.Name })
+            foreach ($fileHashShapeProp in @("Algorithm", "Hash", "Path")) {
+                if ($fileHashShapeNames -notcontains $fileHashShapeProp) {
+                    $fileHashShapeProblem = "$fileHashAlg missing property $fileHashShapeProp"
+                }
+            }
+            if ($fileHashShapeProblem -eq "") {
+                if ([string]$fileHashShape.Algorithm -cne $fileHashAlg) {
+                    $fileHashShapeProblem = "$fileHashAlg Algorithm=$($fileHashShape.Algorithm)"
+                } elseif ([string]$fileHashShape.Hash -cnotmatch '^[0-9A-F]+$') {
+                    $fileHashShapeProblem = "$fileHashAlg Hash not uppercase hex: $($fileHashShape.Hash)"
+                } elseif (([string]$fileHashShape.Hash).Length -ne $fileHashHexLengths[$fileHashAlg]) {
+                    $fileHashShapeProblem = "$fileHashAlg Hash length $(([string]$fileHashShape.Hash).Length)"
+                } elseif ([string]$fileHashShape.Path -cne [IO.Path]::GetFullPath($fileHashSharePath)) {
+                    $fileHashShapeProblem = "$fileHashAlg Path=$($fileHashShape.Path)"
+                }
+            }
+            if ($fileHashShapeProblem -ne "") { break }
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashShapeProblem -eq "") `
+            -Name "Compatibility/FileHashResultShape" `
+            -Failure "unexpected result shape: $fileHashShapeProblem$fileHashOracleNote"
+
+        # 9a. FIPS-aware algorithm selection (FIPS cannot be enabled on the test host).
+        $fileHashFipsSelected = @(& $fileHashSelectAlgorithms $true)
+        $fileHashNonFipsSelected = @(& $fileHashSelectAlgorithms $false)
+        Test-BRAVOCondition `
+            -Condition ((($fileHashFipsSelected -join ",") -ceq "SHA1,SHA256,SHA384,SHA512") -and (($fileHashNonFipsSelected -join ",") -ceq "MD5,SHA1,SHA256,SHA384,SHA512")) `
+            -Name "Compatibility/FileHashFipsAlgorithmSelection" `
+            -Failure "FIPS selection must drop only MD5 (fips=$($fileHashFipsSelected -join ',') non-fips=$($fileHashNonFipsSelected -join ','))"
+
+        # 9b. No algorithm loop may iterate the unfiltered list.
+        $fileHashFipsLoopProblem = ""
+        try {
+            $fileHashSelfText = [IO.File]::ReadAllText((Join-Path $root "BRAVO_SELF_TEST.ps1"))
+            $fileHashUnfilteredLoops = [regex]::Matches($fileHashSelfText, ('foreach\s*\(\s*\$\w+\s+in\s+' + '\$fileHash' + 'Algorithms\s*\)'))
+            if ($fileHashUnfilteredLoops.Count -gt 0) {
+                $fileHashFipsLoopProblem = "$($fileHashUnfilteredLoops.Count) unfiltered loop(s), first: $($fileHashUnfilteredLoops[0].Value)"
+            }
+        } catch {
+            $fileHashFipsLoopProblem = "exception: $($_.Exception.Message)"
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashFipsLoopProblem -eq "") `
+            -Name "Compatibility/FileHashFipsFilterAppliedToAllLoops" `
+            -Failure "every Get-BRAVOFileHash algorithm loop must use the FIPS-filtered list: $fileHashFipsLoopProblem"
+
+        # 11. Failures are terminating even with no outer try (separate runspace).
+        $fileHashTermProblem = ""
+        $fileHashTermLock = $null
+        try {
+            $fileHashTermModulePath = Join-Path $root "modules\BRAVO.Compatibility\BRAVO.Compatibility.psm1"
+            $fileHashTermScript = 'param($ModulePath, $TargetPath) Import-Module -Name $ModulePath -Force -DisableNameChecking; $r = BRAVO.Compatibility\Get-BRAVOFileHash -Path $TargetPath; "REACHED"'
+            $fileHashTermInvoke = {
+                param([string]$TargetPath)
+                $ps = [powershell]::Create()
+                $outcome = @{ Output = @(); Threw = $false; HadErrors = $false }
+                try {
+                    [void]$ps.AddScript($fileHashTermScript).AddArgument($fileHashTermModulePath).AddArgument($TargetPath)
+                    try {
+                        $outcome.Output = @($ps.Invoke() | ForEach-Object { [string]$_ })
+                    } catch {
+                        $outcome.Threw = $true
+                    }
+                    $outcome.HadErrors = [bool]$ps.HadErrors
+                } finally {
+                    $ps.Dispose()
+                }
+                return $outcome
+            }
+            $fileHashTermLock = New-Object System.IO.FileStream($fileHashSharePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $fileHashTermLocked = & $fileHashTermInvoke $fileHashSharePath
+            $fileHashTermLock.Dispose()
+            $fileHashTermLock = $null
+            $fileHashTermMissing = & $fileHashTermInvoke (Join-Path $fileHashTestRoot "missing_term.bin")
+            $fileHashTermDir = & $fileHashTermInvoke $fileHashBracketDir
+            foreach ($fileHashTermCase in @(@("locked", $fileHashTermLocked), @("missing", $fileHashTermMissing))) {
+                $fileHashTermOutcome = $fileHashTermCase[1]
+                if ($fileHashTermOutcome.Output -contains "REACHED") {
+                    $fileHashTermProblem += "$($fileHashTermCase[0]): REACHED printed after failure; "
+                }
+                if (-not ($fileHashTermOutcome.Threw -or $fileHashTermOutcome.HadErrors)) {
+                    $fileHashTermProblem += "$($fileHashTermCase[0]): no error reported; "
+                }
+            }
+            if (-not ($fileHashTermDir.Output -contains "REACHED") -or $fileHashTermDir.Threw -or $fileHashTermDir.HadErrors) {
+                $fileHashTermProblem += "directory control: REACHED=$($fileHashTermDir.Output -contains 'REACHED') threw=$($fileHashTermDir.Threw) hadErrors=$($fileHashTermDir.HadErrors); "
+            }
+        } catch {
+            $fileHashTermProblem += "exception: $($_.Exception.Message)"
+        } finally {
+            if ($null -ne $fileHashTermLock) { $fileHashTermLock.Dispose() }
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashTermProblem -eq "") `
+            -Name "Compatibility/FileHashFailureIsTerminatingWithoutOuterTry" `
+            -Failure "failures must stop a caller without an outer try, and a directory must reach the next statement: $fileHashTermProblem"
+
+        # 10. Static contract over the function body.
+        $fileHashStaticProblem = ""
+        try {
+            $fileHashParseTokens = $null
+            $fileHashParseErrors = $null
+            $fileHashModuleAst = [System.Management.Automation.Language.Parser]::ParseFile(
+                (Join-Path $root "modules\BRAVO.Compatibility\BRAVO.Compatibility.psm1"),
+                [ref]$fileHashParseTokens,
+                [ref]$fileHashParseErrors)
+            $fileHashFunctionAst = @($fileHashModuleAst.FindAll({
+                        param($node)
+                        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                        $node.Name -eq "Get-BRAVOFileHash"
+                    }, $true)) | Select-Object -First 1
+            if ($null -eq $fileHashFunctionAst) {
+                $fileHashStaticProblem = "function Get-BRAVOFileHash not found"
+            } else {
+                $fileHashBodyText = $fileHashFunctionAst.Body.Extent.Text
+                $fileHashCommandNames = @($fileHashFunctionAst.Body.FindAll({
+                            param($node)
+                            $node -is [System.Management.Automation.Language.CommandAst]
+                        }, $true) | ForEach-Object { $_.GetCommandName() })
+                $fileHashBufferAssignment = @($fileHashFunctionAst.Body.FindAll({
+                            param($node)
+                            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                            $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                            $node.Left.VariablePath.UserPath -eq "bufferSize"
+                        }, $true)) | Select-Object -First 1
+                $fileHashBufferValue = 0
+                if ($null -ne $fileHashBufferAssignment -and
+                    $fileHashBufferAssignment.Right -is [System.Management.Automation.Language.CommandExpressionAst] -and
+                    $fileHashBufferAssignment.Right.Expression -is [System.Management.Automation.Language.ConstantExpressionAst]) {
+                    $fileHashBufferValue = [long]$fileHashBufferAssignment.Right.Expression.Value
+                }
+                $fileHashStreamCommand = @($fileHashFunctionAst.Body.FindAll({
+                            param($node)
+                            $node -is [System.Management.Automation.Language.CommandAst] -and
+                            $node.GetCommandName() -eq "New-Object" -and
+                            $node.Extent.Text.Contains("System.IO.FileStream")
+                        }, $true)) | Select-Object -First 1
+                $fileHashShareReadFound = $false
+                if ($null -ne $fileHashStreamCommand) {
+                    $fileHashShareReadFound = (@($fileHashStreamCommand.FindAll({
+                                    param($node)
+                                    $node -is [System.Management.Automation.Language.MemberExpressionAst] -and
+                                    $node.Static -and
+                                    $node.Expression -is [System.Management.Automation.Language.TypeExpressionAst] -and
+                                    $node.Expression.TypeName.FullName -eq "System.IO.FileShare" -and
+                                    $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] -and
+                                    $node.Member.Value -eq "Read"
+                                }, $true)).Count -gt 0)
+                }
+                $fileHashFnStart = $fileHashFunctionAst.Extent.StartOffset
+                $fileHashFnEnd = $fileHashFunctionAst.Extent.EndOffset
+                $fileHashReadWriteTokens = @($fileHashParseTokens | Where-Object {
+                        $_.Kind -ne [System.Management.Automation.Language.TokenKind]::Comment -and
+                        $_.Extent.StartOffset -ge $fileHashFnStart -and
+                        $_.Extent.EndOffset -le $fileHashFnEnd -and
+                        $_.Text -like "*ReadWrite*"
+                    })
+                $fileHashCatchThrows = (@($fileHashFunctionAst.Body.FindAll({
+                                param($node)
+                                $node -is [System.Management.Automation.Language.CatchClauseAst] -and
+                                @($node.Body.FindAll({
+                                            param($inner)
+                                            $inner -is [System.Management.Automation.Language.ThrowStatementAst]
+                                        }, $true)).Count -gt 0
+                            }, $true)).Count -gt 0)
+                if ($fileHashCommandNames -contains "Get-FileHash") {
+                    $fileHashStaticProblem = "calls Get-FileHash"
+                } elseif (-not $fileHashBodyText.Contains("System.IO.FileStream")) {
+                    $fileHashStaticProblem = "no System.IO.FileStream"
+                } elseif (-not $fileHashBodyText.Contains("SequentialScan")) {
+                    $fileHashStaticProblem = "no SequentialScan"
+                } elseif (-not $fileHashShareReadFound) {
+                    $fileHashStaticProblem = "FileStream New-Object arguments lack [System.IO.FileShare]::Read"
+                } elseif ($fileHashReadWriteTokens.Count -gt 0) {
+                    $fileHashStaticProblem = "non-comment token contains ReadWrite"
+                } elseif (-not $fileHashCatchThrows) {
+                    $fileHashStaticProblem = "no catch clause containing a throw statement"
+                } elseif (-not $fileHashBodyText.Contains("CryptoServiceProvider")) {
+                    $fileHashStaticProblem = "no CryptoServiceProvider"
+                } elseif ($fileHashBufferValue -lt 1048576) {
+                    $fileHashStaticProblem = "bufferSize literal is $fileHashBufferValue (< 1048576 or not an integer literal)"
+                }
+            }
+        } catch {
+            $fileHashStaticProblem = "exception: $($_.Exception.Message)"
+        }
+        Test-BRAVOCondition `
+            -Condition ($fileHashStaticProblem -eq "") `
+            -Name "Compatibility/FileHashStaticContract" `
+            -Failure "Get-BRAVOFileHash static contract violated: $fileHashStaticProblem"
+    } finally {
+        if (Test-Path -LiteralPath $fileHashTestRoot -PathType Container) {
+            [IO.Directory]::Delete($fileHashTestRoot, $true)
         }
     }
 
@@ -9046,6 +9610,9 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
             "Get-BRAVOCollisionSafeGenerationId",
             "New-BRAVOTemporaryArchivePath",
             "Remove-BRAVOTemporaryArchiveArtifacts",
+            "Get-BRAVOArchiveExclusionListPath",
+            "Get-BRAVOArchiveComponentExclusions",
+            "Write-BRAVOArchiveExclusionList",
             "Write-BRAVOFinalHashFile",
             "Invoke-BRAVOComponentBackup",
             "Remove-BRAVOWinSCPSensitiveTemporaryScript",
@@ -15964,11 +16531,85 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         ) `
         -Name "Scheduler/HealthScheduleIsConfigOwned" `
         -Failure "інсталятор не повинен змінювати інтервал health-check; джерелом правди є BRAVO.config"
+    # #482: AST-перевірка тіла Set-BRAVOProtectedRuntimeAcl (а не Contains по файлу):
+    # (a) повний обхід дерева (while + Get-ChildItem) завершується ДО циклу застосування ACL;
+    # (b) цикл foreach ($runtimeItem in $runtimeItems) перед Set-Acl викликає
+    #     Get-BRAVOReparsePointInPathChain -Path $runtimeItem;
+    # (c) перевірка ланцюга кореня/предків (з throw) стоїть ДО першого Set-Acl і до обходу.
+    # (e) кожен каталог перед переліком проходить strict-перевірку ланцюга (усередині while).
+    # (d) після повного обходу й ДО циклу застосування є throw (reparse point усередині дерева фатальний).
+    $runtimeAclAstErrors = $null
+    $runtimeAclAst = [Management.Automation.Language.Parser]::ParseInput(
+        $taskInstallScriptText, [ref]$null, [ref]$runtimeAclAstErrors)
+    $runtimeAclFunction = @($runtimeAclAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Set-BRAVOProtectedRuntimeAcl'
+    }, $true) | Select-Object -First 1)
+    $runtimeAclRecursiveOk = $false
+    if ($runtimeAclFunction.Count -eq 1) {
+        $runtimeAclBody = $runtimeAclFunction[0].Body
+        $runtimeAclCommands = @($runtimeAclBody.FindAll({
+            param($node) $node -is [Management.Automation.Language.CommandAst]
+        }, $true))
+        $runtimeAclWhile = @($runtimeAclBody.FindAll({
+            param($node) $node -is [Management.Automation.Language.WhileStatementAst]
+        }, $true) | Where-Object {
+            @($_.Body.FindAll({
+                param($inner)
+                $inner -is [Management.Automation.Language.CommandAst] -and
+                $inner.GetCommandName() -eq 'Get-ChildItem'
+            }, $true)).Count -gt 0
+        } | Select-Object -First 1)
+        $runtimeAclForeach = @($runtimeAclBody.FindAll({
+            param($node)
+            $node -is [Management.Automation.Language.ForEachStatementAst] -and
+            $node.Variable.VariablePath.UserPath -eq 'runtimeItem' -and
+            $node.Condition.Extent.Text -eq '$runtimeItems'
+        }, $true) | Select-Object -First 1)
+        $runtimeAclChainCalls = @($runtimeAclCommands | Where-Object {
+            $_.GetCommandName() -eq 'Get-BRAVOReparsePointInPathChain'
+        })
+        $runtimeAclSetAcl = @($runtimeAclCommands | Where-Object { $_.GetCommandName() -eq 'Set-Acl' })
+        if ($runtimeAclWhile.Count -eq 1 -and $runtimeAclForeach.Count -eq 1 -and
+            $runtimeAclChainCalls.Count -ge 2 -and $runtimeAclSetAcl.Count -ge 1) {
+            $rootChain = $runtimeAclChainCalls | Sort-Object { $_.Extent.StartOffset } | Select-Object -First 1
+            $itemChain = @($runtimeAclChainCalls | Where-Object {
+                $_.Extent.StartOffset -ge $runtimeAclForeach[0].Body.Extent.StartOffset -and
+                $_.Extent.EndOffset -le $runtimeAclForeach[0].Body.Extent.EndOffset -and
+                $_.Extent.Text -match '-Path\s+\$runtimeItem\b'
+            } | Select-Object -First 1)
+            $firstSetAcl = ($runtimeAclSetAcl | Sort-Object { $_.Extent.StartOffset } | Select-Object -First 1)
+            $rootThrows = @($runtimeAclBody.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.ThrowStatementAst] -and
+                $node.Extent.StartOffset -gt $rootChain.Extent.StartOffset -and
+                $node.Extent.StartOffset -lt $runtimeAclWhile[0].Extent.StartOffset
+            }, $true)).Count -ge 1
+            $whileChainOk = @($runtimeAclWhile[0].Body.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.CommandAst] -and
+                $node.GetCommandName() -eq 'Get-BRAVOReparsePointInPathChain' -and
+                $node.Extent.Text -match '-Strict'
+            }, $true)).Count -ge 1
+            $innerThrows = @($runtimeAclBody.FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.ThrowStatementAst] -and
+                $node.Extent.StartOffset -ge $runtimeAclWhile[0].Extent.EndOffset -and
+                $node.Extent.StartOffset -lt $runtimeAclForeach[0].Extent.StartOffset
+            }, $true)).Count -ge 1
+            $runtimeAclRecursiveOk = (
+                $itemChain.Count -eq 1 -and $rootThrows -and $innerThrows -and $whileChainOk -and
+                $rootChain.Extent.StartOffset -lt $runtimeAclWhile[0].Extent.StartOffset -and
+                $runtimeAclWhile[0].Extent.EndOffset -le $runtimeAclForeach[0].Extent.StartOffset -and
+                $itemChain[0].Extent.StartOffset -lt $firstSetAcl.Extent.StartOffset -and
+                $firstSetAcl.Extent.StartOffset -ge $runtimeAclForeach[0].Body.Extent.StartOffset -and
+                $firstSetAcl.Extent.EndOffset -le $runtimeAclForeach[0].Body.Extent.EndOffset
+            )
+        }
+    }
     Test-BRAVOCondition `
-        -Condition (
-            $taskInstallScriptText.Contains('Get-ChildItem -LiteralPath $resolvedRoot -Force -Recurse') -and
-            $taskInstallScriptText.Contains('foreach ($runtimeItem in $runtimeItems)')
-        ) `
+        -Condition $runtimeAclRecursiveOk `
         -Name "Scheduler/ProtectedRuntimeRecursiveAcl" `
         -Failure "ACL hardening має застосовуватися до всіх наявних дочірніх файлів runtime"
     Test-BRAVOCondition `
@@ -16268,6 +16909,8 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     # Пошук по AST, а не підрядком: інакше тест ловив би власні пояснювальні
     # коментарі — на цих граблях ця гілка вже стояла двічі.
     $collapsedJsonUsages = @()
+    $jsonArrayExpressionPredicate = Get-BRAVOSelfTestAstTypePredicate -Type @([System.Management.Automation.Language.ArrayExpressionAst])
+    $jsonPipelinePredicate = Get-BRAVOSelfTestAstTypePredicate -Type @([System.Management.Automation.Language.PipelineAst])
     # -Include мовчки ігнорується разом із -LiteralPath, тому фільтруємо
     # розширення самі; LOGS виключено окремо — там лежить відкритий
     # transcript цього ж прогону.
@@ -16277,31 +16920,34 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
             $_.FullName -notlike '*\local-backups\*' -and
             $_.FullName -notlike '*\LOGS\*'
         })) {
-        $jsonScriptAst = [System.Management.Automation.Language.Parser]::ParseFile(
-            $jsonScriptPath.FullName, [ref]$null, [ref]$null
-        )
-        $collapsedNode = $jsonScriptAst.Find(
-            {
-                param($node)
-                if ($node -isnot [System.Management.Automation.Language.ArrayExpressionAst]) {
-                    return $false
+        # Файли, які Root/Parser уже розібрав, беруться з кешу прогону; решта
+        # (ci, deploy, Tools...) розбирається напряму й не потрапляє в кеш, щоб
+        # не роздувати купу.
+        if ($script:BRAVOSelfTestParsedFileCache.ContainsKey($jsonScriptPath.FullName)) {
+            $jsonScriptAst = (Get-BRAVOSelfTestParsedFile -Path $jsonScriptPath.FullName).Ast
+        } else {
+            $jsonScriptAst = [System.Management.Automation.Language.Parser]::ParseFile(
+                $jsonScriptPath.FullName, [ref]$null, [ref]$null
+            )
+        }
+        # Предикат на кожному вузлі файлу - виклик scriptblock-а на мільйонах
+        # вузлів; тип вузла відбирає компільований делегат, а сама умова
+        # перевіряється лише на знайдених @(...) / конвеєрах. Результат той
+        # самий: перший за обходом @(...), у якому є потрібний конвеєр.
+        $collapsedNode = $null
+        foreach ($arrayNode in @($jsonScriptAst.FindAll($jsonArrayExpressionPredicate, $true))) {
+            # Всередині @() шукаємо конвеєр, останній елемент якого —
+            # виклик ConvertFrom-Json. Саме він і згортає масив.
+            foreach ($pipelineNode in @($arrayNode.SubExpression.FindAll($jsonPipelinePredicate, $true))) {
+                if ($pipelineNode.PipelineElements.Count -gt 1 -and
+                    ($pipelineNode.PipelineElements[-1] -is [System.Management.Automation.Language.CommandAst]) -and
+                    ([string]$pipelineNode.PipelineElements[-1].GetCommandName()) -eq 'ConvertFrom-Json') {
+                    $collapsedNode = $arrayNode
+                    break
                 }
-                # Всередині @() шукаємо конвеєр, останній елемент якого —
-                # виклик ConvertFrom-Json. Саме він і згортає масив.
-                $inner = $node.SubExpression.Find(
-                    {
-                        param($pipelineNode)
-                        $pipelineNode -is [System.Management.Automation.Language.PipelineAst] -and
-                        $pipelineNode.PipelineElements.Count -gt 1 -and
-                        ($pipelineNode.PipelineElements[-1] -is [System.Management.Automation.Language.CommandAst]) -and
-                        ([string]$pipelineNode.PipelineElements[-1].GetCommandName()) -eq 'ConvertFrom-Json'
-                    },
-                    $true
-                )
-                return ($null -ne $inner)
-            },
-            $true
-        )
+            }
+            if ($null -ne $collapsedNode) { break }
+        }
         if ($null -ne $collapsedNode) {
             $collapsedJsonUsages += $jsonScriptPath.Name
         }
@@ -17747,6 +18393,14 @@ $global:BRAVOOrchestrationProbeCanary = $Scenario
 $probeResultPath = Join-Path $ProbeRoot 'result.json'
 $probeUtf8 = New-Object Text.UTF8Encoding($false)
 try {
+    # Похідні рядки з незмінних файлів репозиторію (runtime 845 КБ + ServiceCycle/
+    # ServiceRecovery + stubs) будуються ОДИН раз на дочірній процес і далі лише
+    # читаються сценаріями (рядки, не AST). Раніше кожен із ~55 сценаріїв заново
+    # парсив усе це (OPT-08). Збій побудови не кешується: кожен сценарій знову
+    # кине ту саму помилку й отримає ProbeError (fail-closed). Файл runtime.ps1,
+    # seed, scenario-seed, Import-Module -Force і виклик точки входу лишаються
+    # посценарними.
+    if ($null -eq $script:probeShared) {
     $probeRuntimeText = [IO.File]::ReadAllText(
         (Join-Path $RepositoryRoot 'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1'), [Text.Encoding]::UTF8)
     $probeParseErrors = $null
@@ -17816,6 +18470,15 @@ try {
         [void]$probeRegion.Remove($probeDefinition.Extent.StartOffset - $probeRegionStart, $probeLength)
         [void]$probeRegion.Insert($probeDefinition.Extent.StartOffset - $probeRegionStart, (' ' * $probeLength))
     }
+    $script:probeShared = @{
+        ParamBlockText = [string]$probeAst.ParamBlock.Extent.Text
+        FunctionTexts = [string]($probeFunctionTexts -join "`n`n")
+        Stubs = [string]$probeStubs
+        RegionText = [string]$probeRegion.ToString()
+        FinallyText = [string]('} finally ' + $probeOuterTry.Finally.Extent.Text)
+    }
+    }
+    $probeShared = $script:probeShared
 
     $probeEventsPath = Join-Path $ProbeRoot 'events.txt'
     # ThrowInSizeCheck: exchangAPI зупинена до прогону. #349 *InitiallyStopped:
@@ -18006,18 +18669,18 @@ try {
         $probeScenarioSeedFile = [IO.File]::ReadAllText($probeScenarioSeedPath, [Text.Encoding]::UTF8)
     }
     $probeGenerated = @(
-        $probeAst.ParamBlock.Extent.Text,
+        $probeShared.ParamBlockText,
         'function Invoke-BRAVOMaintenanceOrchestrationProbe {',
         'Set-StrictMode -Version 2.0',
-        ($probeFunctionTexts -join "`n`n"),
-        $probeStubs,
+        $probeShared.FunctionTexts,
+        $probeShared.Stubs,
         $probeScenarioSeed,
         [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $ProbeRoot) 'seed.ps1'), [Text.Encoding]::UTF8),
         $probeRestoreSeed,
         $probeScenarioSeedFile,
         'try {',
-        $probeRegion.ToString(),
-        ('} finally ' + $probeOuterTry.Finally.Extent.Text),
+        $probeShared.RegionText,
+        $probeShared.FinallyText,
         '}',
         'Invoke-BRAVOMaintenanceOrchestrationProbe'
     ) -join "`n"
@@ -19670,11 +20333,33 @@ $credentialSettings = $null
 $operationsReportingSettings = $null
 '@
             $healthOrchestrationProbeScript = @'
+param([string]$Scenarios, [string]$RepositoryRoot, [string]$ProbeParent)
+# Усі сценарії в ОДНОМУ дочірньому процесі (раніше: процес на сценарій; OPT-08).
+# Ізоляція сценарію: власний дочірній scope (& { }), власні ProbeRoot, runtime.ps1
+# і result.json, свіжий Import-Module -Force, глобальні змінні сценарію
+# прибираються перед наступним (так само, як у пробі Maintenance). Канарки
+# ізоляції: сценарій, що побачив слід попереднього, пише ProbeError (fail-closed).
+$probeBaselineGlobals = @{}
+foreach ($probeGlobal in @(Get-Variable -Scope Global)) { $probeBaselineGlobals[$probeGlobal.Name] = $true }
+foreach ($probeScenarioName in @($Scenarios -split ',')) {
+    do {
+        try {
+            & {
 param([string]$Scenario, [string]$RepositoryRoot, [string]$ProbeRoot)
 $ErrorActionPreference = 'Stop'
+$probeLeaks = @()
+if ($null -ne (Get-Variable -Name 'probeIsolationCanary' -ErrorAction SilentlyContinue)) { $probeLeaks += 'probeIsolationCanary' }
+if ($null -ne (Get-Variable -Name 'BRAVOOrchestrationProbeCanary' -Scope Global -ErrorAction SilentlyContinue)) { $probeLeaks += 'global:BRAVOOrchestrationProbeCanary' }
+$probeIsolationCanary = $Scenario
+$global:BRAVOOrchestrationProbeCanary = $Scenario
 $probeResultPath = Join-Path $ProbeRoot 'result.json'
 $probeUtf8 = New-Object Text.UTF8Encoding($false)
 try {
+    # Похідні рядки з незмінних файлів репозиторію будуються один раз на дочірній
+    # процес (рядки, не AST); збій побудови не кешується (кожен сценарій знову
+    # отримає ту саму помилку). runtime.ps1, seed, Import-Module -Force і точка
+    # входу лишаються посценарними.
+    if ($null -eq $script:probeShared) {
     $probeRuntimeText = [IO.File]::ReadAllText(
         (Join-Path $RepositoryRoot 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1'), [Text.Encoding]::UTF8)
     $probeParseErrors = $null
@@ -19737,6 +20422,17 @@ try {
         [void]$probeRegion.Remove($probeDefinition.Extent.StartOffset - $probeRegionStart, $probeLength)
         [void]$probeRegion.Insert($probeDefinition.Extent.StartOffset - $probeRegionStart, (' ' * $probeLength))
     }
+    $script:probeShared = @{
+        ParamBlockText = [string]$probeAst.ParamBlock.Extent.Text
+        WrapperParamText = [string]$probeWrapper.Body.ParamBlock.Extent.Text
+        LeadingText = [string]($probeLeadingTexts -join "`n")
+        FunctionTexts = [string]($probeFunctionTexts -join "`n`n")
+        Stubs = [string]$probeStubs
+        RegionText = [string]$probeRegion.ToString()
+        GuardText = [string]$probeGuard.Extent.Text
+    }
+    }
+    $probeShared = $script:probeShared
 
     $probeEventsPath = Join-Path $ProbeRoot 'events.txt'
     $probeTemporaryRoot = Join-Path $ProbeRoot 'TEMP'
@@ -19766,18 +20462,18 @@ try {
         ('$probeHostKey = ''{0}''' -f $(if ($Scenario -eq 'InvalidHostKey') { 'ssh-ed25519 255 self-test' } else { 'ssh-ed25519 255 SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AbCdE' }))
     ) -join "`n"
     $probeGenerated = @(
-        $probeAst.ParamBlock.Extent.Text,
+        $probeShared.ParamBlockText,
         'function Invoke-BRAVOHealth {',
-        $probeWrapper.Body.ParamBlock.Extent.Text,
+        $probeShared.WrapperParamText,
         'Set-StrictMode -Version 2.0',
-        ($probeLeadingTexts -join "`n"),
-        ($probeFunctionTexts -join "`n`n"),
-        $probeStubs,
+        $probeShared.LeadingText,
+        $probeShared.FunctionTexts,
+        $probeShared.Stubs,
         $probeScenarioSeed,
         [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $ProbeRoot) 'seed.ps1'), [Text.Encoding]::UTF8),
-        $probeRegion.ToString(),
+        $probeShared.RegionText,
         '}',
-        $probeGuard.Extent.Text
+        $probeShared.GuardText
     ) -join "`n"
     $probeGeneratedPath = Join-Path $ProbeRoot 'runtime.ps1'
     [IO.File]::WriteAllText($probeGeneratedPath, $probeGenerated, (New-Object Text.UTF8Encoding($true)))
@@ -19821,7 +20517,22 @@ try {
 } catch {
     $probeResult = [pscustomobject]@{ ProbeError = [string]$_.Exception.Message }
 }
+if (@($probeLeaks).Count -gt 0) {
+    $probeResult = [pscustomobject]@{ ProbeError = ('ізоляцію сценарію порушено: ' + (@($probeLeaks) -join ', ')) }
+}
 [IO.File]::WriteAllText($probeResultPath, ($probeResult | ConvertTo-Json -Compress -Depth 4), $probeUtf8)
+            } -Scenario $probeScenarioName -RepositoryRoot $RepositoryRoot -ProbeRoot (Join-Path $ProbeParent $probeScenarioName)
+        } catch {
+            # result.json не записано: батьківська частина дасть ProbeError.
+            $null = $_
+        }
+    } while ($false)
+    foreach ($probeGlobal in @(Get-Variable -Scope Global)) {
+        if (-not $probeBaselineGlobals.ContainsKey($probeGlobal.Name)) {
+            Remove-Variable -Name $probeGlobal.Name -Scope Global -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
 '@
             $healthOrchestrationUtf8 = New-Object Text.UTF8Encoding($false)
             [IO.File]::WriteAllText((Join-Path $healthOrchestrationRoot 'stubs.ps1'), $healthOrchestrationStubs, $healthOrchestrationUtf8)
@@ -19830,17 +20541,21 @@ try {
             [IO.File]::WriteAllText($healthOrchestrationProbePath, $healthOrchestrationProbeScript, (New-Object Text.UTF8Encoding($true)))
             $healthOrchestrationHost = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
             $healthOrchestrationResults = @{}
-            foreach ($healthOrchestrationScenario in @(
-                    'Happy', 'HappyNoSlack', 'Failures', 'FailuresNoSlack', 'ToolIntegrity',
-                    'ToolIntegritySftpDisabled', 'ToolIntegrityWinScpBusy',
-                    'WinScpBusy', 'NotificationFailure', 'EnvironmentPrivilege', 'MonitoringDisabled', 'InsecureWebhook',
-                    'InvalidHostKey'
-                )) {
+            $healthOrchestrationScenarios = @(
+                'Happy', 'HappyNoSlack', 'Failures', 'FailuresNoSlack', 'ToolIntegrity',
+                'ToolIntegritySftpDisabled', 'ToolIntegrityWinScpBusy',
+                'WinScpBusy', 'NotificationFailure', 'EnvironmentPrivilege', 'MonitoringDisabled', 'InsecureWebhook',
+                'InvalidHostKey'
+            )
+            foreach ($healthOrchestrationScenario in $healthOrchestrationScenarios) {
+                [void][IO.Directory]::CreateDirectory((Join-Path $healthOrchestrationRoot $healthOrchestrationScenario))
+            }
+            # Один дочірній процес на всі сценарії (ізоляція сценаріїв — у probe.ps1).
+            $null = & $healthOrchestrationHost -NoLogo -NoProfile -NonInteractive `
+                -ExecutionPolicy Bypass -File $healthOrchestrationProbePath `
+                -Scenarios ($healthOrchestrationScenarios -join ',') -RepositoryRoot $root -ProbeParent $healthOrchestrationRoot
+            foreach ($healthOrchestrationScenario in $healthOrchestrationScenarios) {
                 $healthOrchestrationScenarioRoot = Join-Path $healthOrchestrationRoot $healthOrchestrationScenario
-                [void][IO.Directory]::CreateDirectory($healthOrchestrationScenarioRoot)
-                $null = & $healthOrchestrationHost -NoLogo -NoProfile -NonInteractive `
-                    -ExecutionPolicy Bypass -File $healthOrchestrationProbePath `
-                    -Scenario $healthOrchestrationScenario -RepositoryRoot $root -ProbeRoot $healthOrchestrationScenarioRoot
                 $healthOrchestrationResultPath = Join-Path $healthOrchestrationScenarioRoot 'result.json'
                 $healthOrchestrationResults[$healthOrchestrationScenario] = if (Test-Path -LiteralPath $healthOrchestrationResultPath -PathType Leaf) {
                     [IO.File]::ReadAllText($healthOrchestrationResultPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -25827,6 +26542,12 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
     # (Test-BRAVOSevenZipArchiveSpecificFailure, BRAVO.Compatibility), а
     # обидва споживачі викликають його. Дубль у двох модулях уже розходився б
     # при наступній правці одного з них (fail-open в одному шляху).
+    # #560: Get-BRAVOSevenZipFailureReason (BRAVO.Compatibility) — другий,
+    # ЯВНО дозволений власник літерала 'being used by another process'. Він
+    # не вирішує «архів чи середовище» для перевірки цілісності (це лише
+    # канонічний класифікатор нижче), а дає код причини й підказку оператору
+    # для збою СТВОРЕННЯ архіву (SourceFileLocked). Будь-який третій власник —
+    # провал, як і раніше.
     $sz394LiteralOwners = New-Object System.Collections.Generic.List[string]
     $sz394CallersFound = New-Object System.Collections.Generic.List[string]
     $sz394CanonicalName = 'Test-BRAVOSevenZipArchiveSpecificFailure'
@@ -25878,9 +26599,10 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
     $sz394DistinctOwners = @($sz394LiteralOwners | Sort-Object -Unique)
     Test-BRAVOCondition `
         -Condition (
-            $sz394LiteralOwners.Count -eq 2 -and
-            $sz394DistinctOwners.Count -eq 1 -and
-            $sz394DistinctOwners[0] -ceq "BRAVO.Compatibility.psm1:$sz394CanonicalName" -and
+            @($sz394LiteralOwners | Where-Object { $_ -ceq "BRAVO.Compatibility.psm1:$sz394CanonicalName" }).Count -eq 2 -and
+            @($sz394LiteralOwners | Where-Object { $_ -ceq 'BRAVO.Compatibility.psm1:Get-BRAVOSevenZipFailureReason' }).Count -eq 1 -and
+            $sz394LiteralOwners.Count -eq 3 -and
+            $sz394DistinctOwners.Count -eq 2 -and
             $sz394CallersFound.Contains('BRAVO.ArchiveHelpers.psm1:Test-SevenZipArchiveIntegrity') -and
             $sz394CallersFound.Contains('BRAVO.Compatibility.psm1:Invoke-BRAVOSevenZipIntegrityTest')
         ) `
@@ -31985,6 +32707,1142 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
         -Name "TaskDefinition/WrongRunLevelFails" `
         -Failure "невідповідний RunLevel має фіксуватися проти expected"
 
+    # --- TaskConfigPath/*: #281 / #154 (B5) read-only доказ — які завдання BRAVO
+    # досі передають -ConfigPath на legacy BRAVO.config. Реальний модуль
+    # BRAVO.SchedulerDiagnostics на синтетичних XML-завданнях і фальшивій папці
+    # Планувальника (без справжнього Task Scheduler); правило «legacy primary» —
+    # канонічний Test-BravoLegacyConfiguration loader-а (передається валідатором).
+    & {
+        $legacyScanFixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_SELFTEST_CFGPATH_{0}" -f [guid]::NewGuid().ToString('N'))
+        try {
+            $scanModule = Import-Module -Name (Join-Path $root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1') -Force -PassThru -ErrorAction Stop
+            $scanLoaderModule = New-BRAVOSelfTestRuntimeModule `
+                -SourceText ([IO.File]::ReadAllText((Join-Path $root 'BRAVO_CONFIG_LOADER.ps1'), [Text.Encoding]::UTF8)) `
+                -FunctionNames @('Test-BravoLegacyConfiguration')
+            $scanValidator = {
+                param($Path, $Root)
+                & $scanLoaderModule { param($a, $b) Test-BravoLegacyConfiguration -ConfigPath $a -ConfigRoot $b } $Path $Root
+            }.GetNewClosure()
+
+            $scanRuntime = Join-Path $legacyScanFixtureRoot 'runtime'
+            # SEC-001: файлову систему сканер відкриває лише всередині TrustedRuntimeRoot ($scanRuntime) — конфігурації
+            # фікстури лежать під ним; $scanOutside (поза коренем) і $scanRuntime2 (спільний префікс імені) — ні.
+            $scanCfg = Join-Path $scanRuntime 'cfg'
+            $scanOdd = Join-Path $scanRuntime 'Конфіг сайту №1'
+            $scanOutside = Join-Path $legacyScanFixtureRoot 'outside'
+            $scanRuntime2 = $scanRuntime + '2'
+            foreach ($scanDir in @($scanRuntime, $scanCfg, $scanOdd, $scanOutside, $scanRuntime2)) { [void][IO.Directory]::CreateDirectory($scanDir) }
+            # #496 B3: NoConfigPath вимагає, щоб текст цільового скрипта доводив виклик loader-а з -DisallowLegacyPrimaryAutoDetect;
+            # фікстури, що мають давати NoConfigPath (ARCHIV, ALIAS2, MAINT), несуть такий виклик (як справжні production-скрипти).
+            $scanGuardedCall = "Import-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect`r`n"
+            $scanScripts = [ordered]@{
+                'BRAVO_ARCHIV.ps1' = "[CmdletBinding()]`r`nparam([string]`$ConfigPath, [switch]`$NoPause)`r`n" + $scanGuardedCall
+                'BRAVO_ALIAS.ps1'  = "param([Alias('Cfg', 'Cfgfile')][string]`$ConfigPath, [switch]`$NoPause)`r`n"
+                'BRAVO_ALIAS2.ps1' = "param([string]`$ConfigPath, [Alias('Conf')][string]`$ConfigRoot)`r`n" + $scanGuardedCall
+                'BRAVO_AMBIG.ps1'  = "param([string]`$ConfigPath, [string]`$ConfigRoot)`r`n"
+                'BRAVO_MAINT.ps1'  = "[CmdletBinding()]`r`nparam([switch]`$Force, [string]`$AutoShutdown, [string]`$ConfigPath, [switch]`$NoPause)`r`n" + $scanGuardedCall
+                'BRAVO_NOPOS.ps1'  = "[CmdletBinding(PositionalBinding=`$false)]`r`nparam([string]`$ConfigPath)`r`n"
+                'BRAVO_POS.ps1'    = "param([Parameter(Position=1)][string]`$Other, [Parameter(Position=0)][string]`$ConfigPath)`r`n"
+                'BRAVO_SHOULD.ps1' = "[CmdletBinding(SupportsShouldProcess)]`r`nparam([string]`$ConfigPath)`r`n"
+                'BRAVO_SETS.ps1'   = "[CmdletBinding(DefaultParameterSetName='A')]`r`nparam([Parameter(ParameterSetName='A')][string]`$ConfigPath)`r`n"
+                # --- #496 раунд 10 (B3): цілі в TrustedRuntimeRoot, текст яких НЕ доводить cutover ---
+                'BRAVO_STALE.ps1'     = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath`r`n"
+                'BRAVO_NOLOADER.ps1'  = "param([string]`$ConfigPath, [switch]`$NoPause)`r`n"
+                'BRAVO_FALSEFLAG.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:`$false`r`n"
+                # Ствердне доведення прапорця: лише голий switch або літерал $true (дужки допустимі); решта — не доведено.
+                'BRAVO_FLAGPAREN.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:(`$false)`r`n"
+                'BRAVO_FLAGVAR.ps1'   = "param([string]`$ConfigPath, [switch]`$NoPause)`r`n`$guard = `$false`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:`$guard`r`n"
+                'BRAVO_FLAGEXPR.ps1'  = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:(1 -eq 2)`r`n"
+                'BRAVO_FLAGSPLAT.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`n`$splat = @{ DisallowLegacyPrimaryAutoDetect = `$false }`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath @splat`r`n"
+                'BRAVO_FLAGTRUE.ps1'  = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:`$true`r`n"
+                'BRAVO_FLAGTRUEPAREN.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nImport-BravoConfiguration -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath -DisallowLegacyPrimaryAutoDetect:(`$True)`r`n"
+                # --- B6: атрибути валідації параметрів (з доведеним cutover, щоб відрізнити причину Unknown) ---
+                'BRAVO_VSET.ps1'   = 'param([ValidateSet(''on'', ''off'')][string]$AutoShutdown, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_VPAT.ps1'   = 'param([ValidatePattern(''^[a-z]+$'')][string]$Label, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_VNE.ps1'    = 'param([ValidateNotNullOrEmpty()][string]$Label, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_VALLOW.ps1' = 'param([AllowNull()][string]$Label, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                # --- #496 (раунд 11): Mandatory-параметри та тип параметра (з доведеним cutover) ---
+                'BRAVO_MAND.ps1'   = 'param([Parameter(Mandatory)][string]$Component, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_MANDT.ps1'  = 'param([Parameter(Mandatory=$true)][string]$Component, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_MANDF.ps1'  = 'param([Parameter(Mandatory=$false)][string]$Component, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_MANDX.ps1'  = 'param([Parameter(Mandatory=(1 -eq 1))][string]$Component, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_TYPED.ps1'  = 'param([int]$TimeoutSeconds, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                'BRAVO_TYPEDX.ps1' = 'param([datetime]$Since, [string]$ConfigPath, [switch]$NoPause)' + "`r`n" + $scanGuardedCall
+                # --- #496 (раунд 12): набори параметрів не моделюються -> будь-який виклик Unknown; __AllParameterSets — не набір ---
+                'BRAVO_PSETS.ps1'  = "[CmdletBinding()]`r`nparam([Parameter(ParameterSetName='A')][string]`$ConfigPath, [Parameter(ParameterSetName='B')][string]`$Other, [switch]`$NoPause)`r`n" + $scanGuardedCall
+                'BRAVO_PSDEF.ps1'  = "[CmdletBinding(DefaultParameterSetName='A')]`r`nparam([string]`$ConfigPath, [switch]`$NoPause)`r`n" + $scanGuardedCall
+                'BRAVO_PSALL.ps1'  = "[CmdletBinding()]`r`nparam([Parameter(ParameterSetName='__AllParameterSets')][string]`$ConfigPath, [switch]`$NoPause)`r`n" + $scanGuardedCall
+                # --- #496 (раунд 13): F1 неоднозначний шлях виклику loader-а; F3 значення SupportsShouldProcess ---
+                'BRAVO_DEADGUARD.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`n`$cmd = Get-Command ('Import-Bravo' + 'Configuration')`r`n& `$cmd -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath`r`n"
+                'BRAVO_DEADDYN.ps1'   = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`n`$n = 'Import-Bravo' + 'Configuration'`r`n& `$n -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath`r`n"
+                'BRAVO_DEADIEX.ps1'   = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`nInvoke-Expression 'Import-BravoConfiguration -ConfigRoot x'`r`n"
+                'BRAVO_DEADDOT.ps1'   = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`n. `$ConfigPath`r`n"
+                'BRAVO_SBVAR.ps1'     = "param([string]`$ConfigPath, [switch]`$NoPause)`r`n`$log = { param(`$m) `$m }`r`n& `$log 'start'`r`n" + $scanGuardedCall
+                'BRAVO_SPFALSE.ps1'   = "[CmdletBinding(SupportsShouldProcess=`$false)]`r`nparam([string]`$ConfigPath)`r`n"
+                'BRAVO_SPTRUE.ps1'    = "[CmdletBinding(SupportsShouldProcess=`$true)]`r`nparam([string]`$ConfigPath)`r`n"
+                'BRAVO_SPEXPR.ps1'    = "[CmdletBinding(SupportsShouldProcess=1)]`r`nparam([string]`$ConfigPath)`r`n"
+                # --- #496 (рішення власника): обходи AST-аналізу (guarded виклик у мертвому коді + динамічний виклик за іменем з шаблоном/Split-Path); поза маніфестом -> Unknown ---
+                'BRAVO_BYPASSWILD.ps1'  = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`n`$n = Get-Command 'Import-BravoConfiguratio?'`r`n& `$n -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath`r`n"
+                'BRAVO_BYPASSSPLIT.ps1' = "param([string]`$ConfigPath, [switch]`$NoPause)`r`nif (`$false) { " + $scanGuardedCall + "}`r`n`$n = Split-Path -Leaf ('C:\x\Import-Bravo' + 'Configuration')`r`n& `$n -ConfigRoot `$PSScriptRoot -ConfigPath `$ConfigPath`r`n"
+            }
+            foreach ($scanScriptName in $scanScripts.Keys) {
+                [IO.File]::WriteAllText((Join-Path $scanRuntime $scanScriptName), $scanScripts[$scanScriptName], [Text.Encoding]::UTF8)
+            }
+            # #496 (рішення власника): NoConfigPath лише для незміненого канонічного entrypoint-а — SHA-256 файла має дорівнювати
+            # запису RUNTIME_MANIFEST.json каталогу runtime. Фікстури, що мають бути «канонічними», перелічуються у власному
+            # маніфесті фікстури; обходи AST (DEAD*, BYPASS*) навмисно НЕ перелічено -> Unknown.
+            $scanWriteManifest = {
+                param($Dir, [string[]]$Exclude)
+                $manifestFiles = [ordered]@{}
+                foreach ($manifestFile in @(Get-ChildItem -LiteralPath $Dir -Recurse -File | Where-Object { @('.ps1', '.psm1') -contains $_.Extension.ToLowerInvariant() })) {
+                    $manifestRelative = $manifestFile.FullName.Substring($Dir.TrimEnd('\').Length + 1)
+                    if (@($Exclude) -contains $manifestRelative) { continue }
+                    $manifestFiles[$manifestRelative] = (Get-FileHash -LiteralPath $manifestFile.FullName -Algorithm SHA256).Hash
+                }
+                $manifestJson = [pscustomobject]@{ schemaVersion = 1; files = [pscustomobject]$manifestFiles } | ConvertTo-Json -Depth 4
+                [IO.File]::WriteAllText((Join-Path $Dir 'RUNTIME_MANIFEST.json'), $manifestJson, [Text.Encoding]::UTF8)
+            }
+            & $scanWriteManifest $scanRuntime @('BRAVO_DEADGUARD.ps1', 'BRAVO_DEADDYN.ps1', 'BRAVO_DEADIEX.ps1', 'BRAVO_DEADDOT.ps1', 'BRAVO_BYPASSWILD.ps1', 'BRAVO_BYPASSSPLIT.ps1')
+            # --- #496 раунд 10 (B3): КОПІЇ справжніх тонких entrypoint-ів і доменних runtime-файлів поточного комплекту.
+            # realruntime — канонічний стан; realnoflag — у runtime-файлах виклик loader-а без прапорця (:$false); realnoruntime — без modules\.
+            $scanRealRoot = Join-Path $legacyScanFixtureRoot 'realruntime'
+            $scanRealNoFlagRoot = Join-Path $legacyScanFixtureRoot 'realnoflag'
+            $scanRealNoRuntimeRoot = Join-Path $legacyScanFixtureRoot 'realnoruntime'
+            foreach ($scanRealDir in @($scanRealRoot, $scanRealNoFlagRoot, $scanRealNoRuntimeRoot)) {
+                [void][IO.Directory]::CreateDirectory($scanRealDir)
+                foreach ($scanRealName in @('BRAVO_ARCHIV.ps1', 'BRAVO_MAINTENANCE.ps1', 'BRAVO_HEALTH.ps1', 'BRAVO_DATA_RESTORE.ps1', 'BRAVO_RESTORE_TEST.ps1')) {
+                    [IO.File]::WriteAllBytes((Join-Path $scanRealDir $scanRealName), [IO.File]::ReadAllBytes((Join-Path $root $scanRealName)))
+                }
+            }
+            foreach ($scanRealDomain in @('Archive', 'Maintenance', 'Health', 'DataRestore')) {
+                $scanRealRelative = "modules\BRAVO.$scanRealDomain\BRAVO.$scanRealDomain.Runtime.ps1"
+                $scanRealSource = [IO.File]::ReadAllText((Join-Path $root $scanRealRelative), [Text.Encoding]::UTF8)
+                $scanRealVariants = @(
+                    @{ Dir = $scanRealRoot; Text = $scanRealSource },
+                    @{ Dir = $scanRealNoFlagRoot; Text = $scanRealSource.Replace('-DisallowLegacyPrimaryAutoDetect', '-DisallowLegacyPrimaryAutoDetect:$false') }
+                )
+                foreach ($scanRealVariant in $scanRealVariants) {
+                    $scanRealTarget = Join-Path $scanRealVariant.Dir $scanRealRelative
+                    [void][IO.Directory]::CreateDirectory((Split-Path -Path $scanRealTarget -Parent))
+                    [IO.File]::WriteAllText($scanRealTarget, $scanRealVariant.Text, [Text.Encoding]::UTF8)
+                }
+            }
+            foreach ($scanRealDir in @($scanRealRoot, $scanRealNoFlagRoot, $scanRealNoRuntimeRoot)) { & $scanWriteManifest $scanRealDir @() }
+            # Порушення цілісності при чинному маніфесті: один байт у entrypoint-і; файл поза маніфестом; без маніфесту;
+            # пошкоджений JSON; один байт у доменному runtime-файлі.
+            foreach ($scanVariantName in @('realtampered', 'realnotlisted', 'realnomanifest', 'realcorrupt', 'realruntimetampered')) {
+                Copy-Item -LiteralPath $scanRealRoot -Destination (Join-Path $legacyScanFixtureRoot $scanVariantName) -Recurse
+            }
+            $scanAppendByte = {
+                param($FilePath)
+                $appendStream = [IO.File]::Open($FilePath, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+                try { $appendStream.WriteByte(32) } finally { $appendStream.Dispose() }
+            }
+            $scanTamperedRoot = Join-Path $legacyScanFixtureRoot 'realtampered'
+            $scanNotListedRoot = Join-Path $legacyScanFixtureRoot 'realnotlisted'
+            $scanNoManifestRoot = Join-Path $legacyScanFixtureRoot 'realnomanifest'
+            $scanCorruptRoot = Join-Path $legacyScanFixtureRoot 'realcorrupt'
+            $scanRuntimeTamperedRoot = Join-Path $legacyScanFixtureRoot 'realruntimetampered'
+            & $scanAppendByte (Join-Path $scanTamperedRoot 'BRAVO_ARCHIV.ps1')
+            & $scanWriteManifest $scanNotListedRoot @('BRAVO_ARCHIV.ps1')
+            Remove-Item -LiteralPath (Join-Path $scanNoManifestRoot 'RUNTIME_MANIFEST.json') -Force
+            [IO.File]::WriteAllText((Join-Path $scanCorruptRoot 'RUNTIME_MANIFEST.json'), '{ "schemaVersion": 1, "files": { not json', [Text.Encoding]::UTF8)
+            & $scanAppendByte (Join-Path $scanRuntimeTamperedRoot 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1')
+            $scanLegacy = Join-Path $scanCfg 'BRAVO.config'
+            $scanLocal = Join-Path $scanCfg 'BRAVO.local.config'
+            $scanText = Join-Path $scanCfg 'site.txt'
+            $scanOddConfig = Join-Path $scanOdd 'BRAVO.config'
+            [IO.File]::WriteAllText($scanLegacy, "# fixture`r`n", [Text.Encoding]::UTF8)
+            [IO.File]::WriteAllText($scanLocal, "@{}`r`n", [Text.Encoding]::UTF8)
+            [IO.File]::WriteAllText($scanText, "x`r`n", [Text.Encoding]::UTF8)
+            [IO.File]::WriteAllText($scanOddConfig, "# fixture`r`n", [Text.Encoding]::UTF8)
+            $scanOutsideConfig = Join-Path $scanOutside 'BRAVO.config'
+            [IO.File]::WriteAllText($scanOutsideConfig, "# fixture`r`n", [Text.Encoding]::UTF8)
+            # SEC-001 (ACL): каталоги з додатковим Allow-ACE для Authenticated Users (S-1-5-11); корінь сканування = сам каталог.
+            $scanAclBase = Join-Path $legacyScanFixtureRoot 'acl'
+            $scanAddAclRule = {
+                param($Path, $Rights, $Inherit)
+                $aclObject = Get-Acl -LiteralPath $Path
+                $aclRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                    ([System.Security.Principal.SecurityIdentifier]'S-1-5-11'), $Rights, $Inherit, 'None', 'Allow')
+                $aclObject.AddAccessRule($aclRule)
+                Set-Acl -LiteralPath $Path -AclObject $aclObject
+            }
+            foreach ($scanAclName in @('plain', 'readonly', 'write', 'modify', 'parent\sub')) {
+                $scanAclDir = Join-Path $scanAclBase $scanAclName
+                [void][IO.Directory]::CreateDirectory($scanAclDir)
+                [IO.File]::WriteAllText((Join-Path $scanAclDir 'BRAVO_ARCHIV.ps1'), $scanScripts['BRAVO_ARCHIV.ps1'], [Text.Encoding]::UTF8)
+                & $scanWriteManifest $scanAclDir @()
+            }
+            & $scanAddAclRule (Join-Path $scanAclBase 'readonly') 'ReadAndExecute' 'ContainerInherit,ObjectInherit'
+            & $scanAddAclRule (Join-Path $scanAclBase 'write') 'Write' 'ContainerInherit,ObjectInherit'
+            & $scanAddAclRule (Join-Path $scanAclBase 'modify') 'Modify' 'ContainerInherit,ObjectInherit'
+            & $scanAddAclRule (Join-Path $scanAclBase 'parent') 'DeleteSubdirectoriesAndFiles' 'None'
+            # Порядок обходу: проміжний каталог дає недовіреному Delete, а нижче — junction. Відмова має статися на каталозі
+            # (ACL), ДО звернення до компонента під ним (junction).
+            $scanAclOrderMid = Join-Path $scanAclBase 'order\mid'
+            [void][IO.Directory]::CreateDirectory($scanAclOrderMid)
+            [void](New-Item -ItemType Junction -Path (Join-Path $scanAclOrderMid 'link') -Target (Join-Path $scanAclBase 'plain') -ErrorAction Stop)
+            & $scanAddAclRule $scanAclOrderMid 'Modify' 'None'
+            # NULL DACL (необмежений доступ) і порожній DACL; власник — поточний користувач (довірений), тож лише
+            # правило null-DACL може відхилити. ACL відновлюються перед Remove-Item у finally.
+            $scanAclNullDir = Join-Path $scanAclBase 'nulldacl'
+            # Порожній DACL забороняє навіть перелік каталогу (знімок фікстур нижче), тож він живе в ОКРЕМОМУ тимчасовому корені.
+            $scanEmptyDaclRoot = $legacyScanFixtureRoot + '_EMPTYDACL'
+            $scanAclEmptyDir = Join-Path $scanEmptyDaclRoot 'emptydacl'
+            foreach ($scanAclSpecial in @($scanAclNullDir, $scanAclEmptyDir)) { [void][IO.Directory]::CreateDirectory($scanAclSpecial) }
+            $scanSetDacl = {
+                param($Path, $Sddl)
+                $securityObject = New-Object System.Security.AccessControl.DirectorySecurity
+                $securityObject.SetSecurityDescriptorSddlForm($Sddl, [System.Security.AccessControl.AccessControlSections]::Access)
+                [System.IO.Directory]::SetAccessControl($Path, $securityObject)
+            }
+            & $scanSetDacl $scanAclNullDir 'D:NO_ACCESS_CONTROL'
+            & $scanSetDacl $scanAclEmptyDir 'D:PAI'
+            foreach ($scanForeignDir in @($scanOutside, $scanRuntime2)) {
+                [IO.File]::WriteAllText((Join-Path $scanForeignDir 'BRAVO_ARCHIV.ps1'), $scanScripts['BRAVO_ARCHIV.ps1'], [Text.Encoding]::UTF8)
+            }
+            # SEC-001: локальний junction на каталог конфігурації (reparse point у шляху -> Unknown).
+            $scanJunction = Join-Path $scanRuntime 'cfglink'
+            [void](New-Item -ItemType Junction -Path $scanJunction -Target $scanCfg -ErrorAction Stop)
+            $scanMissing = Join-Path $scanCfg 'NOPE\BRAVO.config'
+            $scanArchiv = Join-Path $scanRuntime 'BRAVO_ARCHIV.ps1'
+            $scanAlias = Join-Path $scanRuntime 'BRAVO_ALIAS.ps1'
+            $scanAlias2 = Join-Path $scanRuntime 'BRAVO_ALIAS2.ps1'
+            $scanAmbig = Join-Path $scanRuntime 'BRAVO_AMBIG.ps1'
+            $scanMaint = Join-Path $scanRuntime 'BRAVO_MAINT.ps1'
+            $scanNoPos = Join-Path $scanRuntime 'BRAVO_NOPOS.ps1'
+            $scanPos = Join-Path $scanRuntime 'BRAVO_POS.ps1'
+            $scanShould = Join-Path $scanRuntime 'BRAVO_SHOULD.ps1'
+            $scanSets = Join-Path $scanRuntime 'BRAVO_SETS.ps1'
+            $scanGhost = Join-Path $legacyScanFixtureRoot 'ghost\BRAVO_GHOST.ps1'
+            $scanQ = '"'
+            $scanBase = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass'
+            $scanPs = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+
+
+            # Секрет-подібні фікстури збираються з частин: суцільний літерал тригерить сканери секретів (GitGuardian), хоча значення вигадане.
+            $scanSecretValue = 'secret' + '123'
+            $scanSecretOption = '--pass' + 'word=' + $scanSecretValue
+            $scanSecretEnvExpr = '%pass' + 'word=' + $scanSecretValue + '%'
+            $scanStale = Join-Path $scanRuntime 'BRAVO_STALE.ps1'
+            $scanNoLoader = Join-Path $scanRuntime 'BRAVO_NOLOADER.ps1'
+            $scanFalseFlag = Join-Path $scanRuntime 'BRAVO_FALSEFLAG.ps1'
+            $scanVSet = Join-Path $scanRuntime 'BRAVO_VSET.ps1'
+            $scanVPat = Join-Path $scanRuntime 'BRAVO_VPAT.ps1'
+            $scanVNe = Join-Path $scanRuntime 'BRAVO_VNE.ps1'
+            $scanVAllow = Join-Path $scanRuntime 'BRAVO_VALLOW.ps1'
+            # B5: кореневий `\dir` і дискозалежний `X:dir` вигляд WorkingDirectory (фікстура на тому ж диску, що й поточний каталог процесу).
+            $scanRootRelativeWd = $scanRuntime.Substring(2)
+            $scanDriveRelativeWd = $scanRuntime.Substring(0, 2) + $scanRuntime.Substring(3)
+            $scanEncodedPayload = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -ConfigPath '$scanLegacy'"))
+            $scanCases = @(
+                @{ Name = 'T01_Legacy'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T02_Auto'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T03_Local'; Expect = 'Local'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLocal$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T04_Missing'; Expect = 'Missing'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanMissing$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T05_OddPath'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanOddConfig$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T06_AbbrevConfig'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -Config $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T07_AbbrevConfigP'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -configp:$scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T08_AmbigConfig'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanAmbig$scanQ -Config $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T09_CommandForm'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' -ConfigPath '$scanLegacy' -NoPause$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T10_Unbalanced'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T11_NoValue'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause -ConfigPath"; Wd = $scanRuntime },
+                @{ Name = 'T12_Variable'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' -ConfigPath `$cfg$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T13_NotBravo'; Expect = '<none>'; Arguments = "-NoProfile -File C:\Tools\backup.ps1 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = '' },
+                @{ Name = 'T14_NonConfigExt'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanText$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T15_Relative'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath ..\runtime\cfg\BRAVO.config"; Wd = $scanRuntime },
+                @{ Name = 'T16_RelativeNoWd'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath ..\cfg\BRAVO.config"; Wd = '' },
+                @{ Name = 'T17_GhostConf'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanGhost$scanQ -Conf $scanQ$scanLegacy$scanQ"; Wd = $legacyScanFixtureRoot },
+                @{ Name = 'T18_GhostCo'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanGhost$scanQ -Co $scanQ$scanLegacy$scanQ"; Wd = $legacyScanFixtureRoot },
+                @{ Name = 'T18b_GhostCoPlain'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanGhost$scanQ -Co abc"; Wd = $legacyScanFixtureRoot },
+                @{ Name = 'T19_EnvVar'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath %BRAVO_SELFTEST_UNSET_VAR%\BRAVO.config"; Wd = $scanRuntime },
+                @{ Name = 'T20_Encoded'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -ConfigPath '$scanLegacy'")); Wd = $scanRuntime },
+                @{ Name = 'T21_AliasExact'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanAlias$scanQ -Cfg $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T22_AliasPrefix'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanAlias$scanQ -Cfgf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T23_SameParamAliasesNotAmbiguous'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanAlias$scanQ -Cf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T24_AliasOfOtherParam'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$scanAlias2$scanQ -Conf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T25_MixedCommandOtherScript'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv'; & 'C:\Tools\OTHER.ps1' -ConfigPath '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T26_UninvokedScriptBlock'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ`$sb = { & '$scanArchiv' -ConfigPath '$scanLegacy' }$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T27_UncalledFunction'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "function NeverCalled { & '$scanArchiv' -ConfigPath '$scanLegacy' }$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T28_FileTargetNotBravo'; Expect = 'Unknown'; Arguments = "$scanBase -File C:\Other.ps1 -ConfigPath $scanQ$scanLegacy$scanQ -Label BRAVO_ARCHIV.ps1"; Wd = $scanRuntime },
+                @{ Name = 'T29_FileBravoWithLabel'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -Label BRAVO_OTHER.ps1"; Wd = $scanRuntime },
+                # --- #496, знахідка 1: позиційний ConfigPath ---
+                @{ Name = 'T30_PositionalFirst'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ $scanQ$scanLegacy$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T31_PositionalSecondParam'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanMaint$scanQ on $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T31b_PositionalBindsOtherParam'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$scanMaint$scanQ on"; Wd = $scanRuntime },
+                @{ Name = 'T32_PositionalAfterSwitch'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T33_PositionalBindingOff'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanNoPos$scanQ $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T34_ExplicitPositionZero'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanPos$scanQ $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T35_ParameterSetsAmbiguous'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanSets$scanQ $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T36_PositionalUnknownScript'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanGhost$scanQ $scanQ$scanLegacy$scanQ"; Wd = $legacyScanFixtureRoot },
+                @{ Name = 'T37_NamedWinsOverPositional'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ extra"; Wd = $scanRuntime },
+                @{ Name = 'T38_PositionalCommandForm'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                # --- знахідка 2: динамічний виклик у -Command ---
+                @{ Name = 'T39_DynamicVariableInvocation'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ`$s = '$scanArchiv'; & `$s -ConfigPath '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T40_StartProcessDynamic'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "Start-Process powershell -ArgumentList '-File','$scanArchiv'$scanQ"; Wd = $scanRuntime },
+                # --- знахідка 4: -EncodedCommand без -ConfigPath ---
+                @{ Name = 'T41_EncodedAuto'; Expect = 'NoConfigPath'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -NoPause")); Wd = $scanRuntime },
+                @{ Name = 'T42_EncodedNotBravo'; Expect = '<none>'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('Get-Date')); Wd = $scanRuntime },
+                # --- знахідка 5: Exec.Command ---
+                @{ Name = 'T43_PythonExecutable'; Expect = '<none>'; Command = 'C:\Python\python.exe'; Arguments = "-File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T44_QuotedSystemRootUpperCase'; Expect = 'LegacyPrimary'; Command = '"%SystemRoot%\System32\WindowsPowerShell\v1.0\POWERSHELL.EXE"'; Arguments = "-File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T45_PwshUnquoted'; Expect = 'Unknown'; Command = 'pwsh.exe'; Arguments = "-File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T46_CmdWrapper'; Expect = 'Unknown'; Command = 'cmd.exe'; Arguments = "/c powershell -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T47_CmdWithoutPowerShell'; Expect = 'Unknown'; Command = 'cmd.exe'; Arguments = '/c echo BRAVO_ARCHIV.ps1'; Wd = $scanRuntime },
+                # --- #496 раунд 4: allowlist для NoConfigPath ---
+                @{ Name = 'T51_VerboseBeforePositional'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -Verbose $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T52_DebugBeforePositional'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -Debug $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T53_WhatIfBeforePositional'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanShould$scanQ -WhatIf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T54_VbAliasBeforePositional'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -vb $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T55_ErrorActionConsumesItsValue'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ErrorAction Stop $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T56_VerboseThenAuto'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -Verbose -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T57_NestedLauncherInCommand'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "powershell.exe -File '$scanArchiv' -ConfigPath '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T58_ModuleQualifiedStartProcess'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "Microsoft.PowerShell.Management\Start-Process powershell -ArgumentList '-File','$scanArchiv','-ConfigPath','$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T59_BravoFirstThenExtraStatement'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' -NoPause; Write-Host done$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T60_PipelineAfterBravo'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' -NoPause | Out-Null$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T61_RedirectionAfterBravo'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& '$scanArchiv' -NoPause > NUL$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T62_BareWordTarget'; Expect = 'NoConfigPath'; Arguments = "$scanBase -Command $scanQ$scanArchiv -NoPause$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T63_UnknownParameterOnKnownScript'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -Bogus"; Wd = $scanRuntime },
+                @{ Name = 'T64_ValueParameterWithoutValue'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanMaint$scanQ -AutoShutdown"; Wd = $scanRuntime },
+                @{ Name = 'T65_WorkingDirectoryMentionsBravo'; Expect = 'Unknown'; Arguments = "$scanBase -File C:\Tools\backup.ps1"; Wd = 'C:\Tools\BRAVO_ARCHIV.ps1' },
+                @{ Name = 'T66_UnknownLeadingOption'; Expect = 'Unknown'; Arguments = "-NoLogo -Bogus -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                # --- #496 раунд 5 ---
+                @{ Name = 'T67_EmptyInlineValueKeepsPositional'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -Command $scanQ& '$scanAlias2' -ConfigRoot:'' '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T68_TrapBeforeBravoCall'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "trap { powershell.exe -File '$scanArchiv' -ConfigPath '$scanLegacy' }; & '$scanArchiv'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T69_BeginProcessBlocks'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "begin { Write-Host x } process { & '$scanArchiv' }$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T70_ParamBlock'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "param(`$x) & '$scanArchiv'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T71_RequiresDirective'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ#requires -Version 3`n& '$scanArchiv'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T72_ConfigPathWithUnknownParameter'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -Bogus"; Wd = $scanRuntime },
+                @{ Name = 'T73_ConfigPathInsideIf'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "if (`$false) { & '$scanArchiv' -ConfigPath '$scanLegacy' }$scanQ"; Wd = $scanRuntime },
+                # --- #496 раунд 6: повторно заданий параметр ---
+                @{ Name = 'T74_DuplicateExact'; Expect = 'Unknown,Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T75_DuplicateViaAlias'; Expect = 'Unknown,Unknown'; Arguments = "$scanBase -File $scanQ$scanAlias$scanQ -Cfg $scanQ$scanLegacy$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T76_DuplicateViaAbbreviation'; Expect = 'Unknown,Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -Config $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # --- знахідка 6: змінні середовища ---
+                @{ Name = 'T48_UserProfileVariable'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath %USERPROFILE%\BRAVO.config"; Wd = $scanRuntime },
+                @{ Name = 'T49_ProgramDataStable'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath %ProgramData%\BRAVO_NOPE_281\BRAVO.config"; Wd = $scanRuntime },
+                @{ Name = 'T50_AppDataInWorkingDirectory'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath ..\cfg\BRAVO.config"; Wd = '%APPDATA%\BRAVO' },
+                # --- #496 раунд 7 ---
+                # Без -NoProfile профіль акаунта завдання може задати $PSDefaultParameterValues['BRAVO_*.ps1:ConfigPath'].
+                @{ Name = 'T77_NoProfileAbsentNotCertified'; Expect = 'Unknown'; Arguments = "-NoLogo -NonInteractive -ExecutionPolicy Bypass -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T78_NoProfileAbbreviationCertified'; Expect = 'NoConfigPath'; Arguments = "-NoLogo -nop -NonInteractive -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                # PowerShell не шукає голе ім'я команди в поточному каталозі; лише явний шлях (.\ чи абсолютний).
+                @{ Name = 'T79_BareNameNotResolvedAgainstWorkingDirectory'; Expect = 'Unknown'; Arguments = "$scanBase -Command ${scanQ}BRAVO_ARCHIV.ps1 -NoPause$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T80_DotSlashRelativeCertified'; Expect = 'NoConfigPath'; Arguments = "$scanBase -Command $scanQ.\BRAVO_ARCHIV.ps1 -NoPause$scanQ"; Wd = $scanRuntime },
+                # Подвоєні лапки в -Command: реальний powershell.exe (shell32-розбір) склеює "& ""C:\BRAVO Runtime\..." в одне ім'я
+                # і відмовляє — це не виклик із -ConfigPath, тож Unknown (а не LegacyPrimary) правильно.
+                @{ Name = 'T81_DoubledQuotesCommandMatchesRealPowerShell'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ& $scanQ$scanQ$scanArchiv$scanQ$scanQ -ConfigPath $scanQ$scanQ$scanLegacy$scanQ$scanQ$scanQ"; Wd = $scanRuntime },
+                # --- #496 раунд 8 (архітектор): одна модель опцій, pwsh, мінімальні префікси 5.1 ---
+                @{ Name = 'T82_NopIsExecutionPolicyValue'; Expect = 'Unknown'; Arguments = "-NoLogo -NonInteractive -ExecutionPolicy -nop -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T83_PwshNotModelled'; Expect = 'Unknown'; Command = 'pwsh.exe'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T84_NonTooShortPrefix'; Expect = 'Unknown'; Arguments = "-non -NoProfile -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T85_NoTooShortPrefix'; Expect = 'Unknown'; Arguments = "-no -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T86_PSConsoleFileNotModelled'; Expect = 'Unknown'; Arguments = "-NoProfile -PSConsoleFile x.psc1 -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T87_SlashNopCertified'; Expect = 'NoConfigPath'; Arguments = "/nol /nop /noni -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                # --- #496 раунд 9: Command через змінну середовища; розкриття змінних ДО розбору аргументів ---
+                @{ Name = 'T88_EnvVarCommandMentionsBravo'; Expect = 'Unknown'; Command = '%ComSpec%'; Arguments = '/c powershell.exe -NoProfile -File C:\X\BRAVO_ARCHIV.ps1 -ConfigPath C:\site\BRAVO.config'; Wd = '' },
+                @{ Name = 'T89_EnvVarCommandNoBravo'; Expect = '<none>'; Command = '%ComSpec%'; Arguments = '/c dir C:\'; Wd = '' },
+                @{ Name = 'T90_UnquotedProgramFilesSplitsAtSpace'; Expect = 'Unknown'; Arguments = "$scanBase -File %ProgramFiles%\BRAVO\BRAVO_ARCHIV.ps1 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T91_UnsupportedVariableInArguments'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanMaint$scanQ -AutoShutdown %USERPROFILE% -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # --- #496 QA-001: ім'я змінної з пробілом; підтримувана змінна без пробілів лишається certifiable ---
+                @{ Name = 'T92_VariableNameWithSpaceIsUnknown'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ErrorAction ${scanQ}%QA EXTRA%$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T93_StableVariableNoSpaceStillCertified'; Expect = 'NoConfigPath'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -OutVariable ${scanQ}%SystemDrive%$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T94_LeadingSpaceVariableNameIsUnknown'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ErrorAction ${scanQ}% QA EXTRA%$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T95_TrailingSpaceVariableNameIsUnknown'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ErrorAction ${scanQ}%QA EXTRA %$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T96_LonePercentInCommandStillCertified'; Expect = 'NoConfigPath'; Arguments = "-NoProfile -Command $scanQ.\BRAVO_ARCHIV.ps1 -NoPause -OutVariable '5%'$scanQ"; Wd = $scanRuntime },
+                # --- #496 SEC-001/SEC-002: віддалені/пристрійні шляхи, reparse point, відсутність ехо аргументів ---
+                @{ Name = 'T97_UncScriptPath'; Expect = 'Unknown'; Arguments = "-NoProfile -File ${scanQ}\\192.0.2.1\share\BRAVO_ARCHIV.ps1$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T98_ExtendedUncScriptPath'; Expect = 'Unknown'; Arguments = "-NoProfile -File ${scanQ}\\?\UNC\192.0.2.1\share\BRAVO_ARCHIV.ps1$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T99_DeviceScriptPath'; Expect = 'Unknown'; Arguments = "-NoProfile -File ${scanQ}\\.\C:\BRAVO\BRAVO_ARCHIV.ps1$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T100_UncConfigPath'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ConfigPath ${scanQ}\\192.0.2.1\share\BRAVO.config$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T101_JunctionInConfigPath'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanJunction\BRAVO.config$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T102_UnsupportedTokenSecretNotEchoed'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ $scanSecretOption -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T103_UnknownParameterSecretNotEchoed'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -$scanSecretValue -NoPause"; Wd = $scanRuntime },
+                # --- #496 SEC-001 (звуження): поза TrustedRuntimeRoot файли не відкриваються ---
+                @{ Name = 'T104_ScriptOutsideTrustedRootNotParsed'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$(Join-Path $scanOutside 'BRAVO_ARCHIV.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T105_ConfigOutsideTrustedRootNotOpened'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanOutsideConfig$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T106_SiblingPrefixRootIsOutside'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$(Join-Path $scanRuntime2 'BRAVO_ARCHIV.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # --- #496 QA-001/QA-002: значення опцій хоста powershell.exe; вираз %...% не виводиться ---
+                @{ Name = 'T107_InputFormatBogus'; Expect = 'Unknown'; Arguments = "-NoProfile -InputFormat Bogus -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T108_OutputFormatBogus'; Expect = 'Unknown'; Arguments = "-NoProfile -OutputFormat Bogus -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T109_ExecutionPolicyBogus'; Expect = 'Unknown'; Arguments = "-NoProfile -ExecutionPolicy Bogus -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T110_WindowStyleBogus'; Expect = 'Unknown'; Arguments = "-NoProfile -WindowStyle Bogus -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T111_VersionNotModelled'; Expect = 'Unknown'; Arguments = "-NoProfile -Version 5.1 -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T112_ValidHostOptionValuesCertified'; Expect = 'NoConfigPath'; Arguments = "-NoProfile -InputFormat xml -OutputFormat Text -ExecutionPolicy remotesigned -WindowStyle Hidden -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T113_EnvExpressionWithSecretNotEchoed'; Expect = 'Unknown'; Arguments = "-NoProfile -File $scanQ$scanArchiv$scanQ -ErrorAction $scanSecretEnvExpr"; Wd = $scanRuntime },
+                # --- #496 раунд 10 (знахідки бота B1..B7): що не змодельовано повністю, те Unknown ---
+                # B1: лише штатний Windows PowerShell 5.1 (System32/SysWOW64 під справжнім SystemRoot); голе ім'я й чужий каталог — Unknown.
+                @{ Name = 'T114_CustomPowerShellBinary'; Expect = 'Unknown'; Command = 'C:\Tools\powershell.exe'; Arguments = "-File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T115_BarePowerShellExePathLookup'; Expect = 'Unknown'; Command = 'powershell.exe'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T116_BarePowerShellNoExtension'; Expect = 'Unknown'; Command = 'powershell'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T117_SysWow64PowerShellStillModelled'; Expect = 'NoConfigPath'; Command = '%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T118_CustomPowerShellNotBravoSkipped'; Expect = '<none>'; Command = 'C:\Tools\powershell.exe'; Arguments = '-NoProfile -File C:\Tools\backup.ps1'; Wd = '' },
+                # Контроль: канонічна дія, яку реєструє BRAVO_TASKS_INSTALL.ps1 (повний шлях System32, WorkingDirectory = каталог скрипта).
+                @{ Name = 'T119_InstallerCanonicalInvocation'; Expect = 'NoConfigPath'; Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File $scanQ$scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                # B2: обгортка (cmd.exe/%ComSpec%) із -EncodedCommand будь-якого префікса: payload не декодується, BRAVO_*.ps1 у ньому не виключено.
+                @{ Name = 'T120_ComSpecEncodedCommand'; Expect = 'Unknown'; Command = '%ComSpec%'; Arguments = "/c powershell.exe -NoProfile -EncodedCommand $scanEncodedPayload"; Wd = '' },
+                @{ Name = 'T121_CmdExeEncAbbreviation'; Expect = 'Unknown'; Command = 'cmd.exe'; Arguments = "/c powershell.exe -NoProfile -enc $scanEncodedPayload"; Wd = '' },
+                @{ Name = 'T122_ComSpecEcAbbreviation'; Expect = 'Unknown'; Command = '%ComSpec%'; Arguments = "/c powershell.exe -ec $scanEncodedPayload"; Wd = '' },
+                @{ Name = 'T123_CmdWithoutEncodedStillSkipped'; Expect = '<none>'; Command = 'cmd.exe'; Arguments = '/c echo hello'; Wd = '' },
+                # B3: NoConfigPath лише коли текст цілі доводить виклик loader-а з -DisallowLegacyPrimaryAutoDetect.
+                @{ Name = 'T124_SameDirStaleLoaderWithoutFlag'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanStale$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T125_SameDirNoLoaderCallAtAll'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanNoLoader$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T126_SameDirLoaderFlagExplicitFalse'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanFalseFlag$scanQ -NoPause"; Wd = $scanRuntime },
+                # B5: WorkingDirectory лише у формі X:\... ; `\dir` і `X:dir` розв'язувалися б щодо диска/каталогу процесу діагностики.
+                @{ Name = 'T127_RootRelativeWorkingDirectory'; Expect = 'Unknown'; Arguments = "$scanBase -File BRAVO_ARCHIV.ps1 -NoPause"; Wd = $scanRootRelativeWd },
+                @{ Name = 'T128_RelativeScriptWithFullWorkingDirectory'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File BRAVO_ARCHIV.ps1 -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T129_DriveRelativeWorkingDirectory'; Expect = 'Unknown'; Arguments = "$scanBase -File BRAVO_ARCHIV.ps1 -NoPause"; Wd = $scanDriveRelativeWd },
+                # B6: ValidateSet оцінюється статично (без урахування регістру); інші атрибути валідації, прив'язані до аргументу, — Unknown.
+                @{ Name = 'T130_ValidateSetValueOutsideSet'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVSet$scanQ -AutoShutdown bogus -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T131_ValidateSetValueInsideSetAnyCase'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanVSet$scanQ -AutoShutdown ON -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T132_ValidateSetOutsideSetNoConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVSet$scanQ -AutoShutdown bogus -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T133_ValidateSetPositionalOutsideSet'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVSet$scanQ bogus"; Wd = $scanRuntime },
+                @{ Name = 'T134_ValidateSetPositionalInsideSet'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$scanVSet$scanQ off"; Wd = $scanRuntime },
+                @{ Name = 'T135_ValidatePatternIsNotDecidable'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVPat$scanQ -Label abc -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T136_ValidatePatternParameterUnboundIsIrrelevant'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanVPat$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T137_NotNullOrEmptyNonEmptyValue'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanVNe$scanQ -Label x -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T138_NotNullOrEmptyEmptyValue'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVNe$scanQ -Label $scanQ$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T139_AllowNullIsNotDecidable'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanVAllow$scanQ -Label x -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # B7: явне значення для switch-параметра через -File (-NoPause:$false) powershell.exe 5.1 не прив'язує.
+                @{ Name = 'T140_SwitchInlineValueFileModeWithConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause:`$false -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T141_SwitchInlineValueFileModeNoConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -NoPause:`$false"; Wd = $scanRuntime },
+                # B2 (прямий powershell.exe): alias -ec — теж -EncodedCommand; раніше режим не розпізнавався, payload з BRAVO_*.ps1 мовчки пропускався.
+                @{ Name = 'T142_DirectEcAliasIsDecoded'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -ec $scanEncodedPayload"; Wd = $scanRuntime },
+                # QA-001: прапорець cutover доводиться ствердно (голий switch або $true); :($false), :$змінна, :(вираз), splat — Unknown.
+                @{ Name = 'T143_FlagParenthesizedFalse'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGPAREN.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T144_FlagVariable'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGVAR.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T145_FlagExpression'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGEXPR.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T146_FlagOnlyInSplat'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGSPLAT.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T147_FlagExplicitTrueControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGTRUE.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T148_FlagParenthesizedTrueControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_FLAGTRUEPAREN.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                # #496 раунд 11 (1): Mandatory-параметр без прив'язки -> PowerShell відмовить до запуску скрипта (до loader-а).
+                @{ Name = 'T149_MandatoryUnboundWithConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MAND.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T150_MandatoryTrueUnboundNoConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MANDT.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T151_MandatoryBoundByNameControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MAND.ps1')$scanQ -Component x -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T152_MandatoryBoundPositionallyControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MAND.ps1')$scanQ x -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T153_MandatoryFalseUnboundControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MANDF.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T154_MandatoryNonLiteralUnbound'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_MANDX.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                # #496 раунд 11 (2): значення параметра не конвертується в його тип ([int]) -> прив'язка не відбудеться.
+                @{ Name = 'T155_IntParameterNonNumeric'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_TYPED.ps1')$scanQ -TimeoutSeconds nope -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T156_IntParameterNumericControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_TYPED.ps1')$scanQ -TimeoutSeconds 30 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T157_DateTimeParameterNotProven'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_TYPEDX.ps1')$scanQ -Since 2026-01-01 -NoPause"; Wd = $scanRuntime },
+                # #496 раунд 11 (3): прямий powershell.exe з -EncodedCommand (будь-який префікс) і нерозкритою змінною середовища -> Unknown, не мовчазний пропуск.
+                @{ Name = 'T158_DirectEncodedCommandEnvPayload'; Expect = 'Unknown'; Arguments = '-NoProfile -EncodedCommand %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T159_DirectEcAliasEnvPayload'; Expect = 'Unknown'; Arguments = '-NoProfile -ec %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T160_DirectSlashEncAbbreviationEnvPayload'; Expect = 'Unknown'; Arguments = '-NoProfile /enc %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T161_DirectCommandEnvPayloadUnknown'; Expect = 'Unknown'; Arguments = '-NoProfile -Command %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T162_DirectEncodedStableEnvNotBravoSkipped'; Expect = '<none>'; Arguments = '-NoProfile -EncodedCommand %SystemRoot%'; Wd = '' },
+                # #496 раунд 12 (1): stock powershell.exe з нерозкритою змінною середовища в -Command/-File: payload може містити BRAVO-виклик -> Unknown.,
+                @{ Name = 'T163_DirectCommandQuotedEnvPayloadUnknown'; Expect = 'Unknown'; Arguments = '-NoProfile -Command "%BRAVO_PAYLOAD%"'; Wd = '' },
+                @{ Name = 'T164_DirectFileEnvTargetUnknown'; Expect = 'Unknown'; Arguments = '-NoProfile -File %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T165_DirectCommandNoEnvNoBravoSkippedControl'; Expect = '<none>'; Arguments = '-NoProfile -Command Get-Date'; Wd = '' },
+                @{ Name = 'T166_DirectFileStableEnvNoBravoSkippedControl'; Expect = '<none>'; Arguments = '-NoProfile -File %SystemRoot%\Tools\backup.ps1'; Wd = '' },
+                # #496 раунд 12 (2): значення загальних параметрів із значенням перевіряються (PowerShell 5.1 відхиляє до запуску скрипта).,
+                @{ Name = 'T167_ErrorActionBogus'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ErrorAction Bogus -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T168_ErrorActionAliasNumericNotProven'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ea 2 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T169_WarningActionSuspendRejected'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -WarningAction Suspend -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T170_InformationActionAliasBogus'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -infa Bogus -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T171_OutBufferNegative'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -OutBuffer:-1 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T172_OutBufferAliasNonNumeric'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ob abc -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T173_ErrorActionBogusNoConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ErrorAction Bogus -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T174_ErrorActionValidAnyCaseControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ErrorAction sTOP -WarningAction SilentlyContinue -InformationAction Continue -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T175_OutBufferValidControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ob 5 -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # #496 раунд 12 (3): скрипт з наборами параметрів (ParameterSetName/DefaultParameterSetName) не моделюється -> Unknown навіть для іменованих аргументів.,
+                @{ Name = 'T176_ParameterSetsNamedArguments'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_PSETS.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ -Other x"; Wd = $scanRuntime },
+                @{ Name = 'T177_ParameterSetsConfigPathOnly'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_PSETS.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T178_DefaultParameterSetNameNamed'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_PSDEF.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T179_ParameterSetsNoConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_PSETS.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T180_AllParameterSetsLiteralControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_PSALL.ps1')$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # #496 раунд 13 (P2-1): нерозкрита %VAR% в обгортках cmd.exe / %VAR%-команді без згадки BRAVO -> Unknown; стабільні змінні -> без знахідки.
+                @{ Name = 'T181_CmdWrapperEnvPayloadUnknown'; Expect = 'Unknown'; Command = 'cmd.exe'; Arguments = '/c %BRAVO_CMD%'; Wd = '' },
+                @{ Name = 'T182_OtherEnvCommandEnvPayloadUnknown'; Expect = 'Unknown'; Command = '%BRAVO_LAUNCHER%'; Arguments = '-NoProfile -Command %BRAVO_PAYLOAD%'; Wd = '' },
+                @{ Name = 'T183_OtherLiteralStableEnvSkippedControl'; Expect = '<none>'; Command = 'C:\Tools\runner.exe'; Arguments = '-NoProfile -File %SystemRoot%\Tools\backup.ps1'; Wd = '' },
+                @{ Name = 'T184_CmdStableEnvNoBravoSkippedControl'; Expect = '<none>'; Command = 'cmd.exe'; Arguments = '/c echo %SystemRoot%'; Wd = '' },
+                # #496 (раунд 13) F1 / рішення власника: guarded виклик лише в мертвому коді, ефективний виклик динамічний; скрипт поза маніфестом -> Unknown (не NoConfigPath).
+                @{ Name = 'T185_DeadGuardedCallGetCommandDynamic'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_DEADGUARD.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T186_DeadGuardedCallVariableNameDynamic'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_DEADDYN.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T187_DeadGuardedCallInvokeExpression'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_DEADIEX.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T188_DeadGuardedCallDotSourceDynamic'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_DEADDOT.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T189_StaticGuardedWithLocalScriptBlockControl'; Expect = 'NoConfigPath'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_SBVAR.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                # #496 (раунд 13) F2: пробіл на краях значення в лапках не обрізається.
+                @{ Name = 'T190_ConfigPathLeadingSpaceUnknown'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ $scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T191_ConfigPathTrailingSpaceUnknown'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy $scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T192_FileTargetLeadingSpaceUnknown'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ $scanArchiv$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T193_QuotedConfigPathNoSurroundingSpaceControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # #496 (раунд 13) F3: значення SupportsShouldProcess.
+                @{ Name = 'T194_SupportsShouldProcessFalseWhatIfNotModelled'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_SPFALSE.ps1')$scanQ -WhatIf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T195_SupportsShouldProcessTrueWhatIfControl'; Expect = 'LegacyPrimary'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_SPTRUE.ps1')$scanQ -WhatIf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T196_SupportsShouldProcessNonBooleanLiteralUnknown'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_SPEXPR.ps1')$scanQ -WhatIf $scanQ$scanLegacy$scanQ"; Wd = $scanRuntime },
+                # #496 (рішення власника): обходи provenance-аналізу не сертифікуються — скрипт не є незміненим канонічним entrypoint-ом.
+                @{ Name = 'T197_BypassGetCommandWildcardNotCanonical'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_BYPASSWILD.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T198_BypassSplitPathLeafNotCanonical'; Expect = 'Unknown'; Arguments = "$scanBase -File $scanQ$(Join-Path $scanRuntime 'BRAVO_BYPASSSPLIT.ps1')$scanQ -NoPause"; Wd = $scanRuntime },
+                @{ Name = 'T199_EncodedLiteralPercentScriptTarget'; Expect = 'Unknown'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '%SystemDrive%$($scanArchiv.Substring(2))' -NoPause")); Wd = $scanRuntime },
+                @{ Name = 'T200_EncodedLiteralPercentConfigPath'; Expect = 'Unknown'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -ConfigPath '%SystemDrive%$($scanLegacy.Substring(2))'")); Wd = $scanRuntime },
+                @{ Name = 'T201_CommandInvalidInlineSwitch'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "& '$scanArchiv' -NoPause:garbage$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T202_CommandInvalidInlineSwitchWithConfig'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "& '$scanArchiv' -NoPause:garbage -ConfigPath '$scanLegacy'$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T203_EncodedInvalidInlineSwitch'; Expect = 'Unknown'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -NoPause:garbage")); Wd = $scanRuntime },
+                @{ Name = 'T204_EncodedInvalidInlineSwitchWithConfig'; Expect = 'Unknown'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -NoPause:garbage -ConfigPath '$scanLegacy'")); Wd = $scanRuntime },
+                @{ Name = 'T205_CommandBooleanInlineSwitchConservative'; Expect = 'Unknown'; Arguments = "$scanBase -Command $scanQ" + "& '$scanArchiv' -NoPause:`$false$scanQ"; Wd = $scanRuntime },
+                @{ Name = 'T206_EncodedStringFalseInlineSwitch'; Expect = 'Unknown'; Arguments = "$scanBase -EncodedCommand " + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("& '$scanArchiv' -NoPause:'false'")); Wd = $scanRuntime }
+            )
+
+
+            # #496 раунд 10 (B3): справжні entrypoint-и (копії) з аргументами, які реєструє BRAVO_TASKS_INSTALL.ps1 для кожного типу
+            # завдання (повний шлях System32, WorkingDirectory = каталог скрипта, -NoPause безумовно).
+            $scanInstallerBase = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass'
+            $scanRealCase = {
+                param($Name, $Root, $Script, $Extra, $Expect)
+                @{ Name = $Name; Root = $Root; Expect = $Expect; Wd = $Root; Arguments = "$scanInstallerBase -File $scanQ$(Join-Path $Root $Script)$scanQ $Extra" }
+            }
+            $scanRealCases = @(
+                (& $scanRealCase 'R01_BackupArchiv' $scanRealRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'NoConfigPath'),
+                (& $scanRealCase 'R02_Maintenance' $scanRealRoot 'BRAVO_MAINTENANCE.ps1' '-NoPause' 'NoConfigPath'),
+                (& $scanRealCase 'R03_RecoveryMaintenance' $scanRealRoot 'BRAVO_MAINTENANCE.ps1' '-NoPause -RunMissedRestoreOnly' 'NoConfigPath'),
+                (& $scanRealCase 'R04_Health' $scanRealRoot 'BRAVO_HEALTH.ps1' '-NoPause -NotifyOnSuccess -SkipIfBackupTaskRunning' 'NoConfigPath'),
+                (& $scanRealCase 'R05_BazaSyncArchiv' $scanRealRoot 'BRAVO_ARCHIV.ps1' '-NoPause -SyncBAZA' 'NoConfigPath'),
+                (& $scanRealCase 'R06_BackupCatchUp' $scanRealRoot 'BRAVO_ARCHIV.ps1' '-NoPause -CatchUpMissedBackup' 'NoConfigPath'),
+                (& $scanRealCase 'R07_ServiceRecovery' $scanRealRoot 'BRAVO_MAINTENANCE.ps1' '-NoPause -RecoverServices' 'NoConfigPath'),
+                (& $scanRealCase 'R08_RestoreVerifyDirectLoaderCall' $scanRealRoot 'BRAVO_RESTORE_TEST.ps1' '-NoPause -NotifyOnSuccess' 'NoConfigPath'),
+                (& $scanRealCase 'R09_DataRestoreEntrypoint' $scanRealRoot 'BRAVO_DATA_RESTORE.ps1' '-NoPause' 'NoConfigPath'),
+                (& $scanRealCase 'R10_DomainRuntimeLoaderCallWithoutFlag' $scanRealNoFlagRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R11_DomainRuntimeFileMissing' $scanRealNoRuntimeRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R12_EntrypointOneByteChanged' $scanTamperedRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R13_EntrypointNotInManifest' $scanNotListedRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R14_ManifestMissing' $scanNoManifestRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R15_ManifestCorruptJson' $scanCorruptRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown'),
+                (& $scanRealCase 'R16_DomainRuntimeHashMismatch' $scanRuntimeTamperedRoot 'BRAVO_ARCHIV.ps1' '-NoPause' 'Unknown')
+            )
+
+            $scanBefore = @(Get-ChildItem -LiteralPath $legacyScanFixtureRoot -Recurse -Force |
+                    ForEach-Object { "$($_.FullName)|$(if ($_.PSIsContainer) { 'dir' } else { "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })" } | Sort-Object)
+
+            $scanError = ''
+            $scanResult = $null
+            try {
+                $scanResult = & $scanModule {
+                    param($Cases, $Validator, $DefaultCommand, $TrustedRoot, $OtherRoot, $Junction, $SiblingRoot, $AclBase, $EmptyDaclDir, $RealCases)
+                    function New-ScanTaskXml($Command, $Arguments, $WorkingDirectory) {
+                        $escape = { param($value) [Security.SecurityElement]::Escape([string]$value) }
+                        '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions Context="Author"><Exec><Command>' +
+                        (& $escape $Command) + '</Command><Arguments>' + (& $escape $Arguments) + '</Arguments><WorkingDirectory>' + (& $escape $WorkingDirectory) + '</WorkingDirectory></Exec></Actions></Task>'
+                    }
+                    function New-ScanFolder($Path, $Tasks, $SubFolders) {
+                        $folder = [pscustomobject]@{ Path = $Path; Tasks = @($Tasks); SubFolders = @($SubFolders) }
+                        Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value { param($flags) , @($this.Tasks) }
+                        Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @($this.SubFolders) }
+                        $folder
+                    }
+                    $takesValidator = (Get-Command Get-BRAVOLegacyConfigPathTaskReport).Parameters.ContainsKey('LegacyConfigurationValidator')
+                    $takesTrustedRoot = (Get-Command Get-BRAVOLegacyConfigPathTaskReport).Parameters.ContainsKey('TrustedRuntimeRoot')
+                    function Invoke-ScanReport($Folder, $Root = $TrustedRoot) {
+                        if ($takesTrustedRoot) {
+                            Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $Folder -LegacyConfigurationValidator $Validator -TrustedRuntimeRoot $Root
+                        } elseif ($takesValidator) {
+                            Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $Folder -LegacyConfigurationValidator $Validator
+                        } else {
+                            Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $Folder
+                        }
+                    }
+                    $stableProgramFiles = [Environment]::GetEnvironmentVariable('ProgramFiles')
+                    $definitionOf = { param($Arguments) Get-BRAVOPowerShellActionDefinition -Arguments $Arguments }
+                    $tasks = @()
+                    foreach ($case in $Cases) {
+                        $command = if ($case.ContainsKey('Command')) { $case.Command } else { $DefaultCommand }
+                        $tasks += [pscustomobject]@{ Path = '\BRAVO\' + $case.Name; Name = $case.Name; Xml = (New-ScanTaskXml $command $case.Arguments $case.Wd) }
+                    }
+                    $report = Invoke-ScanReport (New-ScanFolder '\BRAVO' $tasks @())
+                    [pscustomobject]@{
+                        Report = $report
+                        Empty = Invoke-ScanReport (New-ScanFolder '\' @() @())
+                        Single = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks[0]) @())
+                        Nested = Invoke-ScanReport (New-ScanFolder '\' @() @((New-ScanFolder '\BRAVO' @($tasks[0]) @((New-ScanFolder '\BRAVO\Sub' @($tasks[1]) @())))))
+                        Lines = @($report.Findings | ForEach-Object { Format-BRAVOConfigPathFindingLine -Finding $_ })
+                        TrustedOther = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks | Where-Object { $_.Name -eq 'T02_Auto' }) @()) $OtherRoot
+                        TrustedEmpty = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks | Where-Object { $_.Name -eq 'T02_Auto' }) @()) ''
+                        TrustedNormalized = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks | Where-Object { $_.Name -eq 'T02_Auto' }) @()) ($TrustedRoot.ToUpperInvariant() + '\')
+                        StableProgramFiles = $stableProgramFiles
+                        Real = @(foreach ($realCase in $RealCases) {
+                                $realTask = [pscustomobject]@{ Path = '\BRAVO\' + $realCase.Name; Name = $realCase.Name; Xml = (New-ScanTaskXml $DefaultCommand $realCase.Arguments $realCase.Wd) }
+                                $realFindings = @((Invoke-ScanReport (New-ScanFolder '\BRAVO' @($realTask) @()) $realCase.Root).Findings)
+                                [pscustomobject]@{
+                                    Name = [string]$realCase.Name; Expect = [string]$realCase.Expect
+                                    Actual = (@($realFindings | ForEach-Object { $_.Status }) -join ',')
+                                    Detail = (@($realFindings | ForEach-Object { $_.Detail }) -join ' | ')
+                                }
+                            })
+                        Delegation = Get-BRAVOEntrypointRuntimeDelegation
+                        KindCustom = Get-BRAVOActionExecutableKind -Command 'C:\Tools\powershell.exe'
+                        KindBare = Get-BRAVOActionExecutableKind -Command 'powershell.exe'
+                        KindStock = Get-BRAVOActionExecutableKind -Command $DefaultCommand
+                        KindStockQuotedUpper = Get-BRAVOActionExecutableKind -Command ('"' + $DefaultCommand.ToUpperInvariant() + '"')
+                        KindWow = Get-BRAVOActionExecutableKind -Command '%SystemRoot%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+                        KindTraversal = Get-BRAVOActionExecutableKind -Command ([Environment]::GetEnvironmentVariable('SystemRoot') + '\System32\..\System32\WindowsPowerShell\v1.0\powershell.exe')
+                        ExpandWow = Expand-BRAVOTaskActionVariable -Text '%ProgramFiles%\BRAVO %SystemRoot%' -ProgramFilesArchitectureUnknown $true
+                        ExpandNative = Expand-BRAVOTaskActionVariable -Text '%ProgramFiles%\BRAVO' -ProgramFilesArchitectureUnknown $false
+                        ResolveRootRelativeWd = Resolve-BRAVOTaskActionPath -Path 'BRAVO_ARCHIV.ps1' -WorkingDirectory '\BRAVO'
+                        ResolveDriveRelativeWd = Resolve-BRAVOTaskActionPath -Path 'BRAVO_ARCHIV.ps1' -WorkingDirectory 'C:BRAVO'
+                        ResolveFullWd = Resolve-BRAVOTaskActionPath -Path 'BRAVO_ARCHIV.ps1' -WorkingDirectory 'C:\BRAVO'
+                        # #496 раунд 11 (4): позиція дії рахується серед УСІХ дій Actions (не лише Exec).
+                        MultiAction = & {
+                            $maExec = '<Exec><Command>' + $DefaultCommand + '</Command><Arguments>' +
+                            [Security.SecurityElement]::Escape('-NoProfile -File "' + (Join-Path $TrustedRoot 'BRAVO_ARCHIV.ps1') + '" -ConfigPath "' + (Join-Path $OtherRoot 'BRAVO.config') + '"') +
+                            '</Arguments><WorkingDirectory>' + [Security.SecurityElement]::Escape($TrustedRoot) + '</WorkingDirectory></Exec>'
+                            $maCom = '<ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler>'
+                            $maReport = {
+                                param($Body, $Name)
+                                $maXml = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions Context="Author">' + $Body + '</Actions></Task>'
+                                $maTask = [pscustomobject]@{ Path = '\BRAVO' + $Name; Name = $Name; Xml = $maXml }
+                                $maFindings = @((Invoke-ScanReport (New-ScanFolder '\BRAVO' @($maTask) @())).Findings)
+                                [pscustomobject]@{
+                                    Index = (@($maFindings | ForEach-Object { [int]$_.ActionIndex }) -join ',')
+                                    Count = (@($maFindings | ForEach-Object { [int]$_.ActionCount }) -join ',')
+                                    Lines = @($maFindings | ForEach-Object { (Format-BRAVOConfigPathFindingLine -Finding $_).Text })
+                                }
+                            }
+                            [pscustomobject]@{
+                                ComExecExec = (& $maReport ($maCom + $maExec + $maExec) 'MA1')
+                                ComExec = (& $maReport ($maCom + $maExec) 'MA2')
+                                ExecOnly = (& $maReport $maExec 'MA3')
+                            }
+                        }
+                        DefQuoted = (& $definitionOf '-NoProfile -File "%ProgramFiles%\BRAVO\BRAVO_ARCHIV.ps1" -NoPause')
+                        DefUnquoted = (& $definitionOf '-NoProfile -File %ProgramFiles%\BRAVO\BRAVO_ARCHIV.ps1 -ConfigPath C:\site\BRAVO.config')
+                        DefUnsupported = (& $definitionOf '-NoProfile -File C:\BRAVO\BRAVO_ARCHIV.ps1 -ConfigPath %USERPROFILE%\BRAVO.config')
+                        DefPercentAlias = (& $definitionOf '-NoProfile -Command "gci | % { $_ } | % { 1 }"')
+                        DefLonePercent = (& $definitionOf '-NoProfile -Command "gci | % { $_ }"')
+                        RemoteResolve = @(
+                            '\\192.0.2.1\share\BRAVO_ARCHIV.ps1', '//192.0.2.1/share/BRAVO_ARCHIV.ps1',
+                            '\\?\UNC\192.0.2.1\share\BRAVO_ARCHIV.ps1', '\\.\C:\BRAVO\BRAVO_ARCHIV.ps1'
+                        ) | ForEach-Object { Resolve-BRAVOTaskActionPath -Path $_ -WorkingDirectory 'C:\' }
+                        RemoteWorkingDirectory = (Resolve-BRAVOTaskActionPath -Path 'BRAVO_ARCHIV.ps1' -WorkingDirectory '\\192.0.2.1\share')
+                        JunctionSafety = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $Junction 'BRAVO.config') -TrustedRoot $TrustedRoot)
+                        PlainSafety = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $OtherRoot 'BRAVO.config') -TrustedRoot $TrustedRoot)
+                        SiblingSafety = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $SiblingRoot 'BRAVO_ARCHIV.ps1') -TrustedRoot $TrustedRoot)
+                        TraversalSafety = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $TrustedRoot '..\outside\BRAVO.config') -TrustedRoot $TrustedRoot)
+                        EmptyRootSafety = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $TrustedRoot 'BRAVO_ARCHIV.ps1') -TrustedRoot '')
+                        Acl = & {
+                            $aclScan = {
+                                param($Dir)
+                                $aclXml = New-ScanTaskXml $DefaultCommand ('-NoProfile -File "' + (Join-Path $Dir 'BRAVO_ARCHIV.ps1') + '" -NoPause') $Dir
+                                $aclTask = [pscustomobject]@{ Path = '\BRAVO\Acl'; Name = 'Acl'; Xml = $aclXml }
+                                @((Invoke-ScanReport (New-ScanFolder '\BRAVO' @($aclTask) @()) $Dir).Findings) | Select-Object -First 1
+                            }
+                            [pscustomobject]@{
+                                Plain = & $aclScan (Join-Path $AclBase 'plain')
+                                ReadOnly = & $aclScan (Join-Path $AclBase 'readonly')
+                                Write = & $aclScan (Join-Path $AclBase 'write')
+                                Modify = & $aclScan (Join-Path $AclBase 'modify')
+                                ParentDeleteChild = & $aclScan (Join-Path $AclBase 'parent\sub')
+                            }
+                        }
+                        AclNullDacl = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $AclBase 'nulldacl') -TrustedRoot (Join-Path $AclBase 'nulldacl'))
+                        AclEmptyDacl = (Test-BRAVOTaskLocalPathSafe -Path $EmptyDaclDir -TrustedRoot $EmptyDaclDir)
+                        AclOrder = (Test-BRAVOTaskLocalPathSafe -Path (Join-Path $AclBase 'order\mid\link\BRAVO_ARCHIV.ps1') -TrustedRoot (Join-Path $AclBase 'order'))
+                        EmptyRootLegacy = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks | Where-Object { $_.Name -eq 'T01_Legacy' }) @()) ''
+                        RemoteTimed = & {
+                            $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+                            $remoteReport = Invoke-ScanReport (New-ScanFolder '\BRAVO' @($tasks | Where-Object { $_.Name -match '^T(97|98|99|100)_' }) @())
+                            $stopwatch.Stop()
+                            [pscustomobject]@{ Report = $remoteReport; Milliseconds = $stopwatch.ElapsedMilliseconds }
+                        }
+                    }
+                } $scanCases $scanValidator $scanPs $scanRuntime $scanCfg $scanJunction $scanRuntime2 $scanAclBase $scanAclEmptyDir $scanRealCases
+            } catch {
+                $scanError = $_.Exception.Message
+            }
+            $scanByTask = @{}
+            if ($null -ne $scanResult) {
+                foreach ($scanFinding in @($scanResult.Report.Findings)) {
+                    if (-not $scanByTask.ContainsKey($scanFinding.TaskName)) { $scanByTask[$scanFinding.TaskName] = @() }
+                    $scanByTask[$scanFinding.TaskName] += $scanFinding.Status
+                }
+            }
+            $scanStatusOf = {
+                param($TaskName)
+                if ($scanByTask.ContainsKey($TaskName)) { @($scanByTask[$TaskName]) -join ',' } else { '<none>' }
+            }
+            Test-BRAVOCondition `
+                -Condition ($null -ne $scanResult) `
+                -Name 'TaskConfigPath/ScenariosExecute' `
+                -Failure "перевірка -ConfigPath у завданнях BRAVO (#281) не виконалась: $scanError"
+            if ($null -ne $scanResult) {
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.Empty.Findings.Count -eq 0 -and $scanResult.Empty.TasksScanned -eq 0 -and $scanResult.Empty.Problems.Count -eq 0) `
+                    -Name 'TaskConfigPath/ZeroTasks' `
+                    -Failure '0 завдань: порожній звіт, без помилок (StrictMode-безпечна порожня колекція)'
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.Single.TasksScanned -eq 1 -and $scanResult.Single.Findings.Count -eq 1 -and $scanResult.Single.Findings[0].Status -eq 'LegacyPrimary') `
+                    -Name 'TaskConfigPath/SingleLegacyTask' `
+                    -Failure "1 завдання з legacy BRAVO.config: рівно одна знахідка LegacyPrimary. Отримано: Scanned=$($scanResult.Single.TasksScanned) Findings=$($scanResult.Single.Findings.Count)"
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.Report.TasksScanned -eq $scanCases.Count) `
+                    -Name 'TaskConfigPath/MixedScansEveryTask' `
+                    -Failure "N змішаних завдань: усі переглянуто. Scanned=$($scanResult.Report.TasksScanned), очікується $($scanCases.Count)"
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.MultiAction.ComExecExec.Index -eq '2,3' -and $scanResult.MultiAction.ComExecExec.Count -eq '3,3' -and
+                        $scanResult.MultiAction.ComExecExec.Lines[0] -like '*[[]action 2]*' -and $scanResult.MultiAction.ComExecExec.Lines[1] -like '*[[]action 3]*' -and
+                        $scanResult.MultiAction.ComExec.Index -eq '2' -and $scanResult.MultiAction.ComExec.Count -eq '2' -and $scanResult.MultiAction.ComExec.Lines[0] -like '*[[]action 2]*' -and
+                        $scanResult.MultiAction.ExecOnly.Index -eq '1' -and $scanResult.MultiAction.ExecOnly.Count -eq '1' -and $scanResult.MultiAction.ExecOnly.Lines[0] -notlike '*[[]action*') `
+                    -Name 'TaskConfigPath/ActionPositionCountsNonExecActions' `
+                    -Failure ("#496 раунд 11: позиція [action N] — серед усіх дій Actions (ComHandler+Exec+Exec -> 2,3; ComHandler+Exec -> 2); одна дія без суфікса. Отримано: " +
+                        "A=$($scanResult.MultiAction.ComExecExec.Index)/$($scanResult.MultiAction.ComExecExec.Count) B=$($scanResult.MultiAction.ComExec.Index)/$($scanResult.MultiAction.ComExec.Count) C=$($scanResult.MultiAction.ExecOnly.Index)/$($scanResult.MultiAction.ExecOnly.Count)")
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.Nested.TasksScanned -eq 2 -and $scanResult.Nested.Findings.Count -eq 2) `
+                    -Name 'TaskConfigPath/RecursesIntoSubfolders' `
+                    -Failure "обхід має входити в підпапки Планувальника. Scanned=$($scanResult.Nested.TasksScanned) Findings=$($scanResult.Nested.Findings.Count)"
+                $scanMisses = @($scanCases | Where-Object { (& $scanStatusOf $_.Name) -ne $_.Expect } |
+                        ForEach-Object { "$($_.Name) : очікується $($_.Expect), отримано $(& $scanStatusOf $_.Name)" })
+                Test-BRAVOCondition `
+                    -Condition ($scanMisses.Count -eq 0) `
+                    -Name 'TaskConfigPath/ClassificationMatrix' `
+                    -Failure ("класифікація -ConfigPath (File/Command/EncodedCommand; лапки з пробілами й не-ASCII шлях; скорочення та alias-и; позиційна прив'язка; Local/Missing/Unknown; динамічний виклик; Exec.Command; змінні середовища): " + ($scanMisses -join '; '))
+                $scanFindingOf = {
+                    param($TaskName)
+                    @($scanResult.Report.Findings | Where-Object { $_.TaskName -eq $TaskName }) | Select-Object -First 1
+                }
+                $scanLineOf = {
+                    param($TaskName)
+                    @($scanResult.Lines | Where-Object { $_.Text -like "*$TaskName*" }) | Select-Object -First 1
+                }
+                $scanLegacyLine = & $scanLineOf 'T01_Legacy'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanLegacyLine -and $scanLegacyLine.Level -eq 'WARN' -and $scanLegacyLine.Text -like '*Дія оператора*' -and $scanLegacyLine.Text -like '*#281*') `
+                    -Name 'TaskConfigPath/LegacyPrimaryReportsOperatorAction' `
+                    -Failure 'рядок LegacyPrimary — [WARN] з дією оператора й посиланням на #281/#154'
+                $scanLocalLine = & $scanLineOf 'T03_Local'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanLocalLine -and $scanLocalLine.Level -eq 'WARN' -and $scanLocalLine.Text -like '*ВИКОНУЄ*' -and $scanLocalLine.Text -like '*без -ConfigPath*') `
+                    -Name 'TaskConfigPath/LocalIsWarningNotInfo' `
+                    -Failure '#496: явний -ConfigPath на BRAVO.local.config — [WARN] (loader виконує його як legacy primary і завантаження ламається), а не [INFO]'
+                $scanEnvFinding = & $scanFindingOf 'T48_UserProfileVariable'
+                $scanWdFinding = & $scanFindingOf 'T50_AppDataInWorkingDirectory'
+                $scanProgramDataFinding = & $scanFindingOf 'T49_ProgramDataStable'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanEnvFinding -and $scanEnvFinding.Detail -like '*змінної середовища*' -and $scanEnvFinding.Detail -like '*Task Engine*' -and $scanEnvFinding.Detail -notlike '*USERPROFILE*' -and
+                        $null -ne $scanWdFinding -and $scanWdFinding.Detail -like '*змінної середовища*' -and $scanWdFinding.Detail -notlike '*APPDATA*' -and
+                        $null -ne $scanProgramDataFinding -and [string]$scanProgramDataFinding.Detail -like '*поза каталогом довіреного runtime*' -and [string]$scanProgramDataFinding.Detail -notlike '*змінної середовища*') `
+                    -Name 'TaskConfigPath/EnvironmentVariablesLimitedToStableOnes' `
+                    -Failure '#496: профільні змінні (%USERPROFILE%, %APPDATA%) дають Unknown з поясненням; %ProgramData% розкривається лексично, але шлях поза TrustedRuntimeRoot не відкривається (Unknown, не Missing)'
+
+                # --- #496 раунд 9 (A): Exec.Command через змінну середовища.
+                $scanEnvCommandFinding = & $scanFindingOf 'T88_EnvVarCommandMentionsBravo'
+                Test-BRAVOCondition `
+                    -Condition (@($scanResult.Report.Findings | Where-Object { $_.TaskName -eq 'T88_EnvVarCommandMentionsBravo' }).Count -eq 1 -and
+                        $null -ne $scanEnvCommandFinding -and $scanEnvCommandFinding.Status -eq 'Unknown' -and $scanEnvCommandFinding.Detail -like '*змінн*середовища*') `
+                    -Name 'TaskConfigPath/EnvVarCommandMentioningBravoIsUnknown' `
+                    -Failure '#496: Command=%ComSpec% (змінна середовища) з BRAVO_*.ps1 в аргументах — рівно одна знахідка Unknown з поясненням про змінну середовища, а не мовчазний пропуск'
+                Test-BRAVOCondition `
+                    -Condition ((& $scanStatusOf 'T89_EnvVarCommandNoBravo') -eq '<none>' -and (& $scanStatusOf 'T43_PythonExecutable') -eq '<none>') `
+                    -Name 'TaskConfigPath/EnvVarCommandWithoutBravoIsSkipped' `
+                    -Failure '#496: команда через змінну середовища без згадки BRAVO_*.ps1 (і звичайний сторонній виконуваний файл) не дає знахідок'
+
+                # --- (A2): `""` усередині лапок — розбір argv неоднозначний (CommandLineToArgvW vs CRT): Unknown з цією причиною.
+                $scanDoubledFinding = & $scanFindingOf 'T81_DoubledQuotesCommandMatchesRealPowerShell'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanDoubledFinding -and $scanDoubledFinding.Status -eq 'Unknown' -and $scanDoubledFinding.Detail -like '*подвоєні лапки*argv*') `
+                    -Name 'TaskConfigPath/DoubledQuotesInQuotesAreAmbiguousUnknown' `
+                    -Failure ('#496: подвоєні лапки всередині лапок не розбираються однозначно — Unknown з поясненням про неоднозначність argv. Отримано: ' + [string]$(if ($null -ne $scanDoubledFinding) { $scanDoubledFinding.Detail } else { '<none>' }))
+
+                # --- (B): розкриття стабільних змінних ДО розбору аргументів.
+                $scanProgramFilesPrefix = [string]$scanResult.StableProgramFiles
+                Test-BRAVOCondition `
+                    -Condition ((& $scanStatusOf 'T90_UnquotedProgramFilesSplitsAtSpace') -eq 'Unknown') `
+                    -Name 'TaskConfigPath/UnquotedProgramFilesVariableSplitsAtSpace' `
+                    -Failure ('#496: неоточений %ProgramFiles%\...\BRAVO_ARCHIV.ps1 розкривається Task Scheduler ДО розбору — шлях розривається на пробілі, тому LegacyPrimary/Local/Missing/NoConfigPath недопустимі. Отримано: ' + (& $scanStatusOf 'T90_UnquotedProgramFilesSplitsAtSpace'))
+                Test-BRAVOCondition `
+                    -Condition ((& $scanStatusOf 'T91_UnsupportedVariableInArguments') -eq 'Unknown') `
+                    -Name 'TaskConfigPath/UnsupportedVariableInArgumentsIsUnknown' `
+                    -Failure ('#496: нестабільна змінна (%USERPROFILE%) будь-де в Arguments унеможливлює визначення меж токенів — Unknown. Отримано: ' + (& $scanStatusOf 'T91_UnsupportedVariableInArguments'))
+                $scanDefQuoted = $scanResult.DefQuoted
+                $scanDefUnquoted = $scanResult.DefUnquoted
+                Test-BRAVOCondition `
+                    -Condition ($null -eq $scanDefQuoted.Problem -and [string]$scanDefQuoted.FileTarget -eq ($scanProgramFilesPrefix + '\BRAVO\BRAVO_ARCHIV.ps1') -and
+                        $scanProgramFilesPrefix -match ' ' -and
+                        $null -eq $scanDefUnquoted.Problem -and [string]$scanDefUnquoted.FileTarget -eq (($scanProgramFilesPrefix -split ' ')[0]) -and
+                        $null -ne $scanResult.DefUnsupported.Problem -and $scanResult.DefUnsupported.Problem -like '*змінної середовища*' -and $scanResult.DefUnsupported.Problem -notlike '*USERPROFILE*') `
+                    -Name 'TaskConfigPath/EnvironmentExpansionPrecedesTokenization' `
+                    -Failure ("#496: у лапках %ProgramFiles%\... лишається одним токеном після розкриття; без лапок розривається на пробілі; нестабільна змінна — Problem. Quoted='$($scanDefQuoted.FileTarget)' Unquoted='$($scanDefUnquoted.FileTarget)'")
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanResult.DefPercentAlias.Problem -and $scanResult.DefPercentAlias.Problem -like '*змінн*середовища*' -and
+                        $null -eq $scanResult.DefLonePercent.Problem -and [string]$scanResult.DefLonePercent.CommandText -eq 'gci | % { $_ }') `
+                    -Name 'TaskConfigPath/PercentAliasPairInCommandIsUnknown' `
+                    -Failure ('#496: пара % у -Command (навіть як псевдонім ForEach-Object) — fail closed, Unknown; одинокий % — не посилання. Pair.Problem=' + [string]$scanResult.DefPercentAlias.Problem + ' Lone.Problem=' + [string]$scanResult.DefLonePercent.Problem)
+
+                # --- SEC-001: віддалені/пристрійні шляхи відхиляються лексично, без звернення до диска/мережі.
+                $scanRemoteResolve = @($scanResult.RemoteResolve)
+                $scanRemoteFindings = @($scanResult.RemoteTimed.Report.Findings)
+                Test-BRAVOCondition `
+                    -Condition ($scanRemoteResolve.Count -eq 4 -and @($scanRemoteResolve | Where-Object { $null -ne $_.Path }).Count -eq 0 -and
+                        $null -eq $scanResult.RemoteWorkingDirectory.Path -and
+                        $scanRemoteFindings.Count -eq 4 -and @($scanRemoteFindings | Where-Object { $_.Status -ne 'Unknown' }).Count -eq 0 -and
+                        $scanResult.RemoteTimed.Milliseconds -lt 2000) `
+                    -Name 'TaskConfigPath/RemoteAndDevicePathsRejectedWithoutProbe' `
+                    -Failure ('#496 SEC-001: UNC, //, \\?\UNC, \\.\ (скрипт, WorkingDirectory) мають давати Path=$null (лексично) і Unknown без звернення до мережі (192.0.2.1 — TEST-NET). Знахідок=' + $scanRemoteFindings.Count + ' мс=' + $scanResult.RemoteTimed.Milliseconds)
+                $scanUncConfigFinding = & $scanFindingOf 'T100_UncConfigPath'
+                $scanJunctionFinding = & $scanFindingOf 'T101_JunctionInConfigPath'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanUncConfigFinding -and $scanUncConfigFinding.Status -eq 'Unknown' -and [string]::IsNullOrEmpty([string]$scanUncConfigFinding.ResolvedPath) -and
+                        [string]$scanUncConfigFinding.Detail -notlike '*192.0.2.1*' -and [string]$scanUncConfigFinding.ConfigPathRaw -eq '' -and
+                        $null -ne $scanJunctionFinding -and $scanJunctionFinding.Status -eq 'Unknown' -and [string]$scanJunctionFinding.Detail -like '*reparse*') `
+                    -Name 'TaskConfigPath/UncAndReparseConfigPathUnknownGenericReason' `
+                    -Failure '#496 SEC-001: UNC -ConfigPath і шлях через junction -> Unknown із узагальненою причиною (без адреси хоста, ResolvedPath/ConfigPathRaw порожні)'
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.JunctionSafety.Safe -eq $false -and $scanResult.PlainSafety.Safe -eq $true) `
+                    -Name 'TaskConfigPath/LocalPathSafetyHelper' `
+                    -Failure '#496 SEC-001: Test-BRAVOTaskLocalPathSafe — junction небезпечний, звичайний локальний шлях безпечний'
+
+                # --- SEC-001 (звуження): файлова система відкривається лише всередині TrustedRuntimeRoot.
+                $scanOutsideScriptFinding = & $scanFindingOf 'T104_ScriptOutsideTrustedRootNotParsed'
+                $scanOutsideConfigFinding = & $scanFindingOf 'T105_ConfigOutsideTrustedRootNotOpened'
+                $scanSiblingFinding = & $scanFindingOf 'T106_SiblingPrefixRootIsOutside'
+                $scanEmptyRootLegacy = @($scanResult.EmptyRootLegacy.Findings) | Select-Object -First 1
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanOutsideScriptFinding -and $scanOutsideScriptFinding.Status -eq 'Unknown' -and
+                        $null -ne $scanSiblingFinding -and $scanSiblingFinding.Status -eq 'Unknown' -and
+                        $null -ne $scanOutsideConfigFinding -and $scanOutsideConfigFinding.Status -eq 'Unknown' -and
+                        [string]$scanOutsideConfigFinding.Detail -like '*поза каталогом довіреного runtime*' -and
+                        [string]::IsNullOrEmpty([string]$scanOutsideConfigFinding.ResolvedPath)) `
+                    -Name 'TaskConfigPath/OutsideTrustedRootNeverOpened' `
+                    -Failure '#496 SEC-001: скрипт/-ConfigPath поза TrustedRuntimeRoot (і сусідній каталог зі спільним префіксом імені) не відкриваються й не розбираються -> Unknown (інакше це були б LegacyPrimary)'
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.SiblingSafety.Safe -eq $false -and $scanResult.TraversalSafety.Safe -eq $false -and
+                        $scanResult.EmptyRootSafety.Safe -eq $false -and
+                        $null -ne $scanEmptyRootLegacy -and $scanEmptyRootLegacy.Status -eq 'Unknown') `
+                    -Name 'TaskConfigPath/TrustedRootBoundaryAndEmptyRootFailClosed' `
+                    -Failure '#496 SEC-001: префіксна плутанина (root2 vs root), вихід через .. та порожній TrustedRuntimeRoot — Safe=$false, жодного доступу до файлів (T01_Legacy при порожньому корені -> Unknown)'
+
+                # --- SEC-001 (ACL): шлях має бути захищений від підміни недовіреними суб'єктами (Authenticated Users S-1-5-11).
+                $scanAcl = $scanResult.Acl
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanAcl.Plain -and $scanAcl.Plain.Status -eq 'NoConfigPath' -and
+                        $null -ne $scanAcl.ReadOnly -and $scanAcl.ReadOnly.Status -eq 'NoConfigPath') `
+                    -Name 'TaskConfigPath/AclReadOnlyAceForUntrustedStillCertifiable' `
+                    -Failure ('#496 SEC-001: каталог власника без додаткових ACE і з ReadAndExecute для Authenticated Users лишається certifiable. Plain=' + [string]$scanAcl.Plain.Status + ' ReadOnly=' + [string]$scanAcl.ReadOnly.Status)
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanAcl.Write -and $scanAcl.Write.Status -eq 'Unknown' -and
+                        $null -ne $scanAcl.Modify -and $scanAcl.Modify.Status -eq 'Unknown' -and
+                        $null -ne $scanAcl.ParentDeleteChild -and $scanAcl.ParentDeleteChild.Status -eq 'Unknown') `
+                    -Name 'TaskConfigPath/AclWritableByUntrustedIsUnknown' `
+                    -Failure ('#496 SEC-001: Write/Modify для Authenticated Users на каталозі скрипта та DeleteSubdirectoriesAndFiles на батьківському каталозі -> Unknown (ACL не підтверджує захист). Write=' + [string]$scanAcl.Write.Status + ' Modify=' + [string]$scanAcl.Modify.Status + ' ParentDeleteChild=' + [string]$scanAcl.ParentDeleteChild.Status + ' | ' + [string]$scanAcl.Write.Detail + ' | ' + [string]$scanAcl.Modify.Detail + ' | ' + [string]$scanAcl.ParentDeleteChild.Detail)
+
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.AclOrder.Safe -eq $false -and [string]$scanResult.AclOrder.Reason -like '*ACL*' -and [string]$scanResult.AclOrder.Reason -notlike '*reparse*') `
+                    -Name 'TaskConfigPath/AclRejectionPrecedesDescendantAccess' `
+                    -Failure ('#496 SEC-001: проміжний каталог з недовіреним Delete над junction має відхилятися за ACL до звернення до junction (один обхід згори вниз). Reason=' + [string]$scanResult.AclOrder.Reason)
+
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.AclNullDacl.Safe -eq $false -and [string]$scanResult.AclNullDacl.Reason -like '*ACL*' -and $scanResult.AclEmptyDacl.Safe -eq $true) `
+                    -Name 'TaskConfigPath/AclNullDaclRejectedEmptyDaclAccepted' `
+                    -Failure ('#496 SEC-001: каталог з NULL DACL (власник — довірений користувач) має відхилятися за ACL; порожній DACL (доступу немає ні в кого) — допустимий. Null.Safe=' + [string]$scanResult.AclNullDacl.Safe + ' Empty.Safe=' + [string]$scanResult.AclEmptyDacl.Safe + ' Empty.Reason=' + [string]$scanResult.AclEmptyDacl.Reason)
+
+                # --- SEC-002: сирі токени/аргументи не потрапляють у Detail.
+                $scanEnvSecretFinding = & $scanFindingOf 'T113_EnvExpressionWithSecretNotEchoed'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanEnvSecretFinding -and $scanEnvSecretFinding.Status -eq 'Unknown' -and [string]$scanEnvSecretFinding.Detail -notlike '*secret123*' -and
+                        [string]$scanEnvSecretFinding.Detail -like '*змінної середовища*' -and
+                        @($scanResult.Lines | Where-Object { [string]$_.Text -like '*secret123*' }).Count -eq 0) `
+                    -Name 'TaskConfigPath/EnvExpressionContentsNotEchoed' `
+                    -Failure '#496 QA-002: %…%-вираз із секрет-подібним значенням у Arguments не повинен потрапляти у Detail/рядки звіту (лише позиція)'
+                $scanSecretFinding = & $scanFindingOf 'T102_UnsupportedTokenSecretNotEchoed'
+                $scanSecretFinding2 = & $scanFindingOf 'T103_UnknownParameterSecretNotEchoed'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanSecretFinding -and $null -ne $scanSecretFinding2 -and
+                        [string]$scanSecretFinding.Detail -notlike '*secret123*' -and [string]$scanSecretFinding2.Detail -notlike '*secret123*' -and
+                        @($scanResult.Lines | Where-Object { $_ -like '*secret123*' -or $_.Text -like '*secret123*' }).Count -eq 0) `
+                    -Name 'TaskConfigPath/RawArgumentsNotEchoedInDetail' `
+                    -Failure '#496 SEC-002: невідомий токен (секрет-подібні опція та параметр) не повинен потрапляти у Detail/рядки звіту'
+
+                # --- (C): NoConfigPath лише для скрипта з довіреного RuntimeRoot.
+                $scanOtherFinding = @($scanResult.TrustedOther.Findings) | Select-Object -First 1
+                $scanEmptyFinding = @($scanResult.TrustedEmpty.Findings) | Select-Object -First 1
+                $scanNormalizedFinding = @($scanResult.TrustedNormalized.Findings) | Select-Object -First 1
+                Test-BRAVOCondition `
+                    -Condition ((& $scanStatusOf 'T02_Auto') -eq 'NoConfigPath' -and $null -ne $scanNormalizedFinding -and $scanNormalizedFinding.Status -eq 'NoConfigPath') `
+                    -Name 'TaskConfigPath/NoConfigPathRequiresTrustedRuntimeRoot' `
+                    -Failure '#496: змодельована дія з -NoProfile, скрипт якої лежить у TrustedRuntimeRoot (також з іншим регістром і кінцевим роздільником), — NoConfigPath'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanOtherFinding -and $scanOtherFinding.Status -eq 'Unknown') `
+                    -Name 'TaskConfigPath/NoConfigPathOtherInstallationIsUnknown' `
+                    -Failure ('#496: той самий скрипт в іншому каталозі, ніж TrustedRuntimeRoot, — Unknown (cutover чужої інсталяції не перевірено). Отримано: ' + [string]$scanOtherFinding.Status + ' ' + [string]$scanOtherFinding.Detail)
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanEmptyFinding -and $scanEmptyFinding.Status -eq 'Unknown') `
+                    -Name 'TaskConfigPath/NoConfigPathEmptyTrustedRootIsUnknown' `
+                    -Failure ('#496: порожній TrustedRuntimeRoot — NoConfigPath не видається (fail closed), а Unknown. Отримано: ' + [string]$scanEmptyFinding.Status)
+
+                # --- #496 раунд 10 (B1): виконуваний файл — лише штатний Windows PowerShell 5.1 під справжнім SystemRoot.
+                Test-BRAVOCondition `
+                    -Condition ($scanResult.KindCustom -eq 'PowerShellUnverified' -and $scanResult.KindBare -eq 'PowerShellUnverified' -and
+                        $scanResult.KindTraversal -eq 'PowerShellUnverified' -and
+                        $scanResult.KindStock -eq 'PowerShell' -and $scanResult.KindStockQuotedUpper -eq 'PowerShell' -and $scanResult.KindWow -eq 'PowerShell' -and
+                        (& $scanStatusOf 'T118_CustomPowerShellNotBravoSkipped') -eq '<none>' -and
+                        [string](& $scanFindingOf 'T114_CustomPowerShellBinary').Detail -like '*не зі штатного розташування*') `
+                    -Name 'TaskConfigPath/ExecutableMustBeStockWindowsPowerShell' `
+                    -Failure ("#496 B1: powershell.exe з довільного каталогу чи з PATH не моделюється (Unknown), штатні System32/SysWOW64 — так. Custom=$($scanResult.KindCustom) Bare=$($scanResult.KindBare) Traversal=$($scanResult.KindTraversal) Stock=$($scanResult.KindStock) Quoted=$($scanResult.KindStockQuotedUpper) Wow=$($scanResult.KindWow)")
+
+                # --- (B2): обгортка із -EncodedCommand будь-якого префікса — Unknown; payload не виводиться.
+                $scanEncodedFindings = @(@('T120_ComSpecEncodedCommand', 'T121_CmdExeEncAbbreviation', 'T122_ComSpecEcAbbreviation') | ForEach-Object { & $scanFindingOf $_ })
+                Test-BRAVOCondition `
+                    -Condition ($scanEncodedFindings.Count -eq 3 -and
+                        @($scanEncodedFindings | Where-Object { $null -ne $_ -and $_.Status -eq 'Unknown' -and [string]$_.Detail -like '*EncodedCommand*' -and [string]$_.Detail -notlike "*$scanEncodedPayload*" }).Count -eq 3 -and
+                        (& $scanStatusOf 'T123_CmdWithoutEncodedStillSkipped') -eq '<none>') `
+                    -Name 'TaskConfigPath/WrapperEncodedCommandIsUnknown' `
+                    -Failure '#496 B2: cmd.exe / %ComSpec% з -EncodedCommand (-enc, -ec) — Unknown (payload не декодується й не виводиться); обгортка без -EncodedCommand і без BRAVO_*.ps1 лишається поза звітом'
+
+                # --- (B3): NoConfigPath лише коли текст цілі доводить виклик loader-а з -DisallowLegacyPrimaryAutoDetect.
+                $scanCutoverMisses = @($scanResult.Real | Where-Object { $_.Actual -ne $_.Expect } |
+                        ForEach-Object { "$($_.Name): очікується $($_.Expect), отримано $($_.Actual) [$($_.Detail)]" })
+                Test-BRAVOCondition `
+                    -Condition (@($scanResult.Real).Count -eq 16 -and $scanCutoverMisses.Count -eq 0 -and
+                        @($scanResult.Real | Where-Object { $_.Name -match '^R1[2-6]_' -and $_.Detail -notlike '*RUNTIME_MANIFEST.json*' }).Count -eq 0) `
+                    -Name 'TaskConfigPath/RealEntrypointCopiesCertifiedOnlyWithProvenLoaderCall' `
+                    -Failure ('#496 B3: копії справжніх entrypoint-ів з канонічними аргументами інсталятора (Archive/Maintenance/Health/DataRestore через доменний runtime, RestoreTest — прямий виклик) і чинним RUNTIME_MANIFEST.json дають NoConfigPath; runtime без прапорця чи без файла, змінений на 1 байт entrypoint/runtime, файл поза маніфестом, відсутній чи пошкоджений маніфест — Unknown з причиною про RUNTIME_MANIFEST.json. ' + ($scanCutoverMisses -join '; '))
+                $scanStaleFindings = @(@('T124_SameDirStaleLoaderWithoutFlag', 'T125_SameDirNoLoaderCallAtAll', 'T126_SameDirLoaderFlagExplicitFalse') | ForEach-Object { & $scanFindingOf $_ })
+                Test-BRAVOCondition `
+                    -Condition ($scanStaleFindings.Count -eq 3 -and
+                        @($scanStaleFindings | Where-Object { $null -ne $_ -and $_.Status -eq 'Unknown' -and [string]$_.Detail -like '*Import-BravoConfiguration*' }).Count -eq 3) `
+                    -Name 'TaskConfigPath/SameDirectoryScriptWithoutProvenCutoverIsUnknown' `
+                    -Failure '#496 B3: скрипт у каталозі поточного runtime без виклику loader-а з -DisallowLegacyPrimaryAutoDetect (немає виклику / без прапорця / :$false) не отримує NoConfigPath'
+                $scanGateEntryPoints = @(& {
+                        . (Join-Path $root 'ci\BRAVOConfigV2CutoverGates.ps1')
+                        Get-BRAVOProductionEntryPointRelativePath
+                    })
+                $scanDelegationRuntimes = @($scanResult.Delegation.Keys | ForEach-Object { [string]$scanResult.Delegation[$_].Runtime })
+                $scanGateRuntimeOnly = @($scanGateEntryPoints | Where-Object { $_ -like 'modules\*\*.Runtime.ps1' })
+                Test-BRAVOCondition `
+                    -Condition ($scanDelegationRuntimes.Count -gt 0 -and
+                        @($scanDelegationRuntimes | Where-Object { $scanGateEntryPoints -notcontains $_ }).Count -eq 0 -and
+                        @($scanGateRuntimeOnly | Where-Object { $scanDelegationRuntimes -notcontains $_ }).Count -eq 0) `
+                    -Name 'TaskConfigPath/EntrypointDelegationMatchesCutoverGateList' `
+                    -Failure '#496 B3: відображення «тонкий entrypoint -> доменний runtime» у модулі має збігатися з переліком production-викликачів loader-а в ci\BRAVOConfigV2CutoverGates.ps1 (Get-BRAVOProductionEntryPointRelativePath); дрейф = нова політика в двох місцях'
+
+                # --- (B4): %ProgramFiles% у 32-бітному процесі діагностики на 64-бітній ОС — Unsupported (архітектура цілі невідома).
+                $scanWowExe = Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe'
+                $scanWowOutput = 'пропущено: 32-бітний powershell.exe відсутній'
+                if ([Environment]::Is64BitOperatingSystem -and (Test-Path -LiteralPath $scanWowExe -PathType Leaf)) {
+                    $scanWowProbe = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_SELFTEST_WOW64_{0}.ps1' -f [guid]::NewGuid().ToString('N'))
+                    try {
+                        $scanWowProbeText = @(
+                            'param([string]$ModulePath)',
+                            '$m = Import-Module -Name $ModulePath -Force -PassThru',
+                            '& $m { $r = Resolve-BRAVOTaskActionPath -Path ''%ProgramFiles%\BRAVO\BRAVO_ARCHIV.ps1'' -WorkingDirectory ''C:\''; ''WOW64='' + (-not [Environment]::Is64BitProcess) + '' PathNull='' + ($null -eq $r.Path) }'
+                        ) -join "`r`n"
+                        [IO.File]::WriteAllText($scanWowProbe, $scanWowProbeText, [Text.Encoding]::UTF8)
+                        $scanWowOutput = (@(& $scanWowExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scanWowProbe -ModulePath (Join-Path $root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1')) -join ' ')
+                    } catch {
+                        $scanWowOutput = "помилка: $($_.Exception.Message)"
+                    } finally {
+                        Remove-Item -LiteralPath $scanWowProbe -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                Test-BRAVOCondition `
+                    -Condition (@($scanResult.ExpandWow.Unsupported).Count -eq 1 -and [string]$scanResult.ExpandWow.Unsupported[0] -eq 'ProgramFiles' -and
+                        [string]$scanResult.ExpandWow.Text -like '%ProgramFiles%*' -and [string]$scanResult.ExpandWow.Text -notlike '*%SystemRoot%*' -and
+                        @($scanResult.ExpandNative.Unsupported).Count -eq 0 -and [string]$scanResult.ExpandNative.Text -notlike '*%ProgramFiles%*' -and
+                        ($scanWowOutput -like 'пропущено*' -or $scanWowOutput -eq 'WOW64=True PathNull=True')) `
+                    -Name 'TaskConfigPath/ProgramFilesIsUnknownInWow64DiagnosticProcess' `
+                    -Failure ("#496 B4: у WOW64-процесі діагностики %ProgramFiles% не розкривається (Unknown); %SystemRoot% розкривається; без WOW64 — розкривається. Реальний 32-бітний процес: '$scanWowOutput'")
+
+                # --- (B5): WorkingDirectory лише у формі X:\... (не `\dir`, не `X:dir`).
+                Test-BRAVOCondition `
+                    -Condition ($null -eq $scanResult.ResolveRootRelativeWd.Path -and $null -eq $scanResult.ResolveDriveRelativeWd.Path -and
+                        [string]$scanResult.ResolveFullWd.Path -eq 'C:\BRAVO\BRAVO_ARCHIV.ps1' -and
+                        (& $scanStatusOf 'T127_RootRelativeWorkingDirectory') -eq 'Unknown' -and
+                        (& $scanStatusOf 'T129_DriveRelativeWorkingDirectory') -eq 'Unknown' -and
+                        (& $scanStatusOf 'T128_RelativeScriptWithFullWorkingDirectory') -eq 'NoConfigPath') `
+                    -Name 'TaskConfigPath/WorkingDirectoryMustBeFullDrivePath' `
+                    -Failure ('#496 B5: WorkingDirectory `\dir` і `X:dir` залежать від диска/каталогу процесу діагностики -> шлях не розв''язується (Unknown); `X:\dir` — розв''язується. Root=' + [string]$scanResult.ResolveRootRelativeWd.Path + ' Drive=' + [string]$scanResult.ResolveDriveRelativeWd.Path)
+
+                # --- (B6): атрибути валідації параметрів; значення поза ValidateSet не виводиться.
+                $scanValidateSetFinding = & $scanFindingOf 'T130_ValidateSetValueOutsideSet'
+                $scanValidatePositionalFinding = & $scanFindingOf 'T133_ValidateSetPositionalOutsideSet'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanValidateSetFinding -and [string]$scanValidateSetFinding.Detail -like '*ValidateSet*' -and [string]$scanValidateSetFinding.Detail -notlike '*bogus*' -and
+                        $null -ne $scanValidatePositionalFinding -and [string]$scanValidatePositionalFinding.Detail -like '*ValidateSet*' -and [string]$scanValidatePositionalFinding.Detail -notlike '*bogus*') `
+                    -Name 'TaskConfigPath/ValidateSetEvaluatedStaticallyValueNotEchoed' `
+                    -Failure '#496 B6: значення поза ValidateSet (іменоване й позиційне) -> Unknown з причиною про ValidateSet, без виведення значення'
+
+                # --- (B7): явне значення switch-параметра через -File.
+                $scanSwitchFinding = & $scanFindingOf 'T140_SwitchInlineValueFileModeWithConfigPath'
+                $scanSwitchFinding2 = & $scanFindingOf 'T141_SwitchInlineValueFileModeNoConfigPath'
+                Test-BRAVOCondition `
+                    -Condition ($null -ne $scanSwitchFinding -and $scanSwitchFinding.Status -eq 'Unknown' -and [string]$scanSwitchFinding.Detail -like '*-File*' -and
+                        $null -ne $scanSwitchFinding2 -and $scanSwitchFinding2.Status -eq 'Unknown' -and [string]$scanSwitchFinding2.Detail -like '*-File*') `
+                    -Name 'TaskConfigPath/SwitchInlineValueInFileModeIsUnknown' `
+                    -Failure '#496 B7: -NoPause:$false у режимі -File powershell.exe 5.1 не прив''язує -> Unknown (ні LegacyPrimary, ні NoConfigPath)'
+            }
+            $scanAfter = @(Get-ChildItem -LiteralPath $legacyScanFixtureRoot -Recurse -Force |
+                    ForEach-Object { "$($_.FullName)|$(if ($_.PSIsContainer) { 'dir' } else { "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" })" } | Sort-Object)
+            Test-BRAVOCondition `
+                -Condition (@(Compare-Object $scanBefore $scanAfter).Count -eq 0) `
+                -Name 'TaskConfigPath/ReadOnlyFixturesUntouched' `
+                -Failure 'перевірка -ConfigPath не має змінювати жодного файлу (усі файли фікстури незмінні за іменем, розміром і часом)'
+
+            # CommandLineToArgvW-вектори (еталон — нативний shell32 на Windows Server 2022, звірений
+            # через P/Invoke у standalone-harness; тут фіксована таблиця).
+            $argvNbsp = [string][char]0xA0
+            $argvVectors = @(
+                @('a "b c" d', '<a><b c><d>'), @('a""b', '<ab>'), @('"a""b" c', '<a"b c>'), @('a\"b', '<a"b>'),
+                @('a\\"b c"', '<a\b c>'), @('a\\\"b', '<a\"b>'), @('"" x', '<><x>'), @('a "" b', '<a><><b>'),
+                @("a${argvNbsp}b", "<a${argvNbsp}b>"), @("a`tb", '<a><b>'), @('"a b"c', '<a bc>'), @('"""a"""', '<"a">'),
+                @('"a\\" b', '<a\><b>'), @('"a ""b"" c"', '<a "b><c>'), @('a\\\\"b" c', '<a\\b><c>'), @('"" ""', '<><>'),
+                @('"a"" b" c', '<a"><b c>')
+            )
+            $argvMisses = @()
+            try {
+                $argvMisses = @(& $scanModule {
+                        param($Vectors)
+                        foreach ($vector in $Vectors) {
+                            $split = ConvertFrom-BRAVOWindowsCommandLine -CommandLine $vector[0]
+                            $actual = (@($split.Tokens) | ForEach-Object { "<$_>" }) -join ''
+                            if ($actual -ne $vector[1]) { "[$($vector[0])] очікується $($vector[1]), отримано $actual" }
+                        }
+                    } $argvVectors)
+            } catch {
+                $argvMisses = @("виняток: $($_.Exception.Message)")
+            }
+            Test-BRAVOCondition `
+                -Condition ($argvMisses.Count -eq 0) `
+                -Name 'TaskConfigPath/CommandLineSplitMatchesCommandLineToArgvW' `
+                -Failure ('розбір аргументів має збігатися з CommandLineToArgvW (суміжні лапки, зворотні скісні перед лапками, порожній "" аргумент, U+00A0 не роздільник, "" у лапках = літерал і вихід з лапок): ' + ($argvMisses -join '; '))
+
+
+            # --- #496 раунд 7: помилка доступу -> Unknown (не Missing); ActionIndex у рядку звіту.
+            # Test-Path без -ErrorAction Stop на помилці доступу дає $false (-> хибне Missing), тому
+            # провайдер імітується: Test-Path віддає $false, якщо немає Stop; Get-Item завжди кидає.
+            $scanDeniedClass = ''
+            $scanMultiLines = @()
+            $scanMultiError = ''
+            try {
+                $scanDeniedClass = & $scanModule {
+                    param($Validator, $Path, $Wd)
+                    function script:Test-Path {
+                        [CmdletBinding()]
+                        param([string]$LiteralPath, [string]$PathType)
+                        if ($PSBoundParameters.ContainsKey('ErrorAction') -and $ErrorActionPreference -eq 'Stop') { throw (New-Object System.UnauthorizedAccessException('Access denied (імітація)')) }
+                        return $false
+                    }
+                    function script:Get-Item {
+                        [CmdletBinding()]
+                        param([string]$LiteralPath, [switch]$Force)
+                        throw (New-Object System.UnauthorizedAccessException('Access denied (імітація)'))
+                    }
+                    try {
+                        (Get-BRAVOConfigPathTargetClassification -RawPath $Path -WorkingDirectory $Wd -LegacyConfigurationValidator $Validator -TrustedRuntimeRoot $Wd).Class
+                    } finally {
+                        # імітації живуть у стані модуля; нижче модуль імпортується заново (-Force)
+                    }
+                } $scanValidator $scanLegacy $scanRuntime
+                $scanModule = Import-Module -Name (Join-Path $root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1') -Force -PassThru -ErrorAction Stop
+                $scanMultiLines = @(& $scanModule {
+                        param($Validator, $Command, $ArgsOne, $ArgsTwo, $Wd)
+                        $exec = { param($a) "<Exec><Command>$([Security.SecurityElement]::Escape($Command))</Command><Arguments>$([Security.SecurityElement]::Escape($a))</Arguments><WorkingDirectory>$([Security.SecurityElement]::Escape($Wd))</WorkingDirectory></Exec>" }
+                        $xml = '<?xml version="1.0" encoding="UTF-16"?><Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions Context="Author">' + (& $exec $ArgsOne) + (& $exec $ArgsTwo) + '</Actions></Task>'
+                        $task = [pscustomobject]@{ Path = '\BRAVO\Multi'; Name = 'Multi'; Xml = $xml }
+                        $folder = [pscustomobject]@{ Path = '\BRAVO'; Tasks = @($task) }
+                        Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value { param($flags) , @($this.Tasks) }
+                        Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @() }
+                        $report = Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $folder -LegacyConfigurationValidator $Validator -TrustedRuntimeRoot $Wd
+                        @($report.Findings | ForEach-Object { (Format-BRAVOConfigPathFindingLine -Finding $_).Text })
+                    } $scanValidator $scanPs `
+                        "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanLegacy$scanQ" `
+                        "$scanBase -File $scanQ$scanArchiv$scanQ -ConfigPath $scanQ$scanMissing$scanQ" $scanRuntime)
+            } catch {
+                $scanMultiError = $_.Exception.Message
+            }
+            Test-BRAVOCondition `
+                -Condition ($scanDeniedClass -eq 'Unknown') `
+                -Name 'TaskConfigPath/AccessDeniedIsUnknownNotMissing' `
+                -Failure "#496: помилка доступу під час перевірки файлу -ConfigPath має давати Unknown, а не Missing. Отримано: '$scanDeniedClass' $scanMultiError"
+            Test-BRAVOCondition `
+                -Condition ($scanMultiLines.Count -eq 2 -and $scanMultiLines[0].Contains('[action 1]') -and $scanMultiLines[1].Contains('[action 2]') -and
+                    $scanMultiLines[0] -like '*LegacyPrimary*' -and $scanMultiLines[1] -like '*Missing*') `
+                -Name 'TaskConfigPath/MultiActionLinesCarryActionIndex' `
+                -Failure ("#496: у завданні з кількома діями рядок звіту має містити номер дії. Отримано: " + ($scanMultiLines -join ' || ') + " $scanMultiError")
+            $scanSingleLine = & $scanLineOf 'T01_Legacy'
+            Test-BRAVOCondition `
+                -Condition ($null -ne $scanSingleLine -and -not $scanSingleLine.Text.Contains('[action')) `
+                -Name 'TaskConfigPath/SingleActionLineFormatUnchanged' `
+                -Failure '#496: для однодієвого завдання формат рядка без номера дії лишається незмінним'
+
+            # Реєстрація модуля й тонкий entrypoint: Diagnose лише імпортує модуль і друкує розділ.
+            $scanDiagnoseText = [IO.File]::ReadAllText((Join-Path $root 'BRAVO_TASKS_DIAGNOSE.ps1'), [Text.Encoding]::UTF8)
+            $scanModuleText = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psm1'), [Text.Encoding]::UTF8)
+            $scanParseTokens = $null
+            $scanParseErrors = $null
+            $scanModuleAst = [Management.Automation.Language.Parser]::ParseInput($scanModuleText, [ref]$scanParseTokens, [ref]$scanParseErrors)
+            $scanModuleParseErrorCount = @($scanParseErrors).Count
+            $scanMutationPattern = 'Register-ScheduledTask|RegisterTaskDefinition|DeleteTask|Unregister-ScheduledTask|Set-ScheduledTask|Remove-Item|Set-Content|Add-Content|Out-File|New-Item|Copy-Item|Move-Item'
+            $scanModuleFunctions = @($scanModuleAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false))
+            $scanMutatingFunctions = @($scanModuleFunctions | Where-Object { $_.Extent.Text -match $scanMutationPattern } | ForEach-Object { $_.Name })
+            $scanDiagnoseAst = [Management.Automation.Language.Parser]::ParseInput($scanDiagnoseText, [ref]$scanParseTokens, [ref]$scanParseErrors)
+            $scanDiagnoseScannerFunctions = @($scanDiagnoseAst.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) |
+                    Where-Object { $_.Name -like '*ConfigPath*' -or $_.Name -like '*CommandLine*' } | ForEach-Object { $_.Name })
+            Test-BRAVOCondition `
+                -Condition ($scanModuleParseErrorCount -eq 0 -and $scanModuleFunctions.Count -gt 0 -and $scanMutatingFunctions.Count -eq 0 -and
+                    @($scanModule.ExportedFunctions.Keys).Count -eq 2 -and
+                    $scanModule.ExportedFunctions.ContainsKey('Get-BRAVOLegacyConfigPathTaskReport') -and
+                    $scanModule.ExportedFunctions.ContainsKey('Format-BRAVOConfigPathFindingLine') -and
+                    $scanDiagnoseText.Contains('BRAVO.SchedulerDiagnostics.psd1') -and
+                    $scanDiagnoseText.Contains('Get-BRAVOLegacyConfigPathTaskReport') -and
+                    $scanDiagnoseScannerFunctions.Count -eq 0) `
+                -Name 'TaskConfigPath/ScannerLivesInModuleAndIsReadOnly' `
+                -Failure ('сканер -ConfigPath мусить жити в modules\BRAVO.SchedulerDiagnostics (експорт: Get-BRAVOLegacyConfigPathTaskReport, Format-BRAVOConfigPathFindingLine), не містити команд, що змінюють завдання/файли, а Diagnose — лише імпортувати його й друкувати розділ. Змінюючі: ' + ($scanMutatingFunctions -join ', ') +
+                    '; функції сканера в Diagnose: ' + ($scanDiagnoseScannerFunctions -join ', '))
+
+            # --- #496 раунд 10 (B8): «завдань BRAVO не знайдено» не друкується як остаточний висновок, якщо частину
+            # Планувальника не вдалося прочитати (Problems непорожній). Оператор виконує справжній оператор if з Diagnose
+            # (витягнутий через AST) з імітованим Write-Host.
+            $scanNoTasksIf = @($scanDiagnoseAst.FindAll({
+                        param($node)
+                        $node -is [Management.Automation.Language.IfStatementAst] -and
+                        $node.Clauses[0].Item1.Extent.Text -match 'legacyConfigPathTaskCount\s+-eq\s+0'
+                    }, $true)) | Select-Object -First 1
+            $scanNoTasksComplete = @()
+            $scanNoTasksIncomplete = @()
+            $scanNoTasksError = ''
+            if ($null -eq $scanNoTasksIf) {
+                $scanNoTasksError = 'оператор if для нуля завдань BRAVO не знайдено в BRAVO_TASKS_DIAGNOSE.ps1'
+            } else {
+                try {
+                    $scanNoTasksBlock = [scriptblock]::Create([string]$scanNoTasksIf.Extent.Text)
+                    $scanNoTasksRun = {
+                        param($legacyConfigPathTaskCount, $legacyConfigPathReport, $StatementBlock)
+                        function Write-Host { param([Parameter(Position = 0)]$Object, $ForegroundColor) [string]$Object }
+                        & $StatementBlock
+                    }
+                    $scanNoTasksComplete = @(& $scanNoTasksRun 0 ([pscustomobject]@{ Problems = @() }) $scanNoTasksBlock)
+                    $scanNoTasksIncomplete = @(& $scanNoTasksRun 0 ([pscustomobject]@{ Problems = @('папка: не вдалося перелічити (імітація)', 'завдання: не вдалося прочитати (імітація)') }) $scanNoTasksBlock)
+                } catch {
+                    $scanNoTasksError = $_.Exception.Message
+                }
+            }
+            Test-BRAVOCondition `
+                -Condition ($scanNoTasksError -eq '' -and
+                    $scanNoTasksComplete.Count -eq 1 -and $scanNoTasksComplete[0] -like '[[]INFO]*не знайдено*' -and
+                    $scanNoTasksIncomplete.Count -eq 1 -and $scanNoTasksIncomplete[0] -like '[[]WARN]*' -and $scanNoTasksIncomplete[0] -like '*не вдалося прочитати*: 2*' -and
+                    $scanNoTasksIncomplete[0] -notlike '[[]INFO]*') `
+                -Name 'TaskConfigPath/IncompleteScanDoesNotClaimNoBravoTasks' `
+                -Failure ("#496 B8: за порожнього Problems — остаточний [INFO] «не знайдено»; за непорожнього — [WARN] з кількістю непрочитаних, без остаточного висновку. Повний=" + ($scanNoTasksComplete -join ' / ') + " Неповний=" + ($scanNoTasksIncomplete -join ' / ') + " $scanNoTasksError")
+        } finally {
+            # Повернути звичайні ACL нестандартним каталогам (NULL/порожній DACL) ДО видалення: власник завжди має WriteDacl.
+            foreach ($scanAclRestore in @((Join-Path $legacyScanFixtureRoot 'acl\nulldacl'), (Join-Path ($legacyScanFixtureRoot + '_EMPTYDACL') 'emptydacl'))) {
+                if (Test-Path -LiteralPath $scanAclRestore) {
+                    try {
+                        $scanRestoreSecurity = New-Object System.Security.AccessControl.DirectorySecurity
+                        $scanRestoreSecurity.SetSecurityDescriptorSddlForm(('D:PAI(A;OICI;FA;;;' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value + ')'), [System.Security.AccessControl.AccessControlSections]::Access)
+                        [System.IO.Directory]::SetAccessControl($scanAclRestore, $scanRestoreSecurity)
+                    } catch {
+                        # Прибирання фікстури best-effort: не вдалося відновити ACL — Remove-Item нижче теж best-effort
+                        # (SilentlyContinue), тимчасовий каталог у %TEMP%; логувати в self-test нічого.
+                    }
+                }
+            }
+            Remove-Item -LiteralPath $legacyScanFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath ($legacyScanFixtureRoot + '_EMPTYDACL') -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # --- TaskDefinition/RecoveryIsSingleBootTriggerWithoutRepetition (5.2.0):
     # реальний COM Schedule.Service.NewTask(0) будує ITaskDefinition лише в
     # пам'яті (не реєструє нічого через RegisterTaskDefinition), тому
@@ -35077,6 +36935,134 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework' -DependsOn 'Tail/Isolation
             "after-delay=$elapsedAfterDelay after-second-stop=$elapsedAfterSecondStop")
 }
 
+# Framework/TimingSummaryProfile* (OPT-02): opt-in профіль секцій у Timing
+# summary. Реальна Write-BRAVOSelfTestTimingSummary береться AST-екстракцією
+# з цього файлу й виконується в ізольованому динамічному модулі на
+# СИНТЕТИЧНИХ секціях (Write-Host/Write-BRAVOResultBlankLine там — локальні
+# стаби, що збирають рядки): жива телеметрія головного процесу не чіпається.
+# Доводить: (1) без BRAVO_SELFTEST_PROFILE=1 (і з '0') профільних рядків немає;
+# (2) з =1 вивід лише ДОДАЄТЬСЯ до незмінного блоку (префікс збігається);
+# (3) секції впорядковано за self-часом, self = wall мінус вкладені секції;
+# (4) підсумок секцій і процесні лічильники друкуються; (5) fixture нічого не
+# лишив (функція відновлена, змінну середовища повернуто).
+# Fixture shadow-ить Write-BRAVOSelfTestTimingSummary у Function:-drive (див.
+# коментар вище про New-Module), тому відновлення ScriptBlock — у finally.
+& {
+    $profileProbeRealSummaryScriptBlock = (Get-Item -Path function:Write-BRAVOSelfTestTimingSummary).ScriptBlock
+    $profileProbeEnvBefore = [Environment]::GetEnvironmentVariable('BRAVO_SELFTEST_PROFILE', 'Process')
+    $profileProbeModule = $null
+    $profileProbeResult = $null
+    $profileProbeFixtureError = $null
+    try {
+        $profileProbeModule = New-BRAVOSelfTestRuntimeModule -SourceText (Get-BRAVOSelfTestOwnSourceText) `
+            -FunctionNames @('Write-BRAVOSelfTestTimingSummary')
+        $profileProbeResult = & $profileProbeModule {
+            $script:profileProbeLines = New-Object System.Collections.Generic.List[string]
+            function Write-Host { param([Parameter(ValueFromRemainingArguments = $true)]$Parts) [void]$script:profileProbeLines.Add([string]($Parts -join ' ')) }
+            function Write-BRAVOResultBlankLine { }
+            $script:suiteDurationTotals = [ordered]@{ 'ProbeSuite' = 5000.0 }
+            $script:testTimings = New-Object System.Collections.Generic.List[object]
+            [void]$script:testTimings.Add([pscustomobject]@{
+                    Name = 'Probe/A'; Suite = 'ProbeSuite'; Result = 'PASS'
+                    LeadDurationMs = 1.0; AssertionDurationMs = 1.0; IntervalMs = 2.0
+                })
+            $script:selfTestTotalStopwatch = [Diagnostics.Stopwatch]::StartNew()
+            $script:selfTestTotalStopwatch.Stop()
+            $script:BRAVOSelfTestSections = New-Object System.Collections.Generic.List[object]
+            foreach ($probeSectionSpec in @(
+                    @('P/Parent', '', 4000.0), @('P/ChildA', 'P/Parent', 1000.0),
+                    @('P/ChildB', 'P/Parent', 2500.0), @('P/Solo', '', 600.0))) {
+                [void]$script:BRAVOSelfTestSections.Add([pscustomobject]@{
+                        Name = $probeSectionSpec[0]; Parent = $probeSectionSpec[1]; Suite = 'ProbeSuite'
+                        Status = 'Completed'; DurationMs = $probeSectionSpec[2]; ChecksExecuted = 1
+                    })
+            }
+            $probeRuns = [ordered]@{}
+            foreach ($probeMode in @('unset', '0', '1')) {
+                $script:profileProbeLines.Clear()
+                if ($probeMode -eq 'unset') {
+                    [Environment]::SetEnvironmentVariable('BRAVO_SELFTEST_PROFILE', $null, 'Process')
+                } else {
+                    [Environment]::SetEnvironmentVariable('BRAVO_SELFTEST_PROFILE', $probeMode, 'Process')
+                }
+                Write-BRAVOSelfTestTimingSummary
+                $probeRuns[$probeMode] = $script:profileProbeLines.ToArray()
+            }
+            [pscustomobject]@{ Unset = $probeRuns['unset']; Zero = $probeRuns['0']; On = $probeRuns['1'] }
+        }
+    } catch {
+        $profileProbeFixtureError = $_.Exception.Message
+    } finally {
+        [Environment]::SetEnvironmentVariable('BRAVO_SELFTEST_PROFILE', $profileProbeEnvBefore, 'Process')
+        Set-Item -Path function:Write-BRAVOSelfTestTimingSummary -Value $profileProbeRealSummaryScriptBlock -Force
+        Clear-BRAVOSelfTestOwnedRuntimeModules
+    }
+
+    if ($null -ne $profileProbeFixtureError) {
+        Test-BRAVOCondition -Condition $false -Name "Framework/TimingSummaryProfileFixtureExecution" `
+            -Failure "не вдалося виконати isolated profile-probe fixture: $profileProbeFixtureError"
+    } else {
+        $profileOffLines = @($profileProbeResult.Unset)
+        $profileZeroLines = @($profileProbeResult.Zero)
+        $profileOnLines = @($profileProbeResult.On)
+        $profileOffIsBaseline = (
+            $profileOffLines.Count -gt 0 -and
+            @($profileOffLines | Where-Object { $_ -match '^Total wall-clock: ' }).Count -eq 1 -and
+            @($profileOffLines | Where-Object { $_ -eq 'Top 20 longest assertion intervals' }).Count -eq 1 -and
+            @($profileOffLines | Where-Object { $_ -match '^(Profile|Sections:|Process:)' }).Count -eq 0
+        )
+        Test-BRAVOCondition `
+            -Condition (
+                $profileOffIsBaseline -and
+                [string]::Join("`n", $profileZeroLines) -ceq [string]::Join("`n", $profileOffLines)
+            ) `
+            -Name "Framework/TimingSummaryProfileOffByDefault" `
+            -Failure "без BRAVO_SELFTEST_PROFILE=1 (і з '0') Timing summary має лишатись без профільних рядків: off=$($profileOffLines.Count) рядків, zero=$($profileZeroLines.Count)"
+
+        $profilePrefixMatches = (
+            $profileOnLines.Count -gt $profileOffLines.Count -and
+            [string]::Join("`n", @($profileOnLines | Select-Object -First $profileOffLines.Count)) -ceq [string]::Join("`n", $profileOffLines)
+        )
+        Test-BRAVOCondition `
+            -Condition $profilePrefixMatches `
+            -Name "Framework/TimingSummaryProfileOnlyAddsLines" `
+            -Failure "профіль мав лише дописати рядки ПІСЛЯ незмінного Timing summary: off=$($profileOffLines.Count) on=$($profileOnLines.Count)"
+
+        $profileOnlyLines = if ($profilePrefixMatches) { @($profileOnLines | Select-Object -Skip $profileOffLines.Count) } else { @() }
+        $profileRowNames = @(foreach ($profileLine in $profileOnlyLines) {
+                if ($profileLine -match '^(P/\S+)\s+ProbeSuite\s') { $Matches[1] }
+            })
+        Test-BRAVOCondition `
+            -Condition (
+                [string]::Join(',', $profileRowNames) -ceq 'P/ChildB,P/ChildA,P/Solo,P/Parent' -and
+                @($profileOnlyLines | Where-Object { $_ -match '^P/Parent\s+ProbeSuite\s+1\s+4[.,]0\s+0[.,]5$' }).Count -eq 1 -and
+                @($profileOnlyLines | Where-Object { $_ -match '^P/ChildB\s+ProbeSuite\s+1\s+2[.,]5\s+2[.,]5$' }).Count -eq 1
+            ) `
+            -Name "Framework/TimingSummaryProfileRanksSectionsBySelfTime" `
+            -Failure ("секції мають бути впорядковані за self-часом (wall мінус вкладені): отримано '" +
+                [string]::Join(',', $profileRowNames) + "'")
+
+        Test-BRAVOCondition `
+            -Condition (
+                @($profileOnlyLines | Where-Object { $_ -match '^Sections: 4; top-level sections wall: 4[.,]6s of ' }).Count -eq 1 -and
+                @($profileOnlyLines | Where-Object { $_ -match '^Process: peak working set \d.*GC gen0/1/2 \d+/\d+/\d+$' }).Count -eq 1
+            ) `
+            -Name "Framework/TimingSummaryProfileReportsCoverageAndProcess" `
+            -Failure "профіль має друкувати підсумок секцій (4; top-level 4.6s) і процесні лічильники"
+    }
+
+    $profileProbeCurrentCommand = Get-Command -Name 'Write-BRAVOSelfTestTimingSummary' -ErrorAction SilentlyContinue
+    Test-BRAVOCondition `
+        -Condition (
+            $null -ne $profileProbeCurrentCommand -and
+            [string]::IsNullOrEmpty($profileProbeCurrentCommand.ModuleName) -and
+            $profileProbeCurrentCommand.ScriptBlock.ToString() -ceq $profileProbeRealSummaryScriptBlock.ToString() -and
+            [Environment]::GetEnvironmentVariable('BRAVO_SELFTEST_PROFILE', 'Process') -ceq $profileProbeEnvBefore
+        ) `
+        -Name "Framework/TimingSummaryProfileProbeCleanedUp" `
+        -Failure "profile-probe не відновив Write-BRAVOSelfTestTimingSummary і/або змінну BRAVO_SELFTEST_PROFILE"
+}
+
 # Framework/BootstrapIntegrityCheckedBeforeManifestCoveredImports (P1-A
 # regression): текстова перевірка ФІЗИЧНОГО порядку у ВЛАСНОМУ вихідному
 # коді — той самий підхід, що вже використовується нижче для
@@ -36830,10 +38816,34 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SelectiveSuitesHaveNoCrossS
         # Дорогий підйом до меж scope — лише для визначень і для тих читань,
         # чиє ім'я взагалі визначає якийсь фрагмент.
         $unitFacts = @()
-        $unitNodePredicate = Get-BRAVOSelfTestAstTypePredicate -Type @(
-            [Management.Automation.Language.VariableExpressionAst],
-            [Management.Automation.Language.FunctionDefinitionAst],
-            [Management.Automation.Language.CommandAst])
+        # Корінь і фрагменти розбираються лише на вузлах, чиє ім'я МОЖЕ
+        # визначати фрагмент: імена з визначень фрагментів (надмножина, без
+        # перевірки scope), включно з варіантами з кваліфікатором scope. Решта
+        # вузлів на результат не впливає: визначення кореня враховуються лише
+        # для імен, які визначає фрагмент ($fragmentDefinedKeys), а читання -
+        # лише для імен із $fragmentOwners, і обидва є підмножиною цього набору.
+        $definitionShapePredicate = Get-BRAVOSelfTestAstDefinitionShapePredicate
+        $candidateNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        $qualifierPrefixes = @('script:', 'global:', 'local:', 'private:', 'variable:', 'using:')
+        foreach ($fragmentUnit in $units) {
+            if ($null -eq $fragmentUnit.Suite) { continue }
+            foreach ($shapeNode in @($fragmentUnit.Ast.FindAll($definitionShapePredicate, $true))) {
+                if ($shapeNode -is [Management.Automation.Language.FunctionDefinitionAst]) {
+                    [void]$candidateNames.Add([string]$shapeNode.Name)
+                    continue
+                }
+                $shapeName = [string]$shapeNode.VariablePath.UserPath
+                $shapeQualifierEnd = $shapeName.IndexOf(':')
+                if ($shapeQualifierEnd -ge 0) { $shapeName = $shapeName.Substring($shapeQualifierEnd + 1) }
+                [void]$candidateNames.Add($shapeName)
+            }
+        }
+        $filterNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($candidateName in $candidateNames) {
+            [void]$filterNames.Add($candidateName)
+            foreach ($qualifierPrefix in $qualifierPrefixes) { [void]$filterNames.Add($qualifierPrefix + $candidateName) }
+        }
+        $unitNodePredicate = Get-BRAVOSelfTestAstNameFilterPredicate -Name $filterNames
         foreach ($unit in $units) {
             $definitionNodes = New-Object System.Collections.ArrayList
             $useKeys = New-Object System.Collections.ArrayList
@@ -36897,6 +38907,43 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SelectiveSuitesHaveNoCrossS
                 })
         }
 
+        # Ключ може дати знахідку лише якщо його читає одиниця з іншого suite,
+        # ніж принаймні одна одиниця-визначник (власник із suite == споживач
+        # пропускається). Для решти ключів визначення нічого не вирішують, тож
+        # їх контекст не обчислюється. Мітка suite: '' - корінь, '*' - кілька
+        # різних suite. Порівняння імен - без урахування регістру, як у
+        # $fragmentOwners (hashtable) нижче.
+        $useSuiteByKey = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+        $defSuiteByKey = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($facts in $unitFacts) {
+            $suiteLabel = if ($null -eq $facts.Unit.Suite) { '' } else { [string]$facts.Unit.Suite }
+            foreach ($useKeyItem in $facts.UseKeys) {
+                $knownLabel = $null
+                if (-not $useSuiteByKey.TryGetValue([string]$useKeyItem, [ref]$knownLabel)) {
+                    $useSuiteByKey[[string]$useKeyItem] = $suiteLabel
+                } elseif ($knownLabel -ne '*' -and $knownLabel -ne $suiteLabel) {
+                    $useSuiteByKey[[string]$useKeyItem] = '*'
+                }
+            }
+            if ($null -eq $facts.Unit.Suite) { continue }
+            foreach ($definitionItem in $facts.DefinitionNodes) {
+                $knownLabel = $null
+                if (-not $defSuiteByKey.TryGetValue([string]$definitionItem.Key, [ref]$knownLabel)) {
+                    $defSuiteByKey[[string]$definitionItem.Key] = $suiteLabel
+                } elseif ($knownLabel -ne '*' -and $knownLabel -ne $suiteLabel) {
+                    $defSuiteByKey[[string]$definitionItem.Key] = '*'
+                }
+            }
+        }
+        $relevantKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($definedKey in $defSuiteByKey.Keys) {
+            $usedLabel = $null
+            if (-not $useSuiteByKey.TryGetValue($definedKey, [ref]$usedLabel)) { continue }
+            $definedLabel = $defSuiteByKey[$definedKey]
+            if ($definedLabel -ne '*' -and $usedLabel -eq $definedLabel) { continue }
+            [void]$relevantKeys.Add($definedKey)
+        }
+
         # Визначення: у scope файлу (разом із $script:/$global:) чи локальне
         # в дочірньому scriptblock/функції. Спершу фрагменти; для кореня
         # потрібні лише імена, які визначає хоч один фрагмент.
@@ -36906,8 +38953,24 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SelectiveSuitesHaveNoCrossS
                 $isRootUnit = $null -eq $facts.Unit.Suite
                 if (($pass -eq 'Root') -ne $isRootUnit) { continue }
                 foreach ($definitionNode in $facts.DefinitionNodes) {
+                    if (-not $relevantKeys.Contains($definitionNode.Key)) { continue }
                     if ($isRootUnit -and -not $fragmentDefinedKeys.Contains($definitionNode.Key)) { continue }
-                    $context = & $getContext $definitionNode.Node $facts.Unit.Ast
+                    # Контекст без виклику scriptblock-а на кожен вузол: підйом до
+                    # найближчого scope-блока тут, а $getContext - лише коли контекст
+                    # цього блока ще не пораховано (його результат кешується).
+                    $scopeBlock = $definitionNode.Node.Parent
+                    while ($null -ne $scopeBlock -and -not [object]::ReferenceEquals($scopeBlock, $facts.Unit.Ast) -and
+                        -not ($scopeBlock -is [Management.Automation.Language.FunctionDefinitionAst] -or
+                            $scopeBlock -is [Management.Automation.Language.ScriptBlockExpressionAst])) {
+                        $scopeBlock = $scopeBlock.Parent
+                    }
+                    if ($null -eq $scopeBlock -or [object]::ReferenceEquals($scopeBlock, $facts.Unit.Ast)) {
+                        $context = $fileScopeContext
+                    } elseif ($blockContextCache.ContainsKey($scopeBlock)) {
+                        $context = $blockContextCache[$scopeBlock]
+                    } else {
+                        $context = & $getContext $definitionNode.Node $facts.Unit.Ast
+                    }
                     if ($null -eq $context) { continue }
                     if ($context.Scopes.Count -eq 0 -or $definitionNode.Qualified) {
                         [void]$facts.Definitions.Add([pscustomobject]@{
@@ -36966,30 +39029,43 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SelectiveSuitesHaveNoCrossS
             $consumerSuite = $facts.Unit.Suite
             for ($useIndex = 0; $useIndex -lt $facts.UseKeys.Count; $useIndex++) {
                 if (-not $fragmentOwners.ContainsKey($facts.UseKeys[$useIndex])) { continue }
-                $use = [pscustomobject]@{ Key = [string]$facts.UseKeys[$useIndex]; Node = $facts.UseNodes[$useIndex] }
-                if ($rootInFunction.ContainsKey($use.Key)) { continue }
-                if ($null -ne $consumerSuite -and $suiteDefinitions.ContainsKey($consumerSuite + '|' + $use.Key)) { continue }
-                $readOffset = if ($null -eq $consumerSuite) { $use.Node.Extent.StartOffset } else { $facts.Unit.GateOffset }
-                if ($rootEarliest.ContainsKey($use.Key) -and $rootEarliest[$use.Key] -lt $readOffset) { continue }
-                $context = & $getContext $use.Node $facts.Unit.Ast
+                $useKey = [string]$facts.UseKeys[$useIndex]
+                $useNode = $facts.UseNodes[$useIndex]
+                if ($rootInFunction.ContainsKey($useKey)) { continue }
+                if ($null -ne $consumerSuite -and $suiteDefinitions.ContainsKey($consumerSuite + '|' + $useKey)) { continue }
+                $readOffset = if ($null -eq $consumerSuite) { $useNode.Extent.StartOffset } else { $facts.Unit.GateOffset }
+                if ($rootEarliest.ContainsKey($useKey) -and $rootEarliest[$useKey] -lt $readOffset) { continue }
+                $scopeBlock = $useNode.Parent
+                while ($null -ne $scopeBlock -and -not [object]::ReferenceEquals($scopeBlock, $facts.Unit.Ast) -and
+                    -not ($scopeBlock -is [Management.Automation.Language.FunctionDefinitionAst] -or
+                        $scopeBlock -is [Management.Automation.Language.ScriptBlockExpressionAst])) {
+                    $scopeBlock = $scopeBlock.Parent
+                }
+                if ($null -eq $scopeBlock -or [object]::ReferenceEquals($scopeBlock, $facts.Unit.Ast)) {
+                    $context = $fileScopeContext
+                } elseif ($blockContextCache.ContainsKey($scopeBlock)) {
+                    $context = $blockContextCache[$scopeBlock]
+                } else {
+                    $context = & $getContext $useNode $facts.Unit.Ast
+                }
                 if ($null -eq $context) { continue }
-                if ($context.InFunction -and $rootEarliest.ContainsKey($use.Key)) { continue }
+                if ($context.InFunction -and $rootEarliest.ContainsKey($useKey)) { continue }
                 $owners = New-Object System.Collections.ArrayList
-                foreach ($ownerEntry in $fragmentOwners[$use.Key].GetEnumerator()) {
+                foreach ($ownerEntry in $fragmentOwners[$useKey].GetEnumerator()) {
                     if ($ownerEntry.Key -eq $consumerSuite) { continue }
                     if ($context.InFunction -or $ownerEntry.Value -lt $readOffset) { [void]$owners.Add([string]$ownerEntry.Key) }
                 }
                 if ($owners.Count -eq 0) { continue }
                 $isLocal = $false
                 foreach ($scope in $context.Scopes) {
-                    if ($facts.LocalNames.ContainsKey($scope) -and $facts.LocalNames[$scope].Contains($use.Key)) { $isLocal = $true; break }
+                    if ($facts.LocalNames.ContainsKey($scope) -and $facts.LocalNames[$scope].Contains($useKey)) { $isLocal = $true; break }
                 }
                 if ($isLocal) { continue }
                 $consumerLabel = if ($null -eq $consumerSuite) { 'корінь' } else { "suite $consumerSuite" }
-                if (-not $seenFindings.Add($use.Key + '|' + $consumerLabel)) { continue }
+                if (-not $seenFindings.Add($useKey + '|' + $consumerLabel)) { continue }
                 $findings.Add(("{0} визначає лише suite {1}, а читає {2} ({3}:{4})" -f
-                        $use.Key, ([string]::Join('/', @($owners | Sort-Object))), $consumerLabel,
-                        $facts.Unit.Fragment, $use.Node.Extent.StartLineNumber))
+                        $useKey, ([string]::Join('/', @($owners | Sort-Object))), $consumerLabel,
+                        $facts.Unit.Fragment, $useNode.Extent.StartLineNumber))
             }
         }
 
@@ -38052,7 +40128,7 @@ foreach ($case in $cases) {
 
     # M3. Таблиця модулів закріплена: ПОВНИЙ перелік каталогів modules\BRAVO.* і
     # відповідний suite для кожного. Новий модуль ламає тест і вимагає свідомого
-    # рішення про мапу (станом на #364: 24 модулі, 11 з suite — додано LogSync).
+    # рішення про мапу (станом на #364: 24 модулі, 11 з suite — додано LogSync; #281: +SchedulerDiagnostics без suite — тести в кореневому TaskConfigPath/*).
     $suiteMapModuleSuites = @{
         'Archive'                = 'Archive'
         'BazaSync'               = 'BazaSync'
@@ -38067,7 +40143,7 @@ foreach ($case in $cases) {
         'Status'                 = 'Status'
     }
     $suiteMapModulesWithoutSuite = @('ArchiveHelpers', 'ArchiveRuntime', 'Compatibility', 'Console', 'Credentials',
-        'Discovery', 'ExitCodes', 'Health', 'HelperLogging', 'Logging', 'Maintenance', 'Notifications', 'System')
+        'Discovery', 'ExitCodes', 'Health', 'HelperLogging', 'Logging', 'Maintenance', 'Notifications', 'SchedulerDiagnostics', 'System')
     $suiteMapActualModules = [string[]]@(
         [IO.Directory]::GetDirectories((Join-Path $root 'modules')) |
             ForEach-Object { [IO.Path]::GetFileName($_) } |
@@ -40998,10 +43074,24 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SectionBoundaries') { try {
             }
             return $parameterValues
         }
+        # Предикати зібрано в .NET-делегати один раз (Get-BRAVOSelfTestAstTypePredicate):
+        # виклик PowerShell-scriptblock-а на кожному вузлі файлу дорожчий за сам розбір.
+        $commandNodePredicate = Get-BRAVOSelfTestAstTypePredicate -Type @([Management.Automation.Language.CommandAst])
+        $unitNodePredicate = Get-BRAVOSelfTestAstTypePredicate -Type @(
+            [Management.Automation.Language.IfStatementAst],
+            [Management.Automation.Language.CommandAst],
+            [Management.Automation.Language.BreakStatementAst],
+            [Management.Automation.Language.ContinueStatementAst],
+            [Management.Automation.Language.ExitStatementAst],
+            [Management.Automation.Language.ReturnStatementAst])
+        $boundaryCallNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($boundaryCallName in @('Enter-BRAVOSelfTestSection', 'Register-BRAVOSelfTestSectionFault', 'Complete-BRAVOSelfTestSection')) {
+            [void]$boundaryCallNames.Add($boundaryCallName)
+        }
         $isSectionIf = {
             param($Node)
             if (-not ($Node -is [Management.Automation.Language.IfStatementAst]) -or $Node.Clauses.Count -lt 1) { return $false }
-            $conditionCommand = $Node.Clauses[0].Item1.Find({ param($inner) $inner -is [Management.Automation.Language.CommandAst] }, $true)
+            $conditionCommand = $Node.Clauses[0].Item1.Find($commandNodePredicate, $true)
             return ($null -ne $conditionCommand -and $conditionCommand.GetCommandName() -eq 'Enter-BRAVOSelfTestSection')
         }
         $analyzeUnit = {
@@ -41010,18 +43100,29 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SectionBoundaries') { try {
             # ОДИН обхід дерева на одиницю: FindAll викликає предикат на КОЖЕН
             # вузол, тож предикат — лише дешеві перевірки типу, а класифікація
             # — уже по відібраних вузлах (див. Perf/SingleAstPassOverRepositoryFiles).
-            $unitNodes = @($UnitAst.FindAll({ param($node)
-                        $node -is [Management.Automation.Language.IfStatementAst] -or
-                        $node -is [Management.Automation.Language.CommandAst] -or
-                        $node -is [Management.Automation.Language.BreakStatementAst] -or
-                        $node -is [Management.Automation.Language.ContinueStatementAst] -or
-                        $node -is [Management.Automation.Language.ExitStatementAst] -or
-                        $node -is [Management.Automation.Language.ReturnStatementAst] }, $true))
-            $unitSectionIfs = @($unitNodes | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and (& $isSectionIf $_) })
-            $unitBoundaryCalls = @($unitNodes | Where-Object { $_ -is [Management.Automation.Language.CommandAst] -and
-                    @('Enter-BRAVOSelfTestSection', 'Register-BRAVOSelfTestSectionFault', 'Complete-BRAVOSelfTestSection') -contains $_.GetCommandName() })
-            $unitJumps = @($unitNodes | Where-Object { -not ($_ -is [Management.Automation.Language.IfStatementAst]) -and
-                    -not ($_ -is [Management.Automation.Language.CommandAst]) })
+            $unitNodes = @($UnitAst.FindAll($unitNodePredicate, $true))
+            # Один прохід замість трьох Where-Object. $sectionIfSet — межі-секції
+            # цієї одиниці: кожен предок-if належить $unitNodes, тож "предок є
+            # межею" рівнозначне членству в наборі й не потребує повторного
+            # виклику $isSectionIf на кожному предку кожного вузла (виклик
+            # scriptblock-а на кожному кроці підйому давав тисячі зайвих
+            # scope-ів і GC-пауз на великому купі повного прогону).
+            $unitSectionIfs = New-Object System.Collections.Generic.List[object]
+            $unitBoundaryCalls = New-Object System.Collections.Generic.List[object]
+            $unitJumps = New-Object System.Collections.Generic.List[object]
+            $sectionIfSet = New-Object 'System.Collections.Generic.HashSet[object]'
+            foreach ($unitNode in $unitNodes) {
+                if ($unitNode -is [Management.Automation.Language.IfStatementAst]) {
+                    if (& $isSectionIf $unitNode) {
+                        $unitSectionIfs.Add($unitNode)
+                        [void]$sectionIfSet.Add($unitNode)
+                    }
+                } elseif ($unitNode -is [Management.Automation.Language.CommandAst]) {
+                    if ($boundaryCallNames.Contains($unitNode.GetCommandName())) { $unitBoundaryCalls.Add($unitNode) }
+                } else {
+                    $unitJumps.Add($unitNode)
+                }
+            }
             foreach ($sectionIf in $unitSectionIfs) {
                 $sectionProblem = ''
                 $sectionName = ''
@@ -41068,7 +43169,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SectionBoundaries') { try {
                             $Label, $sectionIf.Extent.StartLineNumber, $sectionName, $sectionPolicy, [string]::Join(', ', $GlobalFatalAllowList)))
                 }
                 $parentSection = $sectionIf.Parent
-                while ($null -ne $parentSection -and -not (& $isSectionIf $parentSection)) { $parentSection = $parentSection.Parent }
+                while ($null -ne $parentSection -and -not $sectionIfSet.Contains($parentSection)) { $parentSection = $parentSection.Parent }
                 [void]$unitSections.Add([pscustomobject]@{
                         Name      = $sectionName
                         DependsOn = $sectionDependsOn
@@ -41086,7 +43187,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SectionBoundaries') { try {
                 while ($null -ne $owningFunction -and -not ($owningFunction -is [Management.Automation.Language.FunctionDefinitionAst])) { $owningFunction = $owningFunction.Parent }
                 if ($null -ne $owningFunction) { continue }
                 $owningSection = $boundaryCall.Parent
-                while ($null -ne $owningSection -and -not (& $isSectionIf $owningSection)) { $owningSection = $owningSection.Parent }
+                while ($null -ne $owningSection -and -not $sectionIfSet.Contains($owningSection)) { $owningSection = $owningSection.Parent }
                 $isCanonicalCall = $false
                 if ($null -ne $owningSection) {
                     $owningTry = $owningSection.Clauses[0].Item2.Statements | Select-Object -First 1
@@ -41109,7 +43210,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Tail/Framework.SectionBoundaries') { try {
                     $jumpContained = $false
                     $jumpInSection = ($Domain -ne 'root')
                     while ($null -ne $jumpAncestor) {
-                        if (-not $jumpInSection -and $jumpAncestor -is [Management.Automation.Language.IfStatementAst] -and (& $isSectionIf $jumpAncestor)) {
+                        if (-not $jumpInSection -and $jumpAncestor -is [Management.Automation.Language.IfStatementAst] -and $sectionIfSet.Contains($jumpAncestor)) {
                             $jumpInSection = $true
                         }
                         if ($jumpAncestor -is [Management.Automation.Language.FunctionDefinitionAst] -or
