@@ -41,6 +41,17 @@
   (switch, без перепризначень). Це не control-flow/dataflow-аналіз; рефакторинг цієї форми навмисно провалює
   гейт (fail closed). Матриця `docs/design/BRAVO_LEGACY_READER_GATE_THREAT_MATRIX.md` тепер має 153 рядки
   (раніше 122). Поведінка runtime не змінюється; прогалини 1, 4, 6, 7 лишаються відомими лімітами.
+- **Test: залишок follow-up self-test (#484; з PR #494).** Maintenance: `ArchivesKeepCount` 0 і -1 за відсутності
+  придатної точки відновлення мають зберігати діагностику цілісності (`criticalErrorOccurred`,
+  `restoreIntegrityFailed`, exit 41) і нічого не видаляти —
+  `Maintenance/RetentionKeepCountBelowOneKeepsIntegrityFailure.K0`/`.K-1`; тест
+  `RetentionKeepCountBelowOneRefusesToDeleteAnything` тепер вимагає й перевірки SHA512/7-Zip. Пропозицію #484
+  перенести guard `KeepCount < 1` на початок `Remove-OldRestoreArchives` відхилено: зникав би exit 41 (причину
+  записано коментарем біля guard). Configurator: `Configurator/QuoteChildArgument/*` — подвоєння кінцевих `\`
+  перед закривальною лапкою, звірка з `CommandLineToArgvW` (#473). `Archive/LiteralExitCodesAreCanonical` збирає
+  літеральні `exit` через AST, а не regex (#470); фікстура `Archive/LiteralExitCodesAstIgnoresStringsAndComments`.
+  Runtime-поведінка не змінилась.
+
 - **Fix: виключення SFTP-синхронізації BAZA не прив'язувались до кореня, а `*.` розходилось між WinSCP/7-Zip і PowerShell (#561, EXCL-02; рев'ю бота PR #564, два P2).** Маска WinSCP зі шляхом порівнюється з ПОВНИМ шляхом, тож `*/BAZA/file` для кореня `C:\Data\BAZA` виключала `C:\Data\BAZA\file`, а локальний збіг (шлях відносно кореня) його лишав — WinSCP мовчки пропускав файл, який BRAVO вважав завантаженим. Прив'язати маску WinSCP до кореня неможливо (різні корені й роздільники локальної та віддаленої сторін), тому безпечний дизайн: для `componentSettings.Synchronization.Exclusions.BAZA_APP` / `.BAZA_WWW` дозволено лише імена без роздільника (новий валідатор `SyncExclusionPatternList`, `Test-BRAVOSyncExclusionPattern`); шлях у списку SFTP-синхронізації — помилка конфігурації й fail closed у runtime (legacy `synchronize`, `CompareDirectories`, Health CLI preview, incremental-движок), а `ConvertTo-BRAVOWinSCPExclusionMask` більше не будує `*/шлях` і викидає виняток для шаблону з роздільником. Шлях-шаблони для 7-Zip (`Archive.Exclusions.*`, відносні до кореня) без змін. `Test-BRAVOExclusionPattern` тепер відхиляє й сегмент на `.` (`*.`, `name.`): WinSCP/7-Zip читають його як «без розширення», а `-like` — як ім'я з кінцевою крапкою (сегменти на `.*` відхилялись і раніше). Компроміс: вилучити з SFTP-синхронізації саме `sub\x` не можна — використовуйте ім'я (діє на будь-якому рівні). Self-test: `Authorization/SyncExclusion*`, `BazaSync/ExclusionPathPatternNeverReachesWinSCPAnchoredToRoot`, `BazaSync/ExclusionArchiveComparisonPathPatternRefused`, розширений `Authorization/ExclusionPatternValidatorRejectsForbiddenForms`. Не перевірено виконанням: семантика масок WinSCP (потрібна SFTP-сесія).
 - **Feat: налаштовувані виключення файлів з архівації 7-Zip і SFTP-синхронізації BAZA (#561, EXCL-01).** Нові
   site-налаштування (клас `ALLOW_WITH_VALIDATOR`, валідатор `ExclusionPatternList`, дефолт `@()` — поведінка не
