@@ -746,7 +746,12 @@ function Get-BRAVOValidArchiveSizeHistory {
         [Parameter(Mandatory = $true)][string]$ArchiveFilter,
         [Parameter(Mandatory = $true)][string]$HashFileExtension,
         [string]$ExcludeArchivePath,
-        [int]$MaxCount = 5
+        [int]$MaxCount = 5,
+        # #573: лише формальна перевірка sidecar-а (наявність, формат, ім'я),
+        # без читання самих архівів. Розміри з такого переліку НЕ підтверджені
+        # хешем: спиратися на них можна лише там, де непідтверджений запис не
+        # здатен змінити рішення (див. Test-BRAVOBackupSizeAnomaly).
+        [switch]$SkipHashVerification
     )
 
     if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
@@ -772,10 +777,12 @@ function Get-BRAVOValidArchiveSizeHistory {
             if ($Matches.FileName -cne $candidate.Name) {
                 continue
             }
-            $expectedHash = $Matches.Hash.ToUpperInvariant()
-            $actualHash = (Get-BRAVOFileHash -Path $candidate.FullName -Algorithm SHA512).Hash.ToUpperInvariant()
-            if ($actualHash -cne $expectedHash) {
-                continue
+            if (-not $SkipHashVerification) {
+                $expectedHash = $Matches.Hash.ToUpperInvariant()
+                $actualHash = (Get-BRAVOFileHash -Path $candidate.FullName -Algorithm SHA512).Hash.ToUpperInvariant()
+                if ($actualHash -cne $expectedHash) {
+                    continue
+                }
             }
         } catch {
             continue
@@ -811,12 +818,35 @@ function Test-BRAVOBackupSizeAnomaly {
         [int]$MaxSizeDropPercent = 50
     )
 
-    $history = @(Get-BRAVOValidArchiveSizeHistory `
+    # #573: спершу дешевий прохід — розміри ВСІХ архівів із формально коректним
+    # sidecar-ом, без хешування. Підтверджена хешем історія — завжди підмножина
+    # цього переліку, тож її медіана не більша за його максимум. Якщо новий архів
+    # не менший за (100 - MaxSizeDropPercent)% від МАКСИМУМУ, падіння відносно
+    # медіани будь-якої підмножини не перевищує порога: аномалії немає незалежно
+    # від того, які зі старих архівів пошкоджено, і читати їх не треба. Коли
+    # цього довести не можна, історія хешується повністю, як раніше.
+    $formalHistory = @(Get-BRAVOValidArchiveSizeHistory `
         -Directory $HistoryDirectory `
         -ArchiveFilter $ArchiveFilter `
         -HashFileExtension $HashFileExtension `
         -ExcludeArchivePath $ExcludeArchivePath `
-        -MaxCount $HistoryCount)
+        -MaxCount ([int]::MaxValue) `
+        -SkipHashVerification)
+    $largestFormalBytes = [int64]0
+    foreach ($formalEntry in $formalHistory) {
+        if ([int64]$formalEntry.Bytes -gt $largestFormalBytes) { $largestFormalBytes = [int64]$formalEntry.Bytes }
+    }
+    if ($NewArchiveBytes -lt $MinimumBytes -or
+        ([double]$NewArchiveBytes * 100.0) -lt ([double]$largestFormalBytes * (100.0 - [double]$MaxSizeDropPercent))) {
+        $history = @(Get-BRAVOValidArchiveSizeHistory `
+            -Directory $HistoryDirectory `
+            -ArchiveFilter $ArchiveFilter `
+            -HashFileExtension $HashFileExtension `
+            -ExcludeArchivePath $ExcludeArchivePath `
+            -MaxCount $HistoryCount)
+    } else {
+        $history = @($formalHistory | Select-Object -First $HistoryCount)
+    }
 
     if ($NewArchiveBytes -lt $MinimumBytes) {
         return [pscustomobject]@{

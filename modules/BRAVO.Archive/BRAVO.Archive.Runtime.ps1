@@ -5180,7 +5180,9 @@ function Get-BAZASFTPComparison {
             )
         )
 
-        $pendingFiles = @()
+        # List, а не масив із +=: на першому аудиті порожньої хмари сюди
+        # потрапляє кожен файл BAZA, а += копіює весь масив на кожному записі.
+        $pendingFiles = New-Object 'System.Collections.Generic.List[object]'
         foreach ($difference in $comparison) {
             $rawAction = [string]$difference.Action
             if ($rawAction -notin @("UploadNew", "UploadUpdate")) {
@@ -5212,7 +5214,7 @@ function Get-BAZASFTPComparison {
                 -not [IO.Path]::IsPathRooted($localItemPath)) {
                 $localItemPath = Join-Path -Path $LocalPath -ChildPath $localItemPath
             }
-            $pendingFiles += [pscustomobject]@{
+            $pendingFiles.Add([pscustomobject]@{
                 Action = $rawAction
                 Reason = if ($rawAction -eq "UploadNew") {
                     "відсутній у хмарі"
@@ -5230,13 +5232,13 @@ function Get-BAZASFTPComparison {
                 } else {
                     $null
                 }
-            }
+            })
         }
 
         $comparisonResult = [pscustomobject]@{
             Success = $true
             Error = $null
-            PendingFiles = @($pendingFiles)
+            PendingFiles = $pendingFiles.ToArray()
         }
         if ($null -ne $LocalSnapshot) {
             $comparisonResult = Add-BAZASnapshotConsistencyEvidence `
