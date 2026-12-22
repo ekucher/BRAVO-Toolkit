@@ -9145,6 +9145,40 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         -Name 'Health/SftpConnectionTimeoutKeepsLockWhileWinSCPAlive' `
         -Failure 'гілка таймауту Invoke-WinSCPHealthSession має перевірити $process.HasExited ДО Complete-BRAVOProcessOutputCapture і, якщо WinSCP не завершився, кинути виняток без звільнення BRAVO_WINSCP lock, зберігши capture (з lock-потоком) у script scope, щоб GC не звільнив lock'
 
+    # #498: Health рахує SHA-512 канонічним Get-BRAVOFileHash; контракт
+    # Get-FileSHA512 — нижній регістр і виняток для відсутнього файлу.
+    & {
+        $healthHashOwnedStart = $script:BRAVOSelfTestOwnedRuntimeModules.Count
+        $healthHashRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVOSelfTest_HealthSha_{0}" -f [guid]::NewGuid().ToString('N'))
+        try {
+            [void](New-Item -ItemType Directory -Path $healthHashRoot -Force -ErrorAction Stop)
+            Import-Module -Name (Join-Path $root 'modules\BRAVO.Compatibility\BRAVO.Compatibility.psd1') -Force -ErrorAction Stop
+            $healthHashModule = New-BRAVOSelfTestRuntimeModule `
+                -SourceText $healthScriptText `
+                -FunctionNames @('Get-FileSHA512')
+            $healthHashFile = Join-Path $healthHashRoot 'abc.bin'
+            [IO.File]::WriteAllBytes($healthHashFile, [byte[]]@(97, 98, 99))
+            $healthHashActual = & $healthHashModule { param($Path) Get-FileSHA512 -Path $Path } $healthHashFile
+            Test-BRAVOCondition `
+                -Condition ($healthHashActual -ceq 'ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f') `
+                -Name 'Health/FileSHA512IsLowercase' `
+                -Failure "Get-FileSHA512 має повертати SHA-512 у нижньому регістрі; отримано: $healthHashActual"
+            $healthHashMissingThrew = $false
+            try {
+                [void](& $healthHashModule { param($Path) Get-FileSHA512 -Path $Path } (Join-Path $healthHashRoot 'missing.bin'))
+            } catch {
+                $healthHashMissingThrew = $true
+            }
+            Test-BRAVOCondition `
+                -Condition $healthHashMissingThrew `
+                -Name 'Health/FileSHA512MissingFileThrows' `
+                -Failure 'Get-FileSHA512 для відсутнього файлу має кидати виняток, а не повертати порожній хеш'
+        } finally {
+            Clear-BRAVOSelfTestOwnedRuntimeModules -StartIndex $healthHashOwnedStart
+            Remove-Item -LiteralPath $healthHashRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # Health/WinSCPScriptUsesProtectedHelper — командний файл WinSCP містить
     # `open sftp://user:PASSWORD@host`, тому Invoke-WinSCPHealthSession має
     # отримувати його шлях лише від canonical New-BRAVOWinSCPTemporaryScriptPath
