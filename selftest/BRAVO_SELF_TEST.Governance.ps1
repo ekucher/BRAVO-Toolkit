@@ -7583,7 +7583,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/CommitAttribution') { try {
 $attributionScriptText = [IO.File]::ReadAllText((Join-Path $root 'ci\Test-BRAVOCommitAttribution.ps1'), [Text.Encoding]::UTF8)
 $attributionModule = New-BRAVOSelfTestRuntimeModule `
     -SourceText $attributionScriptText `
-    -FunctionNames @('Get-BRAVOCommitAttributionViolation', 'Get-BRAVOCommitAttributionRange')
+    -FunctionNames @('Get-BRAVOCommitAttributionViolation', 'Get-BRAVOCommitAttributionRange', 'Format-BRAVOGitErrorText')
 
 # --- Правила: заборонені форми й те, що забороненим НЕ є ---
 $attributionScenarios = @(
@@ -7625,6 +7625,15 @@ foreach ($scenario in $attributionScenarios) {
         -Name "Governance/CommitAttribution.Rules[$($scenario.Label)]" `
         -Failure "Get-BRAVOCommitAttributionViolation ($($scenario.Label)) має дати [$($scenarioExpected -join ', ')]; отримано [$($scenarioHits -join ', ')]"
 }
+
+# --- stderr git у повідомленні помилки ---
+$attributionGitError = [string](& $attributionModule {
+    Format-BRAVOGitErrorText -Text "fatal: a`r`n::error::b ##[warning]c %0A https://example.invalid/x"
+})
+Test-BRAVOCondition `
+    -Condition ($attributionGitError -ceq 'fatal: a : :error: :b ## [warning]c %250A <url>') `
+    -Name 'Governance/CommitAttribution.GitErrorTextSanitized' `
+    -Failure "stderr git мусить ставати одним рядком без команд workflow і посилань; отримано: $attributionGitError"
 
 # --- Діапазон із події GitHub ---
 $attributionEventDir = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_ATTRIBUTION_EVENT_{0}" -f [guid]::NewGuid().ToString('N'))
@@ -7688,6 +7697,8 @@ $attributionCleanOutput = ''; $attributionCleanExit = -1
 $attributionMissingBaselineOutput = ''; $attributionMissingBaselineExit = -1
 $attributionDirtySha = ''
 $attributionCleanSha = ''
+$attributionReadFailOutput = ''; $attributionReadFailExit = -1
+$attributionIdentityOutput = ''; $attributionIdentityExit = -1
 $attributionBase = ''
 $attributionNewBranchShas = @()
 if (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -eq 0) {
@@ -7733,6 +7744,24 @@ if (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyCont
                 Get-BRAVOCommitAttributionRange -EventName 'push' -EventPath $EventPathArg -RefName 'feature/x'
             } $attributionNewBranchEvent
             $attributionNewBranchShas = @(& git -C $attributionRepo rev-list @($attributionNewBranchRange.Range) 2>&1 | ForEach-Object { ([string]$_).Trim() })
+            # git show падає (rev-list - ні): значення конфігурації потрапляє в stderr.
+            $null = & git -C $attributionRepo config log.date '::warning::injected' 2>&1
+            $attributionReadFailOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionBase..$attributionCleanSha" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionReadFailExit = $LASTEXITCODE
+            $null = & git -C $attributionRepo config --unset log.date 2>&1
+            # Керівний символ в адресі автора не зсуває поля: комітер читається своїм (SEC-001).
+            $previousAuthorEmail = $env:GIT_AUTHOR_EMAIL
+            $previousCommitterEmail = $env:GIT_COMMITTER_EMAIL
+            try {
+                $env:GIT_AUTHOR_EMAIL = 'human' + [char]0x1f + '@example.invalid'
+                $env:GIT_COMMITTER_EMAIL = 'noreply@openai.com'
+                $attributionIdentitySha = & $attributionCommit 'fix: identity'
+            } finally {
+                $env:GIT_AUTHOR_EMAIL = $previousAuthorEmail
+                $env:GIT_COMMITTER_EMAIL = $previousCommitterEmail
+            }
+            $attributionIdentityOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $attributionScript -Root $attributionRepo -Range "$attributionDirtySha..$attributionIdentitySha" -Baseline $attributionBase 2>&1 | Out-String
+            $attributionIdentityExit = $LASTEXITCODE
         }
     } finally {
         $ErrorActionPreference = $previousErrorActionAttribution
@@ -7760,6 +7789,18 @@ Test-BRAVOCondition `
     -Name 'Governance/CommitAttribution.NewBranchRangeSelectsItsOwnCommits' `
     -EnvironmentLimitation $attributionLimitation `
     -Failure "push нової гілки (origin/feature/x уже у fetch) мусить вибирати її власні коміти й не вибирати коміти origin/developer; git rev-list повернув: [$($attributionNewBranchShas -join ', ')]"
+
+Test-BRAVOCondition `
+    -Condition ($attributionReadFailExit -eq 1 -and $attributionReadFailOutput.Contains('COMMIT_ATTRIBUTION_READ_FAILED') -and
+        $attributionReadFailOutput.Contains('unknown date format') -and -not $attributionReadFailOutput.Contains('::warning::')) `
+    -Name 'Governance/CommitAttribution.GateReportsSanitizedGitStderrOnReadFailure' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "збій git show мусить давати код 1, COMMIT_ATTRIBUTION_READ_FAILED і знешкоджений stderr git; код $attributionReadFailExit, вивід: $attributionReadFailOutput"
+Test-BRAVOCondition `
+    -Condition ($attributionIdentityExit -eq 1 -and $attributionIdentityOutput.Contains('[MALFORMED_AUTHOR_IDENTITY, AI_COMMITTER_IDENTITY]')) `
+    -Name 'Governance/CommitAttribution.GateKeepsFieldsApartWithControlCharacter' `
+    -EnvironmentLimitation $attributionLimitation `
+    -Failure "керівний символ в адресі автора не мусить зсувати поля коміту; код $attributionIdentityExit, вивід: $attributionIdentityOutput"
 
 # --- Кроки в ci.yml: обидва ранні гейти до парсера, у static-checks ---
 $attributionWorkflow = [IO.File]::ReadAllText((Join-Path $root '.github\workflows\ci.yml'), [Text.Encoding]::UTF8)

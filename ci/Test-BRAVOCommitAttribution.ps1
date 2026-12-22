@@ -166,6 +166,39 @@ function Get-BRAVOCommitAttributionRange {
     return $result
 }
 
+function Format-BRAVOGitErrorText {
+    <#
+        stderr git може нести значення з репозиторію чи конфігурації, тому в лог
+        CI він іде одним рядком без керівних символів, команд workflow (`::`,
+        `##[`) і посилань, обмеженої довжини.
+    #>
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+
+    $clean = [regex]::Replace([string]$Text, '[\x00-\x20\x7f-\x9f\u2028\u2029]+', ' ').Trim()
+    $clean = $clean -replace '(?i)https?://\S+', '<url>' -replace ':(?=:)', ': ' -replace '##(?=\[)', '## '
+    if ($clean.Length -gt 300) { $clean = $clean.Substring(0, 300) + '...' }
+    if ($clean.Length -eq 0) { return '(stderr порожній)' }
+    return $clean.Replace('%', '%25')
+}
+
+function Invoke-BRAVOAttributionGit {
+    # git -C $Root з окремими stdout і stderr: { ExitCode; Output; ErrorText }.
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string[]]$GitArguments)
+
+    # Локально для функції: у PS 5.1 stderr нативної команди з 2>&1 під 'Stop' кидає виняток.
+    $ErrorActionPreference = 'Continue'
+    $raw = @(& git -C $Root @GitArguments 2>&1)
+    $exitCode = $LASTEXITCODE
+    $errorRecordType = [System.Management.Automation.ErrorRecord]
+    return [pscustomobject]@{
+        ExitCode  = $exitCode
+        Output    = @($raw | Where-Object { $_ -isnot $errorRecordType }) -join "`r`n"
+        ErrorText = @($raw | Where-Object { $_ -is $errorRecordType } | ForEach-Object { $_.Exception.Message }) -join "`n"
+    }
+}
+
 if ([string]::IsNullOrWhiteSpace($Root)) {
     $Root = Split-Path -Parent $PSScriptRoot
 }
@@ -195,57 +228,40 @@ if (-not [string]::IsNullOrWhiteSpace($Range)) {
 }
 Write-Host ("Діапазон: " + ($revArgs -join ' '))
 
-$previousErrorAction = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-try {
-    foreach ($baseline in $script:BRAVOCommitAttributionBaseline) {
-        $null = & git -C $Root cat-file -e "$baseline^{commit}" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            # Без базової лінії в історію потрапили б історичні коміти, а мовчки
-            # пропустити її - означало б не знати, що саме перевірено.
-            Write-Host "::error::COMMIT_ATTRIBUTION_RANGE_UNKNOWN: базового коміту $baseline немає в checkout (потрібна повна історія, fetch-depth: 0)"
-            exit 1
-        }
+foreach ($baseline in $script:BRAVOCommitAttributionBaseline) {
+    $check = Invoke-BRAVOAttributionGit -GitArguments @('cat-file', '-e', "$baseline^{commit}")
+    if ($check.ExitCode -ne 0) {
+        # Без базової лінії в історію потрапили б історичні коміти, а мовчки
+        # пропустити її - означало б не знати, що саме перевірено.
+        Write-Host "::error::COMMIT_ATTRIBUTION_RANGE_UNKNOWN: базового коміту $baseline немає в checkout (потрібна повна історія, fetch-depth: 0); git: $(Format-BRAVOGitErrorText -Text $check.ErrorText)"
+        exit 1
     }
-    # ^<базова лінія> стоїть ПЕРЕД діапазоном: --not у діапазоні нової гілки
-    # інвертував би все, що після нього, і базова лінія стала б позитивною.
-    $baselineArgs = @($script:BRAVOCommitAttributionBaseline | ForEach-Object { '^' + $_ })
-    $shaOutput = & git -C $Root rev-list @baselineArgs @revArgs 2>&1
-    $revListExit = $LASTEXITCODE
-} finally {
-    $ErrorActionPreference = $previousErrorAction
 }
-if ($revListExit -ne 0) {
-    Write-Host "::error::COMMIT_ATTRIBUTION_RANGE_UNKNOWN: git rev-list завершився з кодом $revListExit (неповна історія checkout?)"
+# ^<базова лінія> стоїть ПЕРЕД діапазоном: --not у діапазоні нової гілки
+# інвертував би все, що після нього, і базова лінія стала б позитивною.
+$baselineArgs = @($script:BRAVOCommitAttributionBaseline | ForEach-Object { '^' + $_ })
+$revList = Invoke-BRAVOAttributionGit -GitArguments (@('rev-list') + $baselineArgs + $revArgs)
+if ($revList.ExitCode -ne 0) {
+    Write-Host "::error::COMMIT_ATTRIBUTION_RANGE_UNKNOWN: git rev-list завершився з кодом $($revList.ExitCode) (неповна історія checkout?); git: $(Format-BRAVOGitErrorText -Text $revList.ErrorText)"
     exit 1
 }
-$shas = @($shaOutput | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^[0-9a-f]{40}$' })
+$shas = @($revList.Output -split "`r`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-f]{40}$' })
 Write-Host "Комітів у діапазоні: $($shas.Count)"
 
 $failed = 0
 foreach ($sha in $shas) {
-    # Кожне поле - окремим викликом: роздільник в одному форматі можна підробити
-    # тим самим символом усередині адреси й зсунути поля (Codex SEC-001, PR #531).
-    $fields = @{}
-    $readFailed = $false
-    foreach ($field in @(@{ Key = 'Author'; Format = '--format=%ae' }, @{ Key = 'Committer'; Format = '--format=%ce' }, @{ Key = 'Message'; Format = '--format=%B' })) {
-        $ErrorActionPreference = 'Continue'
-        try {
-            $value = (& git -C $Root -c i18n.logOutputEncoding=UTF-8 show -s --no-show-signature $field.Format $sha 2>$null | Out-String)
-            $showExit = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $previousErrorAction
-        }
-        if ($showExit -ne 0) { $readFailed = $true; break }
-        # Out-String додає кінцевий розрив рядка; для адрес він не належить полю.
-        $fields[$field.Key] = if ($field.Key -eq 'Message') { $value } else { $value.TrimEnd("`r", "`n") }
-    }
-    if ($readFailed) {
-        Write-Host "::error::COMMIT_ATTRIBUTION_READ_FAILED: $sha (git show, код $showExit)"
+    # Один виклик на коміт; поля розділяє NUL (%x00). Керівний символ в адресі не
+    # зсуне поля: git читає об'єкт коміту як C-рядок, тож NUL в ідентичності не
+    # буває, а будь-який інший символ не є роздільником (Codex SEC-001, PR #531).
+    # Повідомлення - останнє поле.
+    $read = Invoke-BRAVOAttributionGit -GitArguments @('-c', 'i18n.logOutputEncoding=UTF-8', 'show', '-s', '--no-show-signature', '--format=%ae%x00%ce%x00%B', $sha)
+    $fields = $read.Output.Split([char[]]@([char]0), 3)
+    if ($read.ExitCode -ne 0 -or $fields.Count -ne 3) {
+        Write-Host "::error::COMMIT_ATTRIBUTION_READ_FAILED: $sha (git show, код $($read.ExitCode)); git: $(Format-BRAVOGitErrorText -Text $read.ErrorText)"
         $failed++
         continue
     }
-    $hits = @(Get-BRAVOCommitAttributionViolation -AuthorEmail $fields['Author'] -CommitterEmail $fields['Committer'] -Message $fields['Message'])
+    $hits = @(Get-BRAVOCommitAttributionViolation -AuthorEmail $fields[0] -CommitterEmail $fields[1] -Message $fields[2])
     if ($hits.Count -gt 0) {
         Write-Host ("::error::COMMIT_ATTRIBUTION_FORBIDDEN: {0} [{1}]" -f $sha.Substring(0, 12), ($hits -join ', '))
         $failed++
