@@ -4727,15 +4727,19 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         $legacyOneTask = & $assessLegacyTasks @($legacyRootTask) @()
         $legacyManyTasks = & $assessLegacyTasks @($legacyRootTask, $legacyAutoTask) @()
         $legacyAutoOnly = & $assessLegacyTasks @($legacyAutoTask) @()
+        # Скрипта немає, тож param() недоступний (те саме буває зі слабким ACL).
+        $legacyNoParam = $legacyRun.Replace('BRAVO_ARCHIV.ps1', 'BRAVO_ABSENT.ps1')
+        $legacyNoParamAuto = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Auto' @($legacyNoParam + ' -NoPause -SyncBAZA'))) @()
         Test-BRAVOCondition `
             -Condition (
                 $legacyNoTasks.Allowed -and -not $legacyNoTasks.TasksUseLegacyConfig -and
                 $legacyOneTask.Allowed -and $legacyOneTask.TasksUseLegacyConfig -and
                 $legacyManyTasks.Allowed -and $legacyManyTasks.TasksUseLegacyConfig -and
-                $legacyAutoOnly.Allowed -and -not $legacyAutoOnly.TasksUseLegacyConfig
+                $legacyAutoOnly.Allowed -and -not $legacyAutoOnly.TasksUseLegacyConfig -and
+                $legacyNoParamAuto.Allowed
             ) `
             -Name "Deploy/LegacyConfigTasksOnRootConfigPass" `
-            -Failure "нуль, одне чи кілька завдань на BRAVO.config цього каталогу (або без -ConfigPath) не мусять зупиняти оновлення; отримано: $($legacyNoTasks.Message) | $($legacyOneTask.Message) | $($legacyManyTasks.Message) | $($legacyAutoOnly.Message)"
+            -Failure "нуль, одне чи кілька завдань на BRAVO.config цього каталогу (або без -ConfigPath) не мусять зупиняти оновлення; отримано: $($legacyNoTasks.Message) | $($legacyOneTask.Message) | $($legacyManyTasks.Message) | $($legacyAutoOnly.Message) | $($legacyNoParamAuto.Message)"
 
         $legacyOtherPath = & $assessLegacyTasks @($legacyRootTask, (& $newLegacyTask '\BRAVO\Maintenance' @($legacyOtherArguments))) @()
         $legacySecondAction = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Two' @($legacyRootArguments, $legacyOtherArguments))) @()
@@ -4754,6 +4758,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
         $legacyWrapper = & $newLegacyTask '\BRAVO\Wrapped' @('/c "' + $legacyKit + '\BRAVO_ARCHIV.ps1" -Token HIDDEN-VALUE') 'C:\Windows\System32\cmd.exe'
         $legacyUnreadable = & $assessLegacyTasks @($legacyRootTask, $legacyWrapper) @()
         $legacyShortened = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Short' @($legacyRun + ' -con "D:\SITE\SERVER1.config"'))) @()
+        $legacyShortNoParam = & $assessLegacyTasks @((& $newLegacyTask '\BRAVO\Short' @($legacyNoParam + ' -con "D:\SITE\SERVER1.cfg"'))) @()
         $legacyBadXml = & $assessLegacyTasks @([pscustomobject]@{ Path = '\BRAVO\Broken'; Xml = '<Task' }) @()
         $legacyNoFolder = & $assessLegacyTasks @() @() -BrokenFolder
         $legacyTasksAccepted = & $assessLegacyTasks @($legacyWrapper) @() -Accept
@@ -4761,12 +4766,12 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/Deploy') { try {
             -Condition (
                 -not $legacyUnreadable.Allowed -and $legacyUnreadable.Message.Contains('\BRAVO\Wrapped') -and
                 -not $legacyUnreadable.Message.Contains('HIDDEN-VALUE') -and
-                -not $legacyShortened.Allowed -and
+                -not $legacyShortened.Allowed -and -not $legacyShortNoParam.Allowed -and
                 -not $legacyBadXml.Allowed -and $legacyBadXml.Message.Contains('\BRAVO\Broken') -and -not $legacyNoFolder.Allowed -and
                 $legacyTasksAccepted.Allowed -and $legacyTasksAccepted.OverrideUsed -and $legacyTasksAccepted.Message.Contains('\BRAVO\Wrapped')
             ) `
             -Name "Deploy/LegacyConfigUnreadableTaskFailsClosed" `
-            -Failure "нечитабельне завдання мусить зупиняти оновлення й бути названим без аргументів; отримано: $($legacyUnreadable.Message) | $($legacyShortened.Message) | $($legacyBadXml.Message) | $($legacyNoFolder.Message) | $($legacyTasksAccepted.Message)"
+            -Failure "нечитабельне завдання мусить зупиняти оновлення й бути названим без аргументів; отримано: $($legacyUnreadable.Message) | $($legacyShortened.Message) | $($legacyShortNoParam.Message) | $($legacyBadXml.Message) | $($legacyNoFolder.Message) | $($legacyTasksAccepted.Message)"
 
         $legacyForeignTasks = & $assessLegacyTasks @($legacyRootTask) @(
             (& $newLegacyTask '\OldKit' @($legacyOldKitArguments)),
