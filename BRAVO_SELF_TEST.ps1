@@ -15597,6 +15597,20 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
             -Name 'Maintenance/RecoveryEarlyExitHonorsActionableMissedRestore' `
             -Failure 'Recovery не має мовчки виходити без дій, коли пропущену реставрацію вже можна виконати (вікно відкрите або boot-recovery профілю робочого часу) — early-exit має перевіряти $missedRestoreDue разом із ($restoreWindowOpen -or $bootRestoreIgnoresWindow)'
 
+        # Слот, покритий примусовою реставрацією тижня: Recovery без іншої
+        # роботи виходить одразу, а не зупиняє й запускає служби даремно.
+        # Обчислюється справжній рядок runtime.
+        $quotaActionableLine = [regex]::Match($maintenanceRestoreWindowText, '(?m)^\$missedRestoreActionableNow = [^\r\n]+').Value
+        $quotaActionable = if ([string]::IsNullOrEmpty($quotaActionableLine)) { 'рядок не знайдено' } else {
+            (@(foreach ($quotaCase in @(@($false, $false), @($true, $false), @($true, $true))) {
+                [string](& ([scriptblock]::Create('param($weeklyRestoreQuotaConsumed, $ForceRestore) $missedRestoreDue = $true; $automaticRestoreRetryBlocked = $false; $restoreWindowOpen = $true; $bootRestoreIgnoresWindow = $false; ' + $quotaActionableLine + '; $missedRestoreActionableNow')) $quotaCase[0] $quotaCase[1])
+            })) -join ','
+        }
+        Test-BRAVOCondition `
+            -Condition ($quotaActionable -ceq 'True,False,True') `
+            -Name 'Maintenance/RecoverySkipsServiceCycleWhenWeeklyQuotaConsumed' `
+            -Failure "Recovery має діяти за невиконаного слоту, не діяти за спожитої тижневої квоти і діяти з -ForceRestore; факт: $quotaActionable"
+
         # Регресія (інцидент 2026-08-20): guard "Recovery не зупиняє служби"
         # (гілка $missedDailyWork + running services, exit 20) БЕЗУМОВНО
         # перезаписував BRAVO_RESTORE_STATE 'Pending' — деградуючи вже
@@ -18469,7 +18483,7 @@ function New-ProbeRestoreSnapshot {
         TodayMarkerPresent = $probeSucceeded
         ScheduledSucceeded = $probeSucceeded
         MissedRestoreDue = $(if ($Kind -eq 'Unchanged') { $MissedDue } else { -not $probeSucceeded })
-        WeeklyQuotaConsumed = $false
+        WeeklyQuotaConsumed = [bool]$weeklyRestoreQuotaConsumed
         ForcedCoveredSlot = $null
         AutomaticRestoreRetryBlocked = $probeBlocked
         RetryBlockedMessage = $(if ($probeBlocked) { 'self-test: автоматичну реставрацію заблоковано' } else { '' })

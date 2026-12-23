@@ -44,6 +44,41 @@ function Get-BRAVOServiceExecutablePath {
     return $null
 }
 
+function Get-BRAVOServiceInventory {
+    # Win32_Service із повною відображуваною назвою. Поки служба запускається
+    # (Start Pending), WMI повертає в DisplayName її коротке ім'я: 'BRAVO'
+    # замість 'BRAVO Service'. Перевірка Name + DisplayName тоді не знаходила
+    # встановлену службу, і операція, що стартувала разом із Windows (зокрема
+    # BRAVO_RESTORE_RECOVERY), завершувалася помилкою конфігурації. Справжня
+    # назва — у реєстрі, звідки її бере сам SCM. Вимога до ідентичності не
+    # послаблюється: порівняння лишається точним.
+    # -Services і -RegistryRoot — для self-test.
+    [CmdletBinding()]
+    param(
+        [object[]]$Services,
+        [string]$RegistryRoot = 'HKLM:\SYSTEM\CurrentControlSet\Services'
+    )
+
+    if ($null -eq $Services) { $Services = @(Get-BRAVOWmiInstance -ClassName Win32_Service) }
+    foreach ($service in $Services) {
+        $registeredName = ''
+        if ([string]$service.DisplayName -ieq [string]$service.Name) {
+            $registryEntry = Get-ItemProperty -LiteralPath (Join-Path $RegistryRoot ([string]$service.Name)) -ErrorAction SilentlyContinue
+            if ($null -ne $registryEntry -and $null -ne $registryEntry.PSObject.Properties['DisplayName']) {
+                $registeredName = ([string]$registryEntry.DisplayName).Trim()
+            }
+        }
+        # '@бібліотека,-ресурс' — посилання на текст, а не назва.
+        if ([string]::IsNullOrEmpty($registeredName) -or $registeredName.StartsWith('@') -or $registeredName -ieq [string]$service.Name) {
+            $service
+            continue
+        }
+        $corrected = $service | Select-Object -Property *
+        $corrected.DisplayName = $registeredName
+        $corrected
+    }
+}
+
 function Find-BRAVOServiceByCandidates {
     # Generic-версія enumerate-частини Find-BRAVOWebBAZASource: знаходить
     # встановлені служби за списком кандидатів імен (Name/DisplayName,
@@ -82,7 +117,7 @@ function Find-BRAVOServiceByCandidates {
     if ($null -eq $Services) {
         try {
             $Services = @(
-                Get-BRAVOWmiInstance -ClassName Win32_Service |
+                Get-BRAVOServiceInventory |
                     Where-Object {
                         -not [string]::IsNullOrWhiteSpace([string]$_.PathName)
                     }
@@ -696,7 +731,7 @@ function Resolve-BRAVOInstallationDiscovery {
     if ($null -eq $Services) {
         try {
             $Services = @(
-                Get-BRAVOWmiInstance -ClassName Win32_Service |
+                Get-BRAVOServiceInventory |
                     Where-Object {
                         -not [string]::IsNullOrWhiteSpace([string]$_.PathName)
                     }
@@ -2846,7 +2881,7 @@ function Resolve-BRAVOEffectiveLimsRoot {
     # 3 AUTO через службу BRAVO.
     if ($null -eq $Services) {
         try {
-            $Services = @(Get-BRAVOWmiInstance -ClassName Win32_Service)
+            $Services = @(Get-BRAVOServiceInventory)
         } catch {
             return (& $buildResult $null 'Error' $null "не вдалося перелічити служби Windows для AUTO-визначення LIMSRoot: $($_.Exception.Message)")
         }
@@ -3095,6 +3130,7 @@ function Get-BRAVOEffectiveSynchronizationConfiguration {
 
 Export-ModuleMember -Function @(
     'Get-BRAVOServiceExecutablePath',
+    'Get-BRAVOServiceInventory',
     'Find-BRAVOServiceByCandidates',
     'ConvertFrom-BRAVOIniFile',
     'Get-BRAVOIniValue',

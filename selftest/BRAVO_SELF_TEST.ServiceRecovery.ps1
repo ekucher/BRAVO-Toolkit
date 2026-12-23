@@ -227,6 +227,14 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
                 '$missedDailyWork = $true',
                 '$missedRestoreDue = $false'
             )
+            # Те саме, але слот цього тижня покрито примусовою реставрацією.
+            'SRRunMissedRestoreOnlyQuotaConsumed' = @(
+                '$RunMissedRestoreOnly = $true',
+                '$missedDailyWork = $true',
+                '$missedRestoreDue = $true',
+                '$script:ProbePreLockMissedDue = $true',
+                '$weeklyRestoreQuotaConsumed = $true'
+            )
             # Рев'ю PR #432 (B-P3-5): -RunMissedRestoreOnly із пропущеною роботою,
             # а всі служби зупинені — служби лишаються зупиненими («без змін»).
             'SRRunMissedRestoreOnlyServicesStopped' = @(
@@ -553,6 +561,12 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
             'EARLY-STATUS 20 RecoveryServicesRunning'
             'LOCK-EXIT'; 'OWNLOG-UPLOAD'; 'MANUAL-EXIT NoPause=True'
         ) 'ServiceRecovery/CycleRunMissedRestoreOnlyNeverStopsRunningServices' '-RunMissedRestoreOnly при працюючих службах завершується кодом 20 без зупинки й запуску служб'
+
+        & $serviceRecoveryCheck 'SRRunMissedRestoreOnlyQuotaConsumed' 20 @(
+            'LOG-WARNING Пропущені Backup/Maintenance не виконані: уже працюють служби BRAVO, exchangAPI, BravoWeb. Recovery не зупиняє служби. Реставрація слоту вже виконана раніше — її стан не змінюється.'
+            'EARLY-STATUS 20 RecoveryServicesRunning'
+            'LOCK-EXIT'; 'OWNLOG-UPLOAD'; 'MANUAL-EXIT NoPause=True'
+        ) 'ServiceRecovery/RecoveryGuardDoesNotReportQuotaCoveredRestore' 'слот, покритий примусовою реставрацією, не оголошується невиконаним'
 
         # (7a) Рев'ю PR #432 (B-P3-5): -RunMissedRestoreOnly, усі служби
         # зупинені — FR-2 не діє, служби не запускаються.

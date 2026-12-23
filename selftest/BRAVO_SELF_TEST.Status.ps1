@@ -662,6 +662,29 @@
         Remove-Item -LiteralPath $statusEarlyBehaviorRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 
+    # Помилка конфігурації (найраніший вихід) зберігає код 30: фінальний блок
+    # викликав ще не визначену функцію, і обгортка модуля підміняла код на 90.
+    # Прогін закінчується на читанні явно вказаного неіснуючого файла.
+    $statusConfigFailRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_STATUS_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+    try {
+        [void](New-Item -ItemType Directory -Path $statusConfigFailRoot -Force)
+        $statusConfigFailScript = Join-Path $statusConfigFailRoot 'config-fail.ps1'
+        [IO.File]::WriteAllLines($statusConfigFailScript, @(
+                'param([string]$Kit, [string]$MissingConfig)',
+                'Import-Module -Name (Join-Path $Kit ''modules\BRAVO.Maintenance\BRAVO.Maintenance.psd1'') -ErrorAction Stop',
+                'exit (Invoke-BRAVOMaintenanceEntrypoint -Parameters @{ ConfigPath = $MissingConfig; ConfigPathWasExplicit = $true; NoPause = $true; RuntimeRoot = $Kit; EntryScriptPath = (Join-Path $Kit ''BRAVO_MAINTENANCE.ps1'') })'
+            ), (New-Object Text.UTF8Encoding($true)))
+        $statusConfigFailOutput = @(& powershell.exe -NoProfile -File $statusConfigFailScript -Kit $root `
+                -MissingConfig (Join-Path $statusConfigFailRoot 'missing.config') 2>&1 | ForEach-Object { [string]$_ })
+        $statusConfigFailExit = $LASTEXITCODE
+        Test-BRAVOCondition `
+            -Condition ($statusConfigFailExit -eq 30) `
+            -Name 'Maintenance/ConfigurationFailureKeepsExitCode30' `
+            -Failure "помилка конфігурації має завершити Maintenance кодом 30; факт: $statusConfigFailExit; $(@($statusConfigFailOutput | Select-Object -Last 6) -join ' / ')"
+    } finally {
+        Remove-Item -LiteralPath $statusConfigFailRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     # Maintenance FinalStatus: 0/10/>=30 без змін тексту; 20 -> попередження.
     $statusFinalFunctionText = Get-BRAVOStatusTestFunctionText -Path $statusMaintenancePath -Name @('Get-BRAVOMaintenanceFinalStatus')
     $statusFinalTexts = (@(0, 10, 20, 40) | ForEach-Object {
