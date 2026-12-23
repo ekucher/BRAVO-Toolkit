@@ -38,7 +38,7 @@ function Get-BRAVOServiceRecoveryPolicy {
     #                            спроби, щоб облік обнулився;
     #   BootGraceMinutes       - перші хвилини після старту ОС профіль служб
     #                            не змінює; менше за затримку Boot-тригера
-    #                            задачі (10 хв). Для профілю HoldServices — нижня
+    #                            задачі (5 хв). Для профілю HoldServices — нижня
     #                            межа вікна (див. Get-BRAVOServiceRecoveryBootGate);
     #   BootHoldMarginMinutes  - HoldServices: запас понад затримку boot-тригера
     #                            Recovery (Restore.StartupDelayMinutes) на запуск
@@ -55,7 +55,7 @@ function Get-BRAVOServiceRecoveryPolicy {
         CyclicAttemptThreshold = 3
         CyclicReminderHours = 24
         StableMinutes = 30
-        BootGraceMinutes = 9
+        BootGraceMinutes = 4
         BootHoldMarginMinutes = 10
         BackupDeferralWarningMinutes = 60
     }

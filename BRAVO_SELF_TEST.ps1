@@ -34558,7 +34558,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
     # FR-4, ТЗ §6 п. 8): той самий New-BRAVOTaskDefinition на справжньому COM
     # Schedule.Service (визначення лише в пам'яті, нічого не реєструється).
     # XML задачі BRAVO_SERVICE_RECOVERY містить рівно три тригери: EventTrigger
-    # (Service Control Manager, Delay PT1M), BootTrigger (Delay PT10M) і
+    # (Service Control Manager, Delay PT1M), BootTrigger (Delay PT5M) і
     # CalendarTrigger з Repetition PT15M / P1D; дія — -RecoverServices -NoPause;
     # канонічна перевірка Diagnose (Test-BRAVOServiceRecoveryTaskDefinition) на
     # цьому ж COM-визначенні проблем не знаходить. Підробленим COM ту саму
@@ -34594,7 +34594,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
             @($serviceRecoveryXml.SelectNodes('/t:Task/t:Triggers/*', $serviceRecoveryNs)).Count -eq 3 -and
             (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:EventTrigger/t:Delay') -eq 'PT1M' -and
             (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:EventTrigger/t:Subscription').Contains("Provider[@Name='Service Control Manager']") -and
-            (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:BootTrigger/t:Delay') -eq 'PT10M' -and
+            (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:BootTrigger/t:Delay') -eq 'PT5M' -and
             (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:CalendarTrigger/t:Repetition/t:Interval') -eq 'PT15M' -and
             (& $serviceRecoveryNodeText '/t:Task/t:Triggers/t:CalendarTrigger/t:Repetition/t:Duration') -eq 'P1D' -and
             $serviceRecoveryComInfo.Arguments.Contains('-RecoverServices') -and
@@ -34611,7 +34611,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
     Test-BRAVOCondition `
         -Condition $serviceRecoveryComOk `
         -Name "TaskDefinition/ServiceRecoveryComDefinitionHasThreeTriggers" `
-        -Failure "#314 FR-4: COM-визначення BRAVO_SERVICE_RECOVERY — три тригери (EventTrigger Service Control Manager / PT1M, BootTrigger / PT10M, CalendarTrigger з Repetition PT15M / P1D), дія -RecoverServices -NoPause, перевірка Diagnose без проблем. $serviceRecoveryComDetail"
+        -Failure "#314 FR-4: COM-визначення BRAVO_SERVICE_RECOVERY — три тригери (EventTrigger Service Control Manager / PT1M, BootTrigger / PT5M, CalendarTrigger з Repetition PT15M / P1D), дія -RecoverServices -NoPause, перевірка Diagnose без проблем. $serviceRecoveryComDetail"
 
     # --- TaskDefinition/ConfigPathAutoExplicitMatrix (P0 Configuration
     # Foundation, PR C, Секція 6): МЕХАНІЧНА перевірка ЗГЕНЕРОВАНИХ

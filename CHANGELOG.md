@@ -2,6 +2,11 @@
 
 ## Не випущено (developer)
 
+- **Change: Maintenance: служби, які не запустилися разом із Windows, BRAVO піднімає через 5 хв (було 10) (#314).**
+  Правило не змінилося: `Disabled` — навмисне вимкнення, кожну іншу службу, що стоїть, BRAVO запускає в порядку
+  `BRAVO` → `exchangAPI` → `BRAVO Web`. `OPERATIONS.md` описує, як вимкнути служби на час оновлення LIMS/VetOffice.
+  Після оновлення комплекту виконайте `BRAVO_TASKS_INSTALL.ps1`. Self-test:
+  `ServiceRecovery/RecoverServicesAfterBootStartsInOrder`, `ServiceRecovery/RecoverServicesAfterBootDisabledUntouched`.
 - **Fix: Archive: синхронізація BAZA без налаштованих виключень аварійно завершувалась (код `90`).** Дефект з'явився
   разом із виключеннями #561 і зачіпав `-SyncBAZA` та нічний прогін у типовій конфігурації: порожній список ставав
   `$null`, і перевірка `.Count` падала під StrictMode. Стабільні версії 5.2.x не зачеплено. Тести `-SyncBAZA` тепер
