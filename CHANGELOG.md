@@ -2,6 +2,11 @@
 
 ## Не випущено (developer)
 
+- **Change: DataRestore: відмова через типовий staging підказує `-StagingPath`.** Коли `BackupRoot` лежить у каталозі
+  комплекту, `-Source SFTP` без `-StagingPath` завершується кодом `30`, як і раніше, але тепер повідомлення називає
+  параметр і наводить приклад. Self-test: `DataRestore/DefaultStagingRejectionNamesStagingPath`.
+- **Fix: `BRAVO_BAZA_RECONCILE.ps1` показував у заголовку типову назву установи** замість збереженої в Credential
+  Manager. Self-test: `BazaSync/ReconcileHeaderUsesConfiguredInstitution`.
 - **Fix: Archive: `-SyncBAZA` мовчав про збій періодичного Full Audit** (перенесено з `5.2.7`). Тепер у журналі є
   `WARNING` «Full Audit не виконано» з причиною. Статус циклу й код завершення не змінено: наступний цикл повторить
   аудит. Self-test: `BazaSync/SyncBazaPeriodicAuditFailureIsLogged`.

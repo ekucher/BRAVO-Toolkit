@@ -156,6 +156,14 @@ try {
         -ConfigPathWasExplicit:$configPathWasExplicit `
         -DisallowLegacyPrimaryAutoDetect
 
+    # Назва установи — з Credential Manager, як в Archive/Health. Тут вона
+    # лише для заголовка, тому збій читання перегляд не зупиняє.
+    try {
+        [void](Import-BRAVOInstitutionSettings -CredentialSettings $credentialSettings -BravoSettings $bravoSettings)
+    } catch {
+        Write-Host "УВАГА: назву установи не прочитано з Credential Manager, у заголовку — значення з конфігурації: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+
     Initialize-BRAVOConsole
     Initialize-BRAVOProgress -Enabled $false
     Write-BRAVOHeader `

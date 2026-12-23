@@ -2755,6 +2755,10 @@
         Test-BRAVOCondition -Condition (
             $mrReconcileEntrypointText -match '\$acceptList\s*=\s*@\(if\s'
         ) -Name 'BazaSync/ReconcileAcceptListAssignmentStaysArrayWrapped' -Failure 'BRAVO_BAZA_RECONCILE: $acceptList має присвоюватися як @(if ...) — if-вираз без обгортки розгортає одноелементний масив у скаляр і .Count падає під StrictMode 2.0'
+        $mrInstitutionIndex = $mrReconcileEntrypointText.IndexOf('Import-BRAVOInstitutionSettings -CredentialSettings')
+        Test-BRAVOCondition -Condition (
+            $mrInstitutionIndex -gt 0 -and $mrInstitutionIndex -lt $mrReconcileEntrypointText.IndexOf('Write-BRAVOHeader `')
+        ) -Name 'BazaSync/ReconcileHeaderUsesConfiguredInstitution' -Failure 'BRAVO_BAZA_RECONCILE: назву установи треба прочитати з Credential Manager до заголовка, інакше показується типова'
         } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'BazaSync/ReconcileRenamesRemoteAndRemovesStateEntry' } }
         if (Enter-BRAVOSelfTestSection -Name 'BazaSync/SyncBazaUsesCanonicalEngine') { try {
         # =======================================================================
