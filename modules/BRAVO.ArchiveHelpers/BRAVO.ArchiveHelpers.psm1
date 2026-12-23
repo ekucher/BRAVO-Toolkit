@@ -799,6 +799,24 @@ function Get-BRAVOValidArchiveSizeHistory {
     return @($validSizes)
 }
 
+function Format-BRAVOBackupSizeCheckLogLine {
+    # #573: один рядок журналу на компонент, щоб час між публікацією архіву і
+    # наступним компонентом мав пояснення навіть без аномалії.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)][string]$ComponentName,
+        [Parameter(Mandatory = $true)][object]$Result,
+        [Parameter(Mandatory = $true)][timespan]$Duration
+    )
+
+    $medianText = if ($null -ne $Result.MedianHistoricalBytes) {
+        "медіана $($Result.MedianHistoricalBytes) байт по архівах: $($Result.HistorySampleCount); "
+    } else { '' }
+    $durationText = $Duration.TotalSeconds.ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+    return "Перевірка розміру ${ComponentName}: $($Result.NewArchiveBytes) байт; $medianText$($Result.Reason); тривалість $durationText с"
+}
+
 function Test-BRAVOBackupSizeAnomaly {
     # AUD-008 (аудит P1.6): "успішний" backup технічно валідний (7za test +
     # SHA512 збігається), але може бути ПІДОЗРІЛО малим через неправильне

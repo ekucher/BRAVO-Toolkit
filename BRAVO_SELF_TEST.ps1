@@ -27241,6 +27241,20 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
             -Name "SizeSanity/NormalSizeIsNotAnomaly" `
             -Failure "Test-BRAVOBackupSizeAnomaly не повинен позначати архів у межах порогу як аномалію, і має правильно рахувати медіану історії (виключно новий архів)"
 
+        # #573: рядок журналу — розмір, медіана, результат, тривалість.
+        $sizeCheckLine = Format-BRAVOBackupSizeCheckLogLine -ComponentName 'MODEL' -Result $normalResult -Duration ([timespan]::FromMilliseconds(1250))
+        $sizeCheckNoHistoryLine = Format-BRAVOBackupSizeCheckLogLine -ComponentName 'BLOG' -Duration ([timespan]::Zero) -Result ([pscustomobject]@{
+            IsAnomaly = $false; Reason = 'без історії'; HistorySampleCount = 0; MedianHistoricalBytes = $null; NewArchiveBytes = 7; DropPercent = $null
+        })
+        Test-BRAVOCondition `
+            -Condition (
+                $sizeCheckLine -match '^Перевірка розміру MODEL: \d+ байт; медіана 100000 байт по архівах: 5; у межах норми .*; тривалість 1\.[23] с$' -and
+                $sizeCheckNoHistoryLine -eq 'Перевірка розміру BLOG: 7 байт; без історії; тривалість 0.0 с' -and
+                [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1'), [Text.Encoding]::UTF8).Contains('Write-Log (Format-BRAVOBackupSizeCheckLogLine `')
+            ) `
+            -Name "SizeSanity/LogLineShowsResultAndDuration" `
+            -Failure "журнал має містити рядок перевірки розміру з медіаною й тривалістю (#573); '$sizeCheckLine' / '$sizeCheckNoHistoryLine'"
+
         $droppedNewArchive = New-BRAVOSizeSanityFixtureArchive `
             -Directory $sizeSanityTestRoot `
             -Name "NEW_DROPPED_20260811_1000.mdz" `
