@@ -1,10 +1,10 @@
 {
   "product": "BRAVO-Toolkit",
-  "packageVersion": "5.2.7-rc.1",
+  "packageVersion": "5.2.7-rc.2",
   "configSchemaVersion": 1,
   "stateSchemaVersion": 1,
   "updaterVersion": "1.0.0",
-  "releaseDate": "2026-12-22",
+  "releaseDate": "2026-12-23",
   "releaseChannel": "prerelease",
   "buildId": "45dc07e",
   "sourceCommit": "45dc07e950d787ced2d959b750a19719fe0461a1"
