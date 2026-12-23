@@ -2,6 +2,9 @@
 
 ## Не випущено (developer)
 
+- **Fix: Maintenance: журнал відновлення служб показує код завершення служби (#314).** `ExitCode` був порожній або
+  «невідомий»: модуль `BRAVO.System` не бачив функції читання WMI. На запуск служб це не впливало. Self-test:
+  `ServiceRecovery/SystemModuleReadsServiceExitCodeByItself`.
 - **Change: Maintenance: служби, які не запустилися разом із Windows, BRAVO піднімає через 5 хв (було 10) (#314).**
   Правило не змінилося: `Disabled` — навмисне вимкнення, кожну іншу службу, що стоїть, BRAVO запускає в порядку
   `BRAVO` → `exchangAPI` → `BRAVO Web`. `OPERATIONS.md` описує, як вимкнути служби на час оновлення LIMS/VetOffice.

@@ -1769,6 +1769,17 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             'EXCHANGE-ROTATION'; 'START exchangAPI'; 'RECOVERY-STATE-WRITE'; 'MARKER-CLEAR'; $recoverRecovered; 'LOCK-EXIT'
         ) $recoverLogName $recoverOk 'ServiceRecovery/RecoverServicesUnknownBootTimeWithoutHoldRecovers' `
             "Рев'ю PR #432 (P1): профіль без HoldServices, час старту ОС не прочитано — як і раніше, відновлення не відкладається"
+        # Справжній модуль у чистому runspace, де Compatibility не імпортовано:
+        # стенди підставляють функції напряму й розриву імпорту не бачать.
+        $exitCodeRunspace = [powershell]::Create()
+        try {
+            [void]$exitCodeRunspace.AddScript('param($Path) Set-StrictMode -Version 2.0; Import-Module -Name $Path -ErrorAction Stop; Get-BRAVOManagedServiceCondition -Name ''EventLog''').AddArgument((Join-Path $root 'modules\BRAVO.System\BRAVO.System.psd1'))
+            $exitCodeCondition = @($exitCodeRunspace.Invoke()) | Select-Object -Last 1
+            $exitCodeErrors = @($exitCodeRunspace.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; '
+        } finally { $exitCodeRunspace.Dispose() }
+        Test-BRAVOCondition -Condition ($null -ne $exitCodeCondition -and $null -ne $exitCodeCondition.ExitCode -and $null -ne $exitCodeCondition.ServiceSpecificExitCode) `
+            -Name 'ServiceRecovery/SystemModuleReadsServiceExitCodeByItself' `
+            -Failure "#314: BRAVO.System має сам прочитати ExitCode служби з Win32_Service. Помилки: $exitCodeErrors"
         # Рев'ю PR #432 (B-P3-1): осиротілий маркер власного профілю переймається.
         & $recoverCheck 'RSOrphanOwnMarker' 0 @(
             $recoverLock; 'SCM-READ'; (& $recoverMarker @('exchangAPI'))
