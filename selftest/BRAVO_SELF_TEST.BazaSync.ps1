@@ -1054,19 +1054,191 @@
         # =======================================================================
         # Кожен RemoveFiles у модулі сміє торкатись ЛИШЕ власних
         # checkpoint-артефактів двигуна (tmp-файл або канонічний
-        # .bravo-sync.json при явній заміні) -- ЖОДНОГО видалення даних.
+        # .bravo-sync.json при явній заміні) або залишку незавершеної
+        # передачі '<ім'я>.filepart' (5.2.7-rc.2) -- ЖОДНОГО видалення даних.
         $drRemoveFilesLines = @(
             ($bazaSyncModuleText -split "`n") | Where-Object { $_ -match '\.RemoveFiles\(' }
         )
-        $drRemoveFilesOffCheckpoint = @($drRemoveFilesLines | Where-Object { $_ -notmatch 'RemoteCheckpointPath' })
+        $drRemoveFilesOffCheckpoint = @($drRemoveFilesLines | Where-Object { $_ -notmatch 'RemoteCheckpointPath|EscapeFileMask\(\$partialRemotePath\)' })
         Test-BRAVOCondition -Condition (
             -not $bazaSyncModuleText.Contains('SynchronizeDirectories') -and
             -not $bazaSyncModuleText.Contains('SynchronizationMode') -and
-            $drRemoveFilesLines.Count -eq 3 -and
+            $drRemoveFilesLines.Count -eq 4 -and
             $drRemoveFilesOffCheckpoint.Count -eq 0 -and
             $bazaSyncModuleText.Contains('[void]$Session.RemoveFiles($temporaryRemoteCheckpointPath)') -and
             $bazaSyncModuleText.Contains('$canonicalRemovalResult = $Session.RemoveFiles($canonicalRemoteCheckpointPath)')
-        ) -Name 'BazaSync/NoDeleteAnywhereInIncrementalEngine' -Failure "інкрементальний engine НЕ має жодного remote-видалення даних: без SynchronizeDirectories/SynchronizationMode, RemoveFiles лише для ВЛАСНИХ checkpoint-артефактів (2x tmp cleanup + канонічний при заміні, результат якого перевіряється); RemoveFilesLines=$($drRemoveFilesLines.Count), поза checkpoint: $($drRemoveFilesOffCheckpoint.Count)"
+        ) -Name 'BazaSync/NoDeleteAnywhereInIncrementalEngine' -Failure "інкрементальний engine НЕ має жодного remote-видалення даних: без SynchronizeDirectories/SynchronizationMode, RemoveFiles лише для ВЛАСНИХ checkpoint-артефактів (2x tmp cleanup + канонічний при заміні, результат якого перевіряється) і один залишок .filepart; RemoveFilesLines=$($drRemoveFilesLines.Count), поза checkpoint: $($drRemoveFilesOffCheckpoint.Count)"
+
+        # =======================================================================
+        # 5.2.7-rc.2: Full Audit і каталоги, відсутні на SFTP
+        # =======================================================================
+        # WinSCP CompareDirectories дає для відсутнього каталогу ОДНУ різницю
+        # (IsDirectory) без його файлів. Раніше її пропускали, і всі файли
+        # каталогу ставали Verified без передачі.
+        $mdRoot = Join-Path $bazaSyncTestRoot 'missingdirs'
+        foreach ($mdRelative in @('root.txt', 'A\one.txt', 'A\sub\two.txt', 'AB\other.txt', 'Звіти\Ґрунт.txt')) {
+            [void](New-BRAVOSelfTestBazaFile -Directory $mdRoot -RelativePath $mdRelative -SizeBytes 10)
+        }
+        New-Item -ItemType Directory -Path (Join-Path $mdRoot 'empty') -Force | Out-Null
+        $mdSnapshot = Get-BRAVOBazaLocalSnapshot -LocalDirectory $mdRoot
+        function New-BRAVOSelfTestMissingDirectory {
+            param([string]$Path, [string]$Action = 'UploadNew')
+            return [pscustomobject]@{ IsDirectory = $true; Path = $Path; Action = $Action; Reason = 'відсутній у хмарі' }
+        }
+        $mdAudit = ConvertTo-BRAVOBazaFullAuditResult -ComparisonSuccess $true -LocalDirectory $mdRoot -LocalSnapshot $mdSnapshot -PendingFiles @(
+            (New-BRAVOSelfTestMissingDirectory -Path (Join-Path $mdRoot 'a')),
+            (New-BRAVOSelfTestMissingDirectory -Path ((Join-Path $mdRoot 'Звіти') + '\')),
+            (New-BRAVOSelfTestMissingDirectory -Path (Join-Path $mdRoot 'empty'))
+        )
+        $mdMatching = @($mdAudit.AlreadyMatchingRelativePaths | Sort-Object) -join '|'
+        $mdPending = @($mdAudit.PendingItems | ForEach-Object { $_.RelativePath } | Sort-Object) -join '|'
+        Test-BRAVOCondition -Condition (
+            $mdAudit.Success -and
+            $mdMatching -eq (@('AB\other.txt', 'root.txt' | Sort-Object) -join '|') -and
+            $mdPending -eq (@('A\one.txt', 'A\sub\two.txt', 'Звіти\Ґрунт.txt' | Sort-Object) -join '|') -and
+            @($mdAudit.PendingItems | Where-Object { $_.Action -ne 'UploadNew' }).Count -eq 0
+        ) -Name 'BazaSync/FullAuditMissingDirectoryMarksItsFilesPending' -Failure "файли відсутнього на SFTP каталогу мають стати pending (без урахування регістру, без сусіда 'AB', порожній каталог ігнорується); matching=$mdMatching; pending=$mdPending"
+
+        $mdFailClosed = @(
+            foreach ($mdBad in @(
+                (New-BRAVOSelfTestMissingDirectory -Path ''),
+                (New-BRAVOSelfTestMissingDirectory -Path 'невідомий локальний шлях'),
+                (New-BRAVOSelfTestMissingDirectory -Path ($mdRoot + '2\X')),
+                (New-BRAVOSelfTestMissingDirectory -Path (Join-Path $mdRoot 'A') -Action 'UploadUpdate'),
+                [pscustomobject]@{ IsDirectory = $false; Path = ($mdRoot + '2\x.txt'); Action = 'UploadNew'; Reason = '' }
+            )) {
+                $mdBadAudit = ConvertTo-BRAVOBazaFullAuditResult -ComparisonSuccess $true -LocalDirectory $mdRoot -LocalSnapshot $mdSnapshot -PendingFiles @($mdBad)
+                (-not $mdBadAudit.Success) -and @($mdBadAudit.AlreadyMatchingRelativePaths).Count -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$mdBadAudit.Error)
+            }
+        )
+        Test-BRAVOCondition -Condition ($mdFailClosed.Count -eq 5 -and $mdFailClosed -notcontains $false) `
+            -Name 'BazaSync/FullAuditUnknownDifferenceFailsClosed' -Failure "різниця, яку не вдалося зіставити з файлами, має завершувати Full Audit помилкою, а не 'збігається'; результати: $($mdFailClosed -join ',')"
+
+        # Наскрізно: порожній SFTP без стану; потім каталог зник із SFTP.
+        $mdStateDir = Join-Path $bazaSyncTestRoot 'missingdirs_state'
+        $mdProvider = {
+            param($Snapshot)
+            $differences = @()
+            foreach ($directory in @(Get-ChildItem -LiteralPath $mdRoot -Directory)) {
+                if (-not $mdSession.State.KnownRemoteDirs.Contains("/baza/$($directory.Name)")) {
+                    $differences += New-BRAVOSelfTestMissingDirectory -Path $directory.FullName
+                }
+            }
+            if (-not $mdSession.State.RemoteSizes.ContainsKey('/baza/root.txt')) {
+                $differences += [pscustomobject]@{ IsDirectory = $false; Path = (Join-Path $mdRoot 'root.txt'); Action = 'UploadNew'; Reason = '' }
+            }
+            ConvertTo-BRAVOBazaFullAuditResult -ComparisonSuccess $true -LocalDirectory $mdRoot -LocalSnapshot $Snapshot -PendingFiles $differences
+        }
+        $mdSession = New-BRAVOSelfTestFakeBazaSession
+        [void]$mdSession.State.KnownRemoteDirs.Add('/baza')
+        $mdArguments = @{ Component = 'BAZA_APP'; Session = $mdSession; LocalDirectory = $mdRoot; RemoteRootPath = '/baza'; StateRoot = $mdStateDir; BootstrapIfNeeded = $true; FullAuditProvider = $mdProvider; FullAuditEveryDays = 7 }
+        $mdFirst = Invoke-BRAVOBazaSynchronization @mdArguments
+        Test-BRAVOCondition -Condition (
+            $mdFirst.Status -eq 'COMPLETE' -and $mdSession.State.PutFilesCallCount -eq 5 -and
+            $mdSession.State.RemoteSizes.ContainsKey('/baza/A/sub/two.txt') -and $mdSession.State.RemoteSizes.ContainsKey('/baza/Звіти/Ґрунт.txt')
+        ) -Name 'BazaSync/BootstrapOnEmptyRemoteUploadsNestedFiles' -Failure "перший запуск на порожній SFTP має передати всі файли підкаталогів; Status=$($mdFirst.Status), PutFiles=$($mdSession.State.PutFilesCallCount), Error=$($mdFirst.Error)"
+
+        [void]$mdSession.State.KnownRemoteDirs.Remove('/baza/A')
+        foreach ($mdGone in @('/baza/A/one.txt', '/baza/A/sub/two.txt')) { $mdSession.State.RemoteSizes.Remove($mdGone) }
+        [void]$mdSession.State.KnownRemoteDirs.Remove('/baza/A/sub')
+        $mdSecond = Invoke-BRAVOBazaSynchronization @mdArguments -ForceFullAudit
+        Test-BRAVOCondition -Condition (
+            $mdSecond.Status -eq 'COMPLETE' -and $mdSession.State.PutFilesCallCount -eq 7 -and
+            $mdSession.State.RemoteSizes.ContainsKey('/baza/A/one.txt') -and $mdSession.State.RemoteSizes.ContainsKey('/baza/A/sub/two.txt')
+        ) -Name 'BazaSync/FullAuditRestoresDirectoryDeletedOnRemote' -Failure "каталог, видалений на SFTP, має бути переданий знову після Full Audit; Status=$($mdSecond.Status), PutFiles=$($mdSession.State.PutFilesCallCount)"
+
+        # Новий локальний каталог, що з'явився перед циклом із Full Audit.
+        [void](New-BRAVOSelfTestBazaFile -Directory $mdRoot -RelativePath 'New\fresh.txt' -SizeBytes 10)
+        $mdThird = Invoke-BRAVOBazaSynchronization @mdArguments -ForceFullAudit
+        Test-BRAVOCondition -Condition ($mdThird.Status -eq 'COMPLETE' -and $mdSession.State.RemoteSizes.ContainsKey('/baza/New/fresh.txt')) `
+            -Name 'BazaSync/NewDirectoryInFullAuditCycleIsUploaded' -Failure "новий каталог у циклі з Full Audit має бути переданий; Status=$($mdThird.Status)"
+
+        # Стан, записаний старими правилами аудиту (5.2.0-5.2.7-rc.1), з хибним
+        # Verified і свіжим LastFullAuditUtc: одна позачергова звірка.
+        $mdStatePath = Get-BRAVOBazaStatePath -Component 'BAZA_APP' -StateRoot $mdStateDir
+        $mdOld = [IO.File]::ReadAllText($mdStatePath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+        if ($null -ne $mdOld.PSObject.Properties['AuditRulesVersion']) { $mdOld.PSObject.Properties.Remove('AuditRulesVersion') }
+        [IO.File]::WriteAllText($mdStatePath, ($mdOld | ConvertTo-Json -Depth 6 -Compress), (New-Object Text.UTF8Encoding($false)))
+        [void]$mdSession.State.KnownRemoteDirs.Remove('/baza/New')
+        $mdSession.State.RemoteSizes.Remove('/baza/New/fresh.txt')
+        $mdFourth = Invoke-BRAVOBazaSynchronization @mdArguments
+        $mdFifth = Invoke-BRAVOBazaSynchronization @mdArguments
+        Test-BRAVOCondition -Condition (
+            $mdFourth.Status -eq 'COMPLETE' -and $mdFourth.FullAuditSucceeded -and
+            $mdSession.State.RemoteSizes.ContainsKey('/baza/New/fresh.txt') -and
+            $mdFifth.Status -eq 'COMPLETE' -and -not $mdFifth.FullAuditAttempted
+        ) -Name 'BazaSync/OldAuditRulesStateForcesOneFullAudit' -Failure "стан без AuditRulesVersion має отримати рівно одну позачергову Full Audit; четвертий: $($mdFourth.Status)/$($mdFourth.FullAuditSucceeded), п'ятий audit=$($mdFifth.FullAuditAttempted)"
+
+        # =======================================================================
+        # 5.2.7-rc.2: залишок .filepart від попередньої версії файла
+        # =======================================================================
+        # Сесія зберігає вміст і докачує, як WinSCP: наявний .filepart
+        # доповнюється байтами локального файла після його довжини.
+        function New-BRAVOSelfTestResumeSession {
+            param([hashtable]$Remote = @{}, [switch]$RemoveFails)
+            $session = [pscustomobject]@{ Remote = $Remote; PutCount = 0; Removed = (New-Object System.Collections.Generic.List[string]); RemoveFails = [bool]$RemoveFails }
+            $session | Add-Member ScriptMethod FileExists { param($path) $path -eq '/baza' -or $this.Remote.ContainsKey([string]$path) }
+            $session | Add-Member ScriptMethod CreateDirectory { param($path) }
+            $session | Add-Member ScriptMethod GetFileInfo { param($path) [pscustomobject]@{ Length = [int64]@($this.Remote[[string]$path]).Count } }
+            $session | Add-Member ScriptMethod RemoveFiles {
+                param($mask)
+                $path = [regex]::Replace([string]$mask, '\[([\[\*\?])\]', '$1')
+                [void]$this.Removed.Add($path)
+                if ($this.RemoveFails) { return [pscustomobject]@{ IsSuccess = $false } }
+                $this.Remote.Remove($path)
+                return [pscustomobject]@{ IsSuccess = $true }
+            }
+            $session | Add-Member ScriptMethod PutFiles {
+                param($localPath, $remotePath, $remove, $options)
+                $this.PutCount++
+                $local = [IO.File]::ReadAllBytes($localPath)
+                $partial = @($this.Remote["$remotePath.filepart"] | Where-Object { $null -ne $_ })
+                $this.Remote[[string]$remotePath] = @($partial) + @($local | Select-Object -Skip $partial.Count)
+                $this.Remote.Remove("$remotePath.filepart")
+                return [pscustomobject]@{ IsSuccess = $true; Transfers = @() }
+            }
+            return $session
+        }
+        $fpRoot = Join-Path $bazaSyncTestRoot 'filepart'
+        New-Item -ItemType Directory -Path $fpRoot -Force | Out-Null
+        $fpName = 'doc[1].bin'
+        $fpLocal = Join-Path $fpRoot $fpName
+        $fpBad = @(
+            foreach ($fpSize in @(8, 20, 5, 3)) {
+                [IO.File]::WriteAllBytes($fpLocal, [byte[]](@(2) * $fpSize))
+                $fpSession = New-BRAVOSelfTestResumeSession -Remote @{ "/baza/$fpName.filepart" = @(1, 1, 1, 1) }
+                $fpEntry = [pscustomobject]@{ RelativePath = $fpName; FullPath = $fpLocal; Size = [int64]$fpSize }
+                $fpOutcome = Invoke-BRAVOBazaFileUpload -Session $fpSession -Entry $fpEntry -LocalDirectory $fpRoot -RemoteRootPath '/baza'
+                $fpRemote = @($fpSession.Remote["/baza/$fpName"]) -join ''
+                if (-not $fpOutcome.Success -or $fpRemote -ne ('2' * $fpSize)) { "${fpSize}: $($fpOutcome.Outcome)/$fpRemote" }
+            }
+        )
+        Test-BRAVOCondition -Condition ($fpBad.Count -eq 0) `
+            -Name 'BazaSync/StaleFilepartIsNotMixedIntoNewVersion' -Failure "залишок .filepart старої версії не сміє потрапити в нову копію (розміри 8, 20, 5, 3 байти за залишку 4): $($fpBad -join '; ')"
+
+        [IO.File]::WriteAllBytes($fpLocal, [byte[]](@(2) * 8))
+        $fpEntry = [pscustomobject]@{ RelativePath = $fpName; FullPath = $fpLocal; Size = [int64]8 }
+        $fpFailSession = New-BRAVOSelfTestResumeSession -Remote @{ "/baza/$fpName.filepart" = @(1, 1, 1, 1) } -RemoveFails
+        $fpFailOutcome = Invoke-BRAVOBazaFileUpload -Session $fpFailSession -Entry $fpEntry -LocalDirectory $fpRoot -RemoteRootPath '/baza'
+        $fpCleanSession = New-BRAVOSelfTestResumeSession
+        $fpCleanOutcome = Invoke-BRAVOBazaFileUpload -Session $fpCleanSession -Entry $fpEntry -LocalDirectory $fpRoot -RemoteRootPath '/baza'
+        Test-BRAVOCondition -Condition (
+            $fpFailOutcome.Outcome -eq 'Failed' -and $fpFailSession.PutCount -eq 0 -and
+            $fpCleanOutcome.Success -and $fpCleanSession.Removed.Count -eq 0
+        ) -Name 'BazaSync/StaleFilepartRemovalFailureStopsUpload' -Failure "невдале видалення .filepart має зупинити передачу файла, а без залишку видалень не буває; fail=$($fpFailOutcome.Outcome)/$($fpFailSession.PutCount), clean видалень=$($fpCleanSession.Removed.Count)"
+
+        # Справжній файл із назвою '<ім'я>.filepart' видаляти не можна.
+        $fpRealLocal = "$fpLocal.filepart"
+        [IO.File]::WriteAllBytes($fpRealLocal, [byte[]](@(7) * 4))
+        $fpRealSession = New-BRAVOSelfTestResumeSession -Remote @{ "/baza/$fpName.filepart" = @(7, 7, 7, 7) }
+        $fpRealOutcome = Invoke-BRAVOBazaFileUpload -Session $fpRealSession -Entry $fpEntry -LocalDirectory $fpRoot -RemoteRootPath '/baza'
+        Remove-Item -LiteralPath $fpRealLocal -Force
+        $fpStateSession = New-BRAVOSelfTestResumeSession -Remote @{ "/baza/$fpName.filepart" = @(7, 7, 7, 7) }
+        $fpStateOutcome = Invoke-BRAVOBazaFileUpload -Session $fpStateSession -Entry $fpEntry -LocalDirectory $fpRoot -RemoteRootPath '/baza' -KnownFiles @{ "$fpName.filepart" = $true }
+        Test-BRAVOCondition -Condition (
+            $fpRealOutcome.Outcome -eq 'Failed' -and $fpRealSession.PutCount -eq 0 -and $fpRealSession.Removed.Count -eq 0 -and
+            $fpStateOutcome.Outcome -eq 'Failed' -and $fpStateSession.PutCount -eq 0 -and $fpStateSession.Removed.Count -eq 0
+        ) -Name 'BazaSync/RealFileNamedFilepartIsNeverRemoved' -Failure "справжній файл BAZA з назвою .filepart (локальний або відомий стану) не видаляється; local=$($fpRealOutcome.Outcome), state=$($fpStateOutcome.Outcome)"
 
         $drPutFilesCalls = @([regex]::Matches($bazaSyncModuleText, '\$Session\.PutFiles\([^\r\n]*'))
         Test-BRAVOCondition -Condition (
@@ -2661,7 +2833,7 @@
             ) -Name 'BazaSync/SyncBazaEmptyModeTreatedAsDefaultIncremental' `
               -Failure "порожній/пробільний BAZA.Mode має означати типовий IncrementalAppendOnly; Mode=$($sbRun12.Result.Results.SyncOutcomes['BAZA_APP'].Mode) Error=$($sbRun12.Result.Results.BAZA_APP.Error)"
 
-            # 13. Стан, записаний нічним прогоном 5.2.x (дослівний формат файлу):
+            # 13. Стан, записаний нічним прогоном за чинними правилами аудиту:
             #     використовується як є — жодної передачі, аудиту чи втрати полів.
             $sbCase13 = & $sbNewCase 'ExistingState'
             $sbMtime13 = [datetime]::SpecifyKind([datetime]'2026-10-01T10:00:00', [DateTimeKind]::Utc)
@@ -2670,7 +2842,7 @@
             New-Item -ItemType Directory -Path (Split-Path -Path $sbStatePath13 -Parent) -Force | Out-Null
             $sbAudit13 = (Get-Date).ToUniversalTime().AddDays(-1).ToString('o')
             $sbStateJson13 = '{"SchemaVersion":1,"Component":"BAZA_APP","LastCycleId":"20261001_230000_abc123","LastSuccessfulSyncUtc":"' + $sbAudit13 +
-                '","LastFullAuditUtc":"' + $sbAudit13 + '","AuditReconciliationPending":false,"Files":{"Eqv\\звіт.pdf":{"Size":100,"LastWriteTimeUtc":"' +
+                '","LastFullAuditUtc":"' + $sbAudit13 + '","AuditReconciliationPending":false,"AuditRulesVersion":2,"Files":{"Eqv\\звіт.pdf":{"Size":100,"LastWriteTimeUtc":"' +
                 $sbMtime13.ToString('o') + '","UploadedUtc":"2026-10-01T23:00:05.0000000Z","Verified":true}}}'
             [IO.File]::WriteAllText($sbStatePath13, $sbStateJson13, (New-Object Text.UTF8Encoding($false)))
             $sbSession13 = New-BRAVOSelfTestFakeBazaSession
@@ -2684,7 +2856,34 @@
                 @($sbSession13.State.FileExistsCalledFor | Where-Object { $_ -match 'pdf' }).Count -eq 0 -and
                 [string]$sbState13.State.Files['Eqv\звіт.pdf'].UploadedUtc -match '2026' -and [string]$sbState13.State.LastFullAuditUtc -eq $sbAudit13
             ) -Name 'BazaSync/SyncBazaUsesExistingNightlyStateAsIs' `
-              -Failure "перший -SyncBAZA після оновлення має використати наявний стан без bootstrap, аудиту й передач; Status=$($sbSync13.Status) Verified=$($sbSync13.AlreadyVerified) Audit=$($sbSync13.FullAuditAttempted)"
+              -Failure "-SyncBAZA має використати стан нічного прогону без bootstrap, аудиту й передач; Status=$($sbSync13.Status) Verified=$($sbSync13.AlreadyVerified) Audit=$($sbSync13.FullAuditAttempted)"
+
+            # 13b. Стан 5.2.x без AuditRulesVersion (дослівний формат файлу):
+            #      рівно одна позачергова звірка; те, що збігається, не
+            #      передається повторно, наступний цикл аудиту вже не робить.
+            $sbCase13b = & $sbNewCase 'ExistingLegacyState'
+            [void](New-BRAVOSelfTestBazaFile -Directory $sbCase13b.Local -RelativePath 'Eqv\звіт.pdf' -SizeBytes 100 -LastWriteTimeUtc $sbMtime13)
+            $sbStatePath13b = Get-BRAVOBazaStatePath -StateRoot $sbCase13b.State -Component 'BAZA_APP'
+            New-Item -ItemType Directory -Path (Split-Path -Path $sbStatePath13b -Parent) -Force | Out-Null
+            [IO.File]::WriteAllText($sbStatePath13b, $sbStateJson13.Replace('"AuditRulesVersion":2,', ''), (New-Object Text.UTF8Encoding($false)))
+            $sbMatchingProvider13b = {
+                param($Snapshot)
+                $sizes = @{}; $times = @{}
+                foreach ($key in $Snapshot.Entries.Keys) { $sizes[$key] = $Snapshot.Entries[$key].Size; $times[$key] = $Snapshot.Entries[$key].LastWriteTimeUtc }
+                return [pscustomobject]@{ Success = $true; Error = $null; AlreadyMatchingRelativePaths = @($Snapshot.Entries.Keys); LocalSizes = $sizes; LastWriteTimesUtc = $times; PendingItems = @() }
+            }
+            $sbSession13b = New-BRAVOSelfTestFakeBazaSession
+            $sbSession13b.State.RemoteSizes['/baza_app/Eqv/звіт.pdf'] = [int64]100
+            $sbRun13b1 = & $sbRun $sbModule $sbCase13b.Local $sbCase13b.State $sbSession13b 'IncrementalAppendOnly' 0 $sbMatchingProvider13b
+            $sbRun13b2 = & $sbRun $sbModule $sbCase13b.Local $sbCase13b.State $sbSession13b 'IncrementalAppendOnly' 0 $sbMatchingProvider13b
+            $sbSync13b1 = $sbRun13b1.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult
+            $sbSync13b2 = $sbRun13b2.Result.Results.SyncOutcomes['BAZA_APP'].SyncResult
+            Test-BRAVOCondition -Condition (
+                $sbRun13b1.Result.Success -eq $true -and [bool]$sbSync13b1.FullAuditAttempted -and
+                $sbRun13b2.Result.Success -eq $true -and -not [bool]$sbSync13b2.FullAuditAttempted -and
+                [int]$sbSync13b2.AlreadyVerified -eq 1 -and $sbSession13b.State.PutFilesCallCount -eq 0
+            ) -Name 'BazaSync/SyncBazaLegacyStateIsAuditedOnceWithoutRetransfer' `
+              -Failure "перший -SyncBAZA після оновлення: одна звірка без повторних передач; перший=$($sbSync13b1.Status)/$($sbSync13b1.FullAuditAttempted), другий=$($sbSync13b2.Status)/$($sbSync13b2.FullAuditAttempted), PutFiles=$($sbSession13b.State.PutFilesCallCount)"
 
             # 14. Стану немає: bootstrap через Full Audit — наявне на SFTP не
             #     передається повторно, відсутнє догружається.
