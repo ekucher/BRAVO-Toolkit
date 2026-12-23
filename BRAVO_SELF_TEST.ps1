@@ -4832,6 +4832,29 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
                     $releasePolicyOverflow.ExitCode,
                     $releasePolicyOverflow.Output
             )
+
+        # На сервері git може не бути. Розпакований комплект (без .git) —
+        # пропуск звірки провенансу; репозиторій без доступного git — відмова.
+        $releasePolicySavedPath = $env:PATH
+        try {
+            $env:PATH = Join-Path $env:SystemRoot 'System32'
+            $releasePolicyGitHidden = (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -eq 0)
+            $releasePolicyNoGitBundle = Invoke-BRAVOReleasePolicyFixture -PackageVersion '5.3.0-rc.1'
+            [void][IO.Directory]::CreateDirectory((Join-Path $releasePolicyFixtureRoot '.git'))
+            $releasePolicyNoGitRepository = Invoke-BRAVOReleasePolicyFixture -PackageVersion '5.3.0-rc.1'
+        } finally {
+            $env:PATH = $releasePolicySavedPath
+        }
+        Test-BRAVOCondition `
+            -Condition (
+                $releasePolicyGitHidden -and
+                $releasePolicyNoGitBundle.ExitCode -eq 0 -and
+                $releasePolicyNoGitRepository.ExitCode -ne 0 -and
+                $releasePolicyNoGitRepository.Output.Contains('RELEASE_POLICY 7.2') -and
+                @([regex]::Matches($releasePolicyNoGitRepository.Output, '::error::')).Count -eq 1
+            ) `
+            -Name "ReleasePolicy/MissingGitSkipsOnlyUnpackedBundle" `
+            -Failure "без git: розпакований комплект проходить, а корінь із .git — рівно одна відмова RELEASE_POLICY 7.2; комплект=exit $($releasePolicyNoGitBundle.ExitCode) ($($releasePolicyNoGitBundle.Output)); репозиторій=exit $($releasePolicyNoGitRepository.ExitCode) ($($releasePolicyNoGitRepository.Output))"
     } finally {
         if (Test-Path -LiteralPath $releasePolicyFixtureRoot) {
             Remove-Item -LiteralPath $releasePolicyFixtureRoot -Recurse -Force -ErrorAction SilentlyContinue

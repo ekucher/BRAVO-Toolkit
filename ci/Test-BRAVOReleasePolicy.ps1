@@ -263,8 +263,18 @@ if (-not [string]::IsNullOrWhiteSpace($gitChannel)) {
 # для цієї задачі, а guard Governance/ReleasePolicyJobFetchesFullHistory
 # тримає опцію на місці.
 $sourceCommit = [string]$version.sourceCommit
+$gitAvailable = (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0)
 if ([string]::IsNullOrWhiteSpace($sourceCommit)) {
     Add-BRAVOReleasePolicyFailure "RELEASE_POLICY 7.2: VERSION.json не містить sourceCommit — провенанс пакета невідомий."
+} elseif (-not $gitAvailable) {
+    # На сервері git може не бути. Пропуск легальний лише для розпакованого
+    # комплекту; репозиторій (.git — каталог або файл worktree) без git
+    # лишається відмовою, щоб CI не міг мовчки втратити звірку.
+    if (Test-Path -LiteralPath (Join-Path $Root '.git')) {
+        Add-BRAVOReleasePolicyFailure "RELEASE_POLICY 7.2: $Root є git-репозиторієм, але команду git не знайдено — провенанс sourceCommit не звірено."
+    } else {
+        Write-Host "git не знайдено, $Root не є git-репозиторієм — провенанс sourceCommit не звіряється (розпакований комплект)." -ForegroundColor Yellow
+    }
 } else {
     # EAP=Continue лише навколо native-виклику: 2>$null під глобальним
     # Stop перетворив би будь-який stderr-рядок git на terminating
