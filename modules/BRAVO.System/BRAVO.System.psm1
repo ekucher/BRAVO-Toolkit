@@ -1,4 +1,10 @@
 ﻿# Shared system and Task Scheduler helpers.
+#
+# Явна залежність від BRAVO.Compatibility (Get-BRAVOWmiInstance): модуль має
+# власний session state, тож імпорт Compatibility у Runtime тут не видно.
+# Живий прогін #314: без цього ExitCode служби в журналах завжди був порожній.
+$compatibilityManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Compatibility\BRAVO.Compatibility.psd1'
+Import-Module -Name $compatibilityManifest -ErrorAction Stop
 
 function Test-IsAdministrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()

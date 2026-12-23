@@ -11755,7 +11755,16 @@ Invoke-BRAVOMaintenanceServiceStartSequence `
     -PollIntervalSeconds $ServicePollIntervalSeconds `
     -Outcome $serviceStartOutcome
 if ($serviceStartOutcome.RestartFailed) {
-    $serviceRestartFailed = $true
+    # Прогін завершується штатно, лише служба не стартувала: маркер затулив би
+    # її від задачі відновлення (OwnedByBravo) до Health, тобто до 4 год (#314).
+    # Без маркера вона — впала, і задача повторює запуск за паузами FR-5.
+    # Цілісність моделі чи типи запуску не відновлено, задачі немає — маркер
+    # лишається Health-watchdog-у.
+    if (-not $serviceRestartFailed -and (Test-BRAVOMaintenanceServiceRecoveryTaskReady -SchedulerSettings $schedulerSettings)) {
+        Write-Log -Message "Не всі служби запустились — повторні спроби робитиме задача $($schedulerSettings.ServiceRecovery.TaskName)" -Level "WARNING"
+    } else {
+        $serviceRestartFailed = $true
+    }
 }
 # #314 FR-2/5/6: підсумок і облік спроб запуску впалих служб.
 $failedServicesRecoveryText = Complete-BRAVOMaintenanceFailedServiceRecovery -FailedServices $failedServicesAtStart -Outcome $serviceStartOutcome
