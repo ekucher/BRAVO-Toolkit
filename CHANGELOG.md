@@ -2,6 +2,11 @@
 
 ## Не випущено (developer)
 
+- **Fix: сповіщення називають подію й установу.** Сповіщення про служби мають власний заголовок і дію
+  («СЛУЖБУ BRAVO ВІДНОВЛЕНО», «… НЕ ВДАЛОСЯ ПІДНЯТИ», «… ЦИКЛІЧНО ПАДАЄ») замість загального «ПОТРІБНА ДІЯ»,
+  не повторюють шлях журналу й поважають `NotificationRouting`. Сповіщення `BRAVO_RESTORE_TEST` підписане назвою
+  установи з Credential Manager, а не `УСТАНОВА [00000000]`. Self-test:
+  `Maintenance/ServiceNotificationKeepsOwnTitleAndAction`, `RestoreDrill/UsesConfiguredInstitution`.
 - **Fix: Maintenance: службу, яка не запустилася після нічного обслуговування, далі піднімає задача відновлення (#314).**
   Раніше ownership-маркер затуляв її, і наступну спробу робив лише Health — до 4 год простою. Маркер аварійно
   перерваного прогону, як і раніше, опрацьовує Health. Self-test: `ServiceRecovery/NightlyStartFailureLeavesRetryToRecoveryTask`.

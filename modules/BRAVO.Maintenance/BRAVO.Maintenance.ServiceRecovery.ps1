@@ -506,7 +506,7 @@ function New-BRAVOServiceRecoveryNotificationContent {
     #   Cyclic    -> CRITICAL: служба циклічно падає, потрібне втручання;
     #   BackupDeferred -> WARNING: служба не працює, відновлення відкладено до
     #                завершення бекапу (operation-lock тримає BRAVO_ARCHIV).
-    # Повертає { Severity; Title; TitleEmoji; Details }.
+    # Повертає { Severity; Title; TitleEmoji; ActionText; Details }.
     param(
         [Parameter(Mandatory = $true)][ValidateSet('Recovered', 'Failed', 'Cyclic', 'BackupDeferred')][string]$Kind,
         [Parameter(Mandatory = $true)][string]$ServiceName,
@@ -528,6 +528,7 @@ function New-BRAVOServiceRecoveryNotificationContent {
                 Severity = 'WARNING'
                 Title = 'СЛУЖБА BRAVO НЕ ПРАЦЮЄ: ВІДНОВЛЕННЯ ВІДКЛАДЕНО'
                 TitleEmoji = ':warning:'
+                ActionText = 'дочекатися завершення бекапу; якщо простій неприйнятний — запустити службу вручну'
                 Details = @("Служба $ServiceName не працює ($causeText); відновлення відкладено до завершення бекапу (операційний lock тримає BRAVO_ARCHIV).", 'Після завершення бекапу службу підніме наступна перевірка задачі відновлення (до 15 хв).', $logText)
             }
         }
@@ -536,6 +537,7 @@ function New-BRAVOServiceRecoveryNotificationContent {
                 Severity = 'WARNING'
                 Title = 'СЛУЖБУ BRAVO ВІДНОВЛЕНО'
                 TitleEmoji = ':warning:'
+                ActionText = 'з''ясувати причину падіння за журналом (служба вже працює)'
                 Details = @("Служба $ServiceName впала ($causeText), журнали збережено, запущена.", "Спроба $AttemptNumber за добу.", $logText)
             }
         }
@@ -545,6 +547,7 @@ function New-BRAVOServiceRecoveryNotificationContent {
                 Severity = 'CRITICAL'
                 Title = 'СЛУЖБУ BRAVO НЕ ВДАЛОСЯ ПІДНЯТИ'
                 TitleEmoji = ':rotating_light:'
+                ActionText = 'усунути причину, чому служба не запускається'
                 Details = @("Службу $ServiceName не вдалося запустити ($causeText): $reasonText.", "Спроба $AttemptNumber за добу.", $logText)
             }
         }
@@ -557,6 +560,7 @@ function New-BRAVOServiceRecoveryNotificationContent {
                 Severity = 'CRITICAL'
                 Title = 'СЛУЖБА BRAVO ЦИКЛІЧНО ПАДАЄ'
                 TitleEmoji = ':rotating_light:'
+                ActionText = 'з''ясувати, чому служба падає, і усунути причину'
                 Details = @("Служба $ServiceName циклічно падає: $AttemptNumber падінь$sinceText, потрібне втручання.", $logText)
             }
         }
@@ -599,7 +603,7 @@ function New-BRAVOServiceRecoveryRunAlertContent {
         $title = 'ВІДНОВЛЕННЯ СЛУЖБ BRAVO: ПОМИЛКИ'
         $titleEmoji = ':x:'
     }
-    return [pscustomobject]@{ Severity = $severity; Title = $title; TitleEmoji = $titleEmoji; Details = @($details) }
+    return [pscustomobject]@{ Severity = $severity; Title = $title; TitleEmoji = $titleEmoji; ActionText = 'перевірити журнал відновлення служб'; Details = @($details) }
 }
 
 function Format-BRAVOServiceRecoveryExitCode {
@@ -639,8 +643,10 @@ function Send-BRAVOServiceRecoveryNotification {
             -TitleEmoji ([string]$Content.TitleEmoji) `
             -Severity ([string]$Content.Severity) `
             -Duration $Duration `
-            -Details @($Content.Details) `
-            -LogPath $LogPath
+            -Details @(@($Content.Details) | Where-Object { [string]$_ -cne "Журнал: $LogPath" }) `
+            -LogPath $LogPath `
+            -Operation ([string]$Content.Title) `
+            -ActionText ([string]$Content.ActionText)
         $webhookUrl = $null
         if ($null -ne $WebhookUrls) { $webhookUrl = $WebhookUrls[$result.Route] }
         if ([string]::IsNullOrWhiteSpace([string]$webhookUrl)) { throw "немає адреси для маршруту $($result.Route)" }

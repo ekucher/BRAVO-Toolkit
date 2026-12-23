@@ -7348,6 +7348,12 @@ Import-Module -Name (Join-Path $Dir 'Host.psm1') -ErrorAction Stop
         ) `
         -Name 'RestoreDrill/UsesCanonicalNotificationPipeline' `
         -Failure 'BRAVO_RESTORE_TEST.ps1 мусить надсилати WARN/FAIL через канонічний конвеєр BRAVO.Notifications (Send-BRAVONotification: route за severity -> route-специфічний credential -> payload-guard -> chunks), без legacy targets і без прямого transport-виклику'
+    $restoreTestInstitutionIndex = $restoreTestScriptText.IndexOf('Import-BRAVOInstitutionSettings -CredentialSettings')
+    Test-BRAVOCondition `
+        -Condition ($restoreTestInstitutionIndex -gt $restoreTestScriptText.IndexOf('Import-BravoConfiguration -ConfigRoot') -and
+            $restoreTestInstitutionIndex -lt $restoreTestScriptText.IndexOf('Write-BRAVOHeader `')) `
+        -Name 'RestoreDrill/UsesConfiguredInstitution' `
+        -Failure 'BRAVO_RESTORE_TEST.ps1: назву установи треба прочитати з Credential Manager після конфігурації й до заголовка, інакше сповіщення підписане типовою установою'
     # Збій доставки сповіщення не є результатом перевірки: справжній блок
     # сповіщення з BRAVO_RESTORE_TEST.ps1 виконується з канонічною відправкою,
     # що кидає виняток; перелік результатів drill мусить лишитися незмінним.
@@ -36107,6 +36113,22 @@ function Write-BRAVOLog {
         ) `
         -Name 'Maintenance/WarningsNotificationUsesWarningMarkerNotSuccess' `
         -Failure "Title 'УСПІШНО З ПОПЕРЕДЖЕННЯМИ' + TitleEmoji ':warning:' мають рендерити :warning:/'BRAVO MAINTENANCE — ПОТРІБНА ДІЯ'/'Потрібна дія:' — не ✅/'...— УСПІШНО'/'Дій не потрібно' (суперечлива презентація); New-MaintenanceNotificationMessage severity-класифікація має віддавати пріоритет ':warning:' над збігом підрядка 'УСПІШ' у Title"
+
+    # #314: сповіщення про службу — з власним заголовком і дією, а не загальне
+    # «ПОТРІБНА ДІЯ»; журнал названо один раз.
+    $maintenanceServiceNotificationText = & $maintenanceNotificationModule {
+        New-MaintenanceNotificationMessage -Title 'СЛУЖБУ BRAVO ВІДНОВЛЕНО' -TitleEmoji ':warning:' -Severity 'WARNING' `
+            -Duration ([timespan]::FromSeconds(5)) -Details @('Служба exchangAPI впала') -LogPath 'C:\x.log' `
+            -Operation 'СЛУЖБУ BRAVO ВІДНОВЛЕНО' -ActionText 'служба працює'
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $maintenanceServiceNotificationText.Contains(':warning: СЛУЖБУ BRAVO ВІДНОВЛЕНО') -and
+            $maintenanceServiceNotificationText.Contains('Потрібна дія: служба працює') -and
+            -not $maintenanceServiceNotificationText.Contains('BRAVO MAINTENANCE — ПОТРІБНА ДІЯ')
+        ) `
+        -Name 'Maintenance/ServiceNotificationKeepsOwnTitleAndAction' `
+        -Failure "Сповіщення про службу мусить мати власний заголовок і дію. Отримано: $maintenanceServiceNotificationText"
 
     $maintenanceSuccessNotificationText = & $maintenanceNotificationModule {
         New-MaintenanceNotificationMessage `

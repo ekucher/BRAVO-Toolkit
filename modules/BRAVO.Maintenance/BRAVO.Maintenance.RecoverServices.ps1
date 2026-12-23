@@ -281,7 +281,7 @@ function Send-BRAVOMaintenanceServiceRecoveryNotification {
     )
 
     $routingTable = $null
-    if ($null -ne $bravoSettings -and $null -ne $bravoSettings.PSObject.Properties['NotificationRouting']) { $routingTable = $bravoSettings.NotificationRouting }
+    if ($bravoSettings -is [System.Collections.IDictionary] -and $bravoSettings['NotificationRouting'] -is [hashtable]) { $routingTable = $bravoSettings['NotificationRouting'] }
     $logPath = $LOG_FILE
     if ($DayLog) { $logPath = Get-BRAVOMaintenanceServiceRecoveryDayLogPath }
     $delivery = Send-BRAVOServiceRecoveryNotification -Content $Content `
