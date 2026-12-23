@@ -1761,6 +1761,16 @@
         $hr3DualResult = New-BRAVOBazaSyncResult -Component 'BAZA_APP' -CycleId 'hr3-dual' -StartedUtc (Get-Date) -CutoffUtc (Get-Date)
         $hr3DualResult.Status = 'MUTATION_VIOLATION'
         $hr3DualResult.MutationViolations = @([pscustomobject]@{ RelativePath = 'mutated.txt'; PreviousSize = 10; CurrentSize = 10; PreviousLastWriteTimeUtc = '2026-01-01T00:00:00.0000000Z'; CurrentLastWriteTimeUtc = '2026-02-01T00:00:00.0000000Z' })
+        $namesOnlyResult = New-BRAVOBazaSyncResult -Component 'BAZA_APP' -CycleId 'names-only' -StartedUtc ([datetime]::UtcNow) -CutoffUtc ([datetime]::UtcNow)
+        $namesOnlyResult.Status = 'INCOMPATIBLE_NAME'
+        $namesOnlyResult.IncompatibleFiles = @('b.txt', 'a.txt', 'c.txt' | ForEach-Object { [pscustomobject]@{ RelativePath = $_; Reason = 'задовге' } })
+        $namesOnlyHealth = Get-BRAVOBazaFastHealthResult -SyncResult $namesOnlyResult
+        $namesOnlyResult.Failed = 1
+        $namesAndFailureHealth = Get-BRAVOBazaFastHealthResult -SyncResult $namesOnlyResult
+        Test-BRAVOCondition `
+            -Condition (-not $namesOnlyHealth.Healthy -and $namesOnlyHealth.IncompatibleNamesOnly -ceq "a.txt`nb.txt`nc.txt" -and $null -eq $namesAndFailureHealth.PSObject.Properties['IncompatibleNamesOnly']) `
+            -Name 'BazaSync/IncompatibleNamesOnlyListIsSortedAndExclusive' `
+            -Failure 'повний відсортований перелік імен має бути лише тоді, коли інших проблем немає'
         $hr3DualResult.IncompatibleFiles = @([pscustomobject]@{ RelativePath = 'badname.txt'; Reason = 'задовге' })
         $hr3DualHealth = Get-BRAVOBazaFastHealthResult -SyncResult $hr3DualResult
         Test-BRAVOCondition -Condition (

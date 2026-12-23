@@ -20595,7 +20595,8 @@ function New-SlackAlertMessage {
 function Test-BRAVONotificationPayloadFits { param($Message) return ($Message -ne 'TOO-LONG') }
 function New-SlackSuccessMessage { param($Duration, $BazaAutoArchiveEvents, $IncludeBazaAutoArchiveDetails) if ($script:ProbeBazaTooLong -and @($BazaAutoArchiveEvents).Count -gt 0) { return 'TOO-LONG' }; return "self-test success$(Get-ProbeBazaSuffix $BazaAutoArchiveEvents)" }
 function Get-AlertFingerprint { param($Issues) return 'self-test-alert-fingerprint' }
-function Test-AlertSuppressed { param($Fingerprint) return [bool]$script:ProbeAlertSuppressed }
+function Get-AlertRepeatAfterHours { param($Issues) return 0 }
+function Test-AlertSuppressed { param($Fingerprint, $RepeatAfterHours) return [bool]$script:ProbeAlertSuppressed }
 function Save-AlertState { param($Fingerprint) Add-ProbeEvent 'ALERT-STATE-SAVE' }
 function Clear-AlertState { Add-ProbeEvent 'ALERT-STATE-CLEAR' }
 function Get-BRAVOHealthOperationalState { return [pscustomobject]@{ RecoveryPending = $false } }
@@ -29193,6 +29194,7 @@ function Get-BRAVOMaintenanceSummaryResult {
                         $hasDataToClean = $false
                         $cleanupCriticalBefore = [bool]$CriticalBeforeCleanup
                         $cleanupWarningsBefore = 0
+                        $cleanupErrorsBefore = 0
                         . ([scriptblock]::Create($CleanupStatusSource))
                         Add-BRAVOMaintenanceStepOutcome -Name 'Очистка старих даних/логів' -Status $cleanupOperationStatus
                         $cleanupStatusResult = [string]$cleanupOperationStatus
@@ -36211,6 +36213,7 @@ function Write-BRAVOLog {
         -Failure "фактичний FAIL реставрації має перекривати SKIPPED-показ; отримано:`n$maintenanceCompletedRestoreFailedText"
 
     # --- Стан КОЖНОГО етапу видно незалежно від помилок (2026-12-23) ---
+    $maintenanceRuntimeSourceForStages = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1'), [Text.Encoding]::UTF8)
     $stageLines = @(Format-BRAVOOperatorStageLines -Stages @(
         [ordered]@{ name = 'Перший'; status = 'OK'; details = $null },
         [pscustomobject]@{ Name = 'Другий'; Status = 'ERROR'; Details = "проблем: 2`r`nдруга" },
@@ -36233,6 +36236,80 @@ function Write-BRAVOLog {
         ) `
         -Name 'Notifications/StageLinesShowEveryStage' `
         -Failure "блок етапів має містити кожен етап зі станом, а невідомий стан не вважати успіхом; отримано: $($stageLines -join ' | ')"
+
+    # Секрет на межі вкорочення не має виходити назовні навіть частково.
+    $stageSecret = 'Zq7' + 'StageSelfTestSecretValue' + '91'
+    Register-BRAVOEgressSecretSource -Resolver { $stageSecret }.GetNewClosure()
+    try {
+        $stageSecretLine = @(Format-BRAVOOperatorStageLines -Stages @(@{ name = 'Передача'; status = 'ERROR'; details = (('п' * 105) + ' ' + $stageSecret + ' кінець') }))[1]
+    } finally {
+        Unregister-BRAVOEgressSecretSource
+    }
+    Test-BRAVOCondition `
+        -Condition ($stageSecretLine.StartsWith(':x: Передача — ппп') -and -not $stageSecretLine.Contains($stageSecret.Substring(0, 6))) `
+        -Name 'Notifications/StageDetailIsMaskedBeforeShortening' `
+        -Failure 'подробиця етапу має маскуватися до вкорочення, інакше частина секрету потрапляє в сповіщення'
+
+    $partlyLongLimited = Limit-BRAVONotificationPayload -Message ((@('Заголовок', ('r' * 1000), ('s' * 860), 'Кінець') -join "`n")) 3>$null
+    Test-BRAVOCondition `
+        -Condition ($partlyLongLimited.Length -le 1800 -and $partlyLongLimited.Length -ge 1780 -and $partlyLongLimited.Contains('Кінець')) `
+        -Name 'Notifications/LongLinesShortenedOnlyByExcess' `
+        -Failure "вкорочувати треба лише надлишок; отримано довжину $($partlyLongLimited.Length)"
+
+    # Кілька збійних етапів: другий теж має бути FAIL, чистий після них — OK.
+    $repeatedFailureModule = New-BRAVOSelfTestRuntimeModule -SourceText $maintenanceRuntimeSourceForStages -FunctionNames @('Get-BRAVOMaintenanceStepStatus')
+    $repeatedFailure = & $repeatedFailureModule {
+        Set-StrictMode -Version 2.0
+        $script:criticalErrorOccurred = $true; $script:BRAVOWarningCount = 0; $script:BRAVOErrorLogCount = 3
+        $second = Get-BRAVOMaintenanceStepStatus -CriticalBefore $true -WarningsBefore 0 -ErrorsBefore 2
+        $clean = Get-BRAVOMaintenanceStepStatus -CriticalBefore $true -WarningsBefore 0 -ErrorsBefore 3
+        $script:criticalErrorOccurred = $false
+        $nonCritical = Get-BRAVOMaintenanceStepStatus -CriticalBefore $false -WarningsBefore 0 -ErrorsBefore 2
+        "$second,$clean,$nonCritical"
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $repeatedFailure -ceq 'FAIL,OK,OK' -and
+            ([regex]::Matches($maintenanceRuntimeSourceForStages, '-WarningsBefore \$\w+ -ErrorsBefore \$\w+')).Count -eq 9 -and
+            ([regex]::Matches($maintenanceRuntimeSourceForStages, '-WarningsBefore \$')).Count -eq 9
+        ) `
+        -Name 'Maintenance/SecondFailedStageIsNotShownAsSuccess' `
+        -Failure "збійний етап після ранішої критичної помилки має бути FAIL, а чистий — OK; отримано: $repeatedFailure"
+
+    # Health: лише несумісні імена — раз на добу; з іншою проблемою — як налаштовано.
+    $namesHealthModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText ([IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1'), [Text.Encoding]::UTF8)) `
+        -FunctionNames @('Get-BRAVOHealthIssueField', 'Get-AlertFingerprint', 'Get-AlertRepeatAfterHours', 'Test-AlertSuppressed')
+    $namesHealthStatePath = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_HEALTH_NAMES_' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        $namesHealth = & $namesHealthModule {
+            param($StatePath)
+            Set-StrictMode -Version Latest
+            $ForceNotification = $false
+            $backupMonitoring = [pscustomobject]@{ RepeatAlertAfterHours = 0; AlertStatePath = $StatePath }
+            function Write-HealthLog { param($Message, $Level) }
+            function Read-BRAVOTextFile { param($Path) [IO.File]::ReadAllText($Path) }
+            function ConvertFrom-BRAVOJson { param([Parameter(ValueFromPipeline = $true)]$Text) process { $Text | ConvertFrom-Json } }
+            function New-NamesIssue { param([string]$Names, [string]$Reason = 'імена') [pscustomobject]@{ Kind = 'SFTPSynchronization'; Component = 'BAZA'; Reason = $Reason; IncompatibleNamesOnly = $Names } }
+            function Test-Repeat { param($Sent, $Current, $Hours)
+                [IO.File]::WriteAllText($StatePath, (@{ Fingerprint = (Get-AlertFingerprint -Issues $Sent); LastSentUtc = [datetime]::UtcNow.AddHours(-$Hours).ToString('o') } | ConvertTo-Json))
+                Test-AlertSuppressed -Fingerprint (Get-AlertFingerprint -Issues $Current) -RepeatAfterHours (Get-AlertRepeatAfterHours -Issues $Current)
+            }
+            $six = @(New-NamesIssue -Names 'a b c d e f'); $sixReordered = @(New-NamesIssue -Names 'a b c d e f' -Reason 'імена в іншому порядку')
+            $sixChanged = @(New-NamesIssue -Names 'a b c d e g')
+            $service = [pscustomobject]@{ Kind = 'Service'; Component = 'Служба'; Reason = 'не запущена'; IncompatibleNamesOnly = $null }
+            @(
+                (Test-Repeat $six $sixReordered 4), (Test-Repeat $six $sixChanged 4), (Test-Repeat $six $six 24),
+                (Test-Repeat ($six + $service) ($six + $service) 4), (Test-Repeat @($service) @($service) 4), (Test-Repeat $six $six -3)
+            ) -join ','
+        } $namesHealthStatePath
+    } finally {
+        if (Test-Path -LiteralPath $namesHealthStatePath) { Remove-Item -LiteralPath $namesHealthStatePath -Force }
+    }
+    Test-BRAVOCondition `
+        -Condition ($namesHealth -ceq 'True,False,False,False,False,False') `
+        -Name 'Health/IncompatibleNamesAlertRepeatsOncePerDay' `
+        -Failure "незмінний перелік імен — раз на добу; змінений, минула доба, інша проблема чи час із майбутнього — сповіщати; отримано: $namesHealth"
 
     $longLineMessage = (@('Заголовок', ':cloud: ХМАРА', ('x' * 3000), 'Рядок після довгого', ':memo: Журнал: C:\LOGS\a.log') -join "`n")
     $longLineLimited = Limit-BRAVONotificationPayload -Message $longLineMessage 3>$null
@@ -36344,7 +36421,7 @@ function Write-BRAVOLog {
         $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
         $script:sentNames = New-Object System.Collections.Generic.List[object]
         function Write-BRAVOLog { param($Component, $Message, $Level, [switch]$NoConsole) }
-        function Send-BAZAIncompatibleNameAlert { param($Issues, $ComponentName, $Stages, $RepeatStatePath) $script:sentNames.Add([pscustomobject]@{ Name = $ComponentName; Issues = @($Issues).Count; Stages = @($Stages).Count }) }
+        function Send-BAZAIncompatibleNameAlert { param($Issues, $ComponentName, $Stages, $RepeatStatePath, $DetectedUtc) $script:sentNames.Add([pscustomobject]@{ Name = $ComponentName; Issues = @($Issues).Count; Stages = @($Stages).Count }) }
         Write-BAZARemoteNameCompatibilityAudit -ComponentName 'BAZA_APP' -CompatibilityResult ([pscustomobject]@{ Success = $true; Error = $null; Issues = @(
             [pscustomobject]@{ IsDirectory = $false; CharacterCount = 1; Utf8ByteCount = 300; MaximumUtf8Bytes = 246; Path = 'x' }) })
         $before = $script:sentNames.Count
@@ -36377,10 +36454,11 @@ function Write-BRAVOLog {
             param($Root)
             Set-StrictMode -Version 2.0
             $stateRoot = $Root
+            $componentName = 'BAZA_APP'
             $NoSlack = $false; $ScriptBuildId = 'self-test'; $global:ScriptVersion = 'self-test'
             $script:notificationMode = 'discord'; $script:notificationProvider = 'discord'
             $script:notificationProviderDisplayName = 'Discord'; $script:notificationRequestTimeoutSeconds = 5
-            $script:logFile = 'self-test.log'; $script:incompatibleNamesAlertRepeatHours = 23
+            $script:logFile = 'self-test.log'; $script:incompatibleNamesAlertRepeatHours = 22
             $backupMonitoring = [pscustomobject]@{ InstitutionName = 'TEST'; InstitutionCode = '0'; NotificationRouting = @{}; NotificationCredentialTargets = @{} }
             $operationsReportingSettings = @{ Enabled = $true }; $credentialSettings = [pscustomobject]@{ Targets = @{} }
             $script:pendingIncompatibleNameAlerts = New-Object System.Collections.Generic.List[object]
@@ -36399,7 +36477,7 @@ function Write-BRAVOLog {
             function Invoke-Cycle {
                 param([string[]]$Paths = @())
                 $issues = @($Paths | ForEach-Object { [pscustomobject]@{ Path = $_; Name = $_; IsDirectory = $false; CharacterCount = 1; Utf8ByteCount = 300; MaximumUtf8Bytes = 246 } })
-                Write-BAZARemoteNameCompatibilityAudit -ComponentName 'BAZA_APP' -CompatibilityResult ([pscustomobject]@{ Success = $true; Error = $null; Issues = $issues })
+                Write-BAZARemoteNameCompatibilityAudit -ComponentName $componentName -CompatibilityResult ([pscustomobject]@{ Success = $true; Error = $null; Issues = $issues })
                 $before = $script:sent
                 Send-BRAVOPendingIncompatibleNameAlerts
                 return ($script:sent - $before)
@@ -36417,7 +36495,8 @@ function Write-BRAVOLog {
                 SameReordered = Invoke-Cycle -Paths 'b', 'a'
                 Changed = Invoke-Cycle -Paths 'a', 'b', 'c'
             }
-            Set-SentAge -Hours 22; $steps.Same22h = Invoke-Cycle -Paths 'a', 'b', 'c'
+            Set-SentAge -Hours 21; $steps.Same21h = Invoke-Cycle -Paths 'a', 'b', 'c'
+            $componentName = 'BAZA'; $steps.NightlyRunSameList = Invoke-Cycle -Paths 'a', 'b', 'c'; $componentName = 'BAZA_APP'
             Set-SentAge -Hours 23.9; $steps.NextDay = Invoke-Cycle -Paths 'a', 'b', 'c'
             Set-SentAge -Hours -5; $steps.FutureTime = Invoke-Cycle -Paths 'a', 'b', 'c'
             [IO.File]::WriteAllText($statePath, '{broken'); $steps.BrokenState = Invoke-Cycle -Paths 'a', 'b', 'c'
@@ -36429,7 +36508,7 @@ function Write-BRAVOLog {
         if (Test-Path -LiteralPath $repeatNamesRoot) { Remove-Item -LiteralPath $repeatNamesRoot -Recurse -Force }
     }
     Test-BRAVOCondition `
-        -Condition ($repeatNamesResult.Undelivered -eq 0 -and $repeatNamesResult.Steps -eq '1,0,1,0,1,1,1,0,1' -and $repeatNamesResult.Events -eq 9) `
+        -Condition ($repeatNamesResult.Undelivered -eq 0 -and $repeatNamesResult.Steps -eq '1,0,1,0,0,1,1,1,0,1' -and $repeatNamesResult.Events -eq 10) `
         -Name 'Archive/IncompatibleNamesAlertRepeatsOncePerDay' `
         -Failure "незмінний перелік несумісних імен має нагадуватися раз на добу, а змінений, недоставлений чи повернутий — одразу; подія Operations — щоциклу; отримано: $($repeatNamesResult | ConvertTo-Json -Compress)"
 

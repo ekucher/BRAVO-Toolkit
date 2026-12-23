@@ -6642,20 +6642,29 @@ function Write-BAZARemoteNameCompatibilityAudit {
 
     # Сповіщення йде після синхронізації (Send-BRAVOPendingIncompatibleNameAlerts):
     # тут стан етапів ще невідомий, і оператор не бачив, чи передано решту.
-    $script:pendingIncompatibleNameAlerts.Add([pscustomobject]@{ ComponentName = $ComponentName; Issues = $issues })
+    # DetectedUtc — час перевірки, а не надсилання: тривалість синхронізації
+    # щодоби різна і зсувала б добове нагадування.
+    $script:pendingIncompatibleNameAlerts.Add([pscustomobject]@{ ComponentName = $ComponentName; Issues = $issues; DetectedUtc = [datetime]::UtcNow })
 }
 
 $script:pendingIncompatibleNameAlerts = New-Object System.Collections.Generic.List[object]
-# Той самий перелік імен нагадується раз на добу. 23, а не 24 години: запуск
-# за розкладом на кілька секунд раніше за вчорашній інакше пропустив би добу.
-$script:incompatibleNamesAlertRepeatHours = 23
+# Той самий перелік імен нагадується раз на добу. 22, а не 24 години: нічний
+# прогін доходить до BAZA щодоби в трохи інший час і не має пропускати добу.
+$script:incompatibleNamesAlertRepeatHours = 22
 
 function Get-BRAVOIncompatibleNamesAlertStatePath {
     param([Parameter(Mandatory = $true)][string]$ComponentName)
 
     $alertStateRoot = [string](Get-Variable -Name stateRoot -ValueOnly -ErrorAction SilentlyContinue)
     if ([string]::IsNullOrWhiteSpace($alertStateRoot)) { return $null }
-    return (Join-Path $alertStateRoot "BRAVO_INCOMPATIBLE_NAMES_ALERT_$ComponentName.json")
+    # Нічний прогін називає компоненти 'BAZA'/'BAZA WWW', а -SyncBAZA —
+    # 'BAZA_APP'/'BAZA_WWW'; перелік той самий, тож і стан має бути один.
+    $componentKey = switch ($ComponentName) {
+        'BAZA' { 'BAZA_APP' }
+        'BAZA WWW' { 'BAZA_WWW' }
+        default { $ComponentName }
+    }
+    return (Join-Path $alertStateRoot "BRAVO_INCOMPATIBLE_NAMES_ALERT_$componentKey.json")
 }
 
 function Get-BRAVOIncompatibleNamesFingerprint {
@@ -6678,7 +6687,8 @@ function Test-BRAVOIncompatibleNamesAlertRepeated {
     # або час із майбутнього — надсилати.
     param(
         [AllowNull()][AllowEmptyString()][string]$StatePath,
-        [Parameter(Mandatory = $true)][string]$Fingerprint
+        [Parameter(Mandatory = $true)][string]$Fingerprint,
+        [Parameter(Mandatory = $true)][datetime]$DetectedUtc
     )
 
     if ([string]::IsNullOrWhiteSpace($StatePath) -or -not (Test-Path -LiteralPath $StatePath -PathType Leaf)) { return $false }
@@ -6689,7 +6699,7 @@ function Test-BRAVOIncompatibleNamesAlertRepeated {
             [System.Globalization.CultureInfo]::InvariantCulture,
             [System.Globalization.DateTimeStyles]::RoundtripKind
         ).ToUniversalTime()
-        $elapsedHours = ([datetime]::UtcNow - $lastSentUtc).TotalHours
+        $elapsedHours = ($DetectedUtc - $lastSentUtc).TotalHours
         return ([string]$state.Fingerprint -eq $Fingerprint -and
             $elapsedHours -ge 0 -and $elapsedHours -lt $script:incompatibleNamesAlertRepeatHours)
     } catch {
@@ -6701,11 +6711,12 @@ function Test-BRAVOIncompatibleNamesAlertRepeated {
 function Save-BRAVOIncompatibleNamesAlertState {
     param(
         [Parameter(Mandatory = $true)][string]$StatePath,
-        [Parameter(Mandatory = $true)][string]$Fingerprint
+        [Parameter(Mandatory = $true)][string]$Fingerprint,
+        [Parameter(Mandatory = $true)][datetime]$DetectedUtc
     )
 
     try {
-        $state = @{ Fingerprint = $Fingerprint; LastSentUtc = [datetime]::UtcNow.ToString('o') }
+        $state = @{ Fingerprint = $Fingerprint; LastSentUtc = $DetectedUtc.ToString('o') }
         Write-BRAVOStateFileAtomic -Path $StatePath -Text ($state | ConvertTo-Json)
     } catch {
         Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося зберегти стан сповіщення про несумісні імена ($StatePath): $($_.Exception.Message). Наступний цикл надішле його повторно." -Level "WARNING"
@@ -6739,7 +6750,8 @@ function Send-BRAVOPendingIncompatibleNameAlerts {
                 -Issues $pendingAlert.Issues `
                 -ComponentName $pendingAlert.ComponentName `
                 -Stages $script:BRAVOArchiveStepHistory.ToArray() `
-                -RepeatStatePath ([string](Get-BRAVOIncompatibleNamesAlertStatePath -ComponentName $pendingAlert.ComponentName))
+                -RepeatStatePath ([string](Get-BRAVOIncompatibleNamesAlertStatePath -ComponentName $pendingAlert.ComponentName)) `
+                -DetectedUtc $pendingAlert.DetectedUtc
         } catch {
             Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося підготувати сповіщення про несумісні імена $($pendingAlert.ComponentName): $($_.Exception.Message)" -Level "ERROR"
         }
@@ -6813,7 +6825,8 @@ function Send-BAZAIncompatibleNameAlert {
         [string]$ComponentName = "BAZA",
         [AllowEmptyCollection()][object[]]$Stages = @(),
         # Порожній шлях — без обмеження повторів.
-        [string]$RepeatStatePath = ''
+        [string]$RepeatStatePath = '',
+        [datetime]$DetectedUtc = [datetime]::UtcNow
     )
 
     # Гейт нотифікації нижче раніше завершував функцію через `return` ДО
@@ -6825,7 +6838,7 @@ function Send-BAZAIncompatibleNameAlert {
     $notificationWebhookUrl = $null
     if ($NoSlack -or $script:notificationMode -eq "none") {
         Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про несумісні імена $ComponentName вимкнено параметрами запуску або конфігурацією" -Level "INFO"
-    } elseif ($RepeatStatePath -and (Test-BRAVOIncompatibleNamesAlertRepeated -StatePath $RepeatStatePath -Fingerprint (Get-BRAVOIncompatibleNamesFingerprint -Issues $Issues))) {
+    } elseif ($RepeatStatePath -and (Test-BRAVOIncompatibleNamesAlertRepeated -StatePath $RepeatStatePath -Fingerprint (Get-BRAVOIncompatibleNamesFingerprint -Issues $Issues) -DetectedUtc $DetectedUtc)) {
         Write-BRAVOLog -Component 'SFTP' -Message "Перелік несумісних імен $ComponentName не змінився ($($Issues.Count)); повторне сповіщення надсилається раз на добу" -Level "INFO"
     } else {
         $notificationRoute = Resolve-BRAVONotificationRoute `
@@ -6913,7 +6926,7 @@ function Send-BAZAIncompatibleNameAlert {
         $resultLines = @(
             "Причина:",
             "Імена перевищують допустиму довжину для передачі через SFTP: $fileCountText.",
-            "Проблемні файли пропущено; інші файли синхронізуються штатно.",
+            "Проблемні файли пропущено; результат для решти — у стані етапів.",
             "",
             "Ліміт: $($Issues[0].MaximumUtf8Bytes) UTF-8 байт",
             "Проблемних файлів: $($Issues.Count)"
@@ -6947,7 +6960,7 @@ function Send-BAZAIncompatibleNameAlert {
                 }
                 Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про $($Issues.Count) несумісних імен $ComponentName відправлено у $($script:notificationProviderDisplayName)$chunkText" -Level "SUCCESS"
                 if ($RepeatStatePath) {
-                    Save-BRAVOIncompatibleNamesAlertState -StatePath $RepeatStatePath -Fingerprint (Get-BRAVOIncompatibleNamesFingerprint -Issues $Issues)
+                    Save-BRAVOIncompatibleNamesAlertState -StatePath $RepeatStatePath -Fingerprint (Get-BRAVOIncompatibleNamesFingerprint -Issues $Issues) -DetectedUtc $DetectedUtc
                 }
             } catch {
                 Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося відправити сповіщення про несумісні імена $ComponentName у $($script:notificationProviderDisplayName): $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -Level "ERROR"

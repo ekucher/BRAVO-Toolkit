@@ -2430,6 +2430,8 @@ function Get-BRAVOBazaFastHealthResult {
         }
     }
     if (@($SyncResult.IncompatibleFiles).Count -gt 0) {
+        $sortedIncompatiblePaths = [string[]]@($SyncResult.IncompatibleFiles | ForEach-Object { [string]$_.RelativePath })
+        [Array]::Sort($sortedIncompatiblePaths, [StringComparer]::Ordinal)
         $incompatibleNames = ($SyncResult.IncompatibleFiles | Select-Object -First 5 | ForEach-Object { "$($_.RelativePath) ($($_.Reason))" }) -join '; '
         return [pscustomobject]@{
             Level = 'CRITICAL'; Healthy = $false
@@ -2438,6 +2440,10 @@ function Get-BRAVOBazaFastHealthResult {
                 "(потребує ручного скорочення локального імені): $incompatibleNames"
             )
             Info = @(@($mutationSummary, $auditDriftSummary, $conflictSummary) | Where-Object { $null -ne $_ })
+            # Лише в цій гілці: єдина проблема — імена. Повний відсортований
+            # перелік (не перші п'ять) потрібен Health, щоб нагадувати про
+            # незмінний раз на добу.
+            IncompatibleNamesOnly = $sortedIncompatiblePaths -join "`n"
         }
     }
 

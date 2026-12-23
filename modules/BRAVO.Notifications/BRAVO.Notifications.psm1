@@ -288,6 +288,7 @@ function Format-BRAVOOperatorStageLines {
     )
 
     $lines = New-Object System.Collections.Generic.List[string]
+    $egressSecretSet = $null
     foreach ($stage in @($Stages)) {
         if ($null -eq $stage) { continue }
         $values = @{ name = ''; status = ''; details = '' }
@@ -305,6 +306,12 @@ function Format-BRAVOOperatorStageLines {
             { $_ -in @('FAIL', 'ERROR', 'CRITICAL') } { ':x:' }
             { $_ -in @('SKIPPED', 'NOT_RUN') } { ':fast_forward:' }
             default { ':warning:' }
+        }
+        # Маскування — ДО зміни пробілів і вкорочення (F4/#481): уламок секрету
+        # на межі обрізання маскувальник транспорту вже не впізнав би.
+        if (-not [string]::IsNullOrWhiteSpace($values.details)) {
+            if ($null -eq $egressSecretSet) { $egressSecretSet = Resolve-BRAVOEgressSecretSet }
+            $values.details = [string](Protect-BRAVOEgressText -Text $values.details -SecretSet $egressSecretSet -Channel 'notification/stage').Text
         }
         $detail = ($values.details -replace '\s+', ' ').Trim()
         if ($detail.Length -eq 0) {
@@ -784,12 +791,26 @@ function Limit-BRAVONotificationPayload {
     if (@($allLines).Count -gt 1) {
         $allLines = @($allLines | Where-Object {
             @($logPathLine).Count -eq 0 -or [string]$_ -cne [string]$logPathLine[0]
-        } | ForEach-Object {
-            Limit-BRAVONotificationLine -Line ([string]$_) -MaximumLength $script:BRAVONotificationMaximumLineLength
         })
     }
 
     $budget = $MaximumLength - $tailText.Length - 1
+    # Вкорочується лише надлишок, починаючи з найдовшого рядка: причина на
+    # початку не має зникати, коли місце ще є.
+    if (@($allLines).Count -gt 1) {
+        $excessLength = ($allLines -join "`n").Length - $budget
+        while ($excessLength -gt 0) {
+            $longestIndex = 0
+            for ($lineIndex = 1; $lineIndex -lt $allLines.Count; $lineIndex++) {
+                if (([string]$allLines[$lineIndex]).Length -gt ([string]$allLines[$longestIndex]).Length) { $longestIndex = $lineIndex }
+            }
+            $longestLength = ([string]$allLines[$longestIndex]).Length
+            if ($longestLength -le $script:BRAVONotificationMaximumLineLength) { break }
+            $allLines[$longestIndex] = Limit-BRAVONotificationLine -Line ([string]$allLines[$longestIndex]) `
+                -MaximumLength ([Math]::Max($script:BRAVONotificationMaximumLineLength, $longestLength - $excessLength))
+            $excessLength -= $longestLength - ([string]$allLines[$longestIndex]).Length
+        }
+    }
     $keptLines = New-Object System.Collections.Generic.List[string]
     $usedLength = 0
     foreach ($line in $allLines) {
