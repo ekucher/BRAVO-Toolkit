@@ -334,6 +334,15 @@ try {
     # BRAVO_CONFIG_LOADER.ps1.
     Import-BravoConfiguration -ConfigRoot $configRoot -ConfigPath $resolvedConfigPath -RuntimeRoot $runtimeRoot -ConfigPathWasExplicit:$configPathWasExplicit -DisallowLegacyPrimaryAutoDetect
 
+    # Назва установи — з Credential Manager, як в Archive/Health. Вона лише для
+    # заголовка й сповіщення, тому збій читання перевірку не зупиняє. stderr:
+    # з -AsJson stdout мусить лишатися чистим JSON.
+    try {
+        [void](Import-BRAVOInstitutionSettings -CredentialSettings $credentialSettings -BravoSettings $bravoSettings)
+    } catch {
+        [Console]::Error.WriteLine("УВАГА: назву установи не прочитано з Credential Manager, у сповіщенні — значення з конфігурації: $($_.Exception.Message)")
+    }
+
     # Поріг із конфігурації ($restoreVerifySettings, нормалізований
     # loader-ом і для legacy-конфігів) — але явний параметр командного
     # рядка завжди має пріоритет.

@@ -250,7 +250,7 @@ function Complete-BRAVOMaintenanceFailedServiceRecovery {
             -LogPath $LOG_FILE
         Write-Log -Message "$(@($cyclicContent.Details)[0]) (#314)" -Level "WARNING"
         $routingTable = $null
-        if ($null -ne $bravoSettings -and $null -ne $bravoSettings.PSObject.Properties['NotificationRouting']) { $routingTable = $bravoSettings.NotificationRouting }
+        if ($bravoSettings -is [System.Collections.IDictionary] -and $bravoSettings['NotificationRouting'] -is [hashtable]) { $routingTable = $bravoSettings['NotificationRouting'] }
         $cyclicDelivery = Send-BRAVOServiceRecoveryNotification -Content $cyclicContent `
             -NotificationMode ([string]$script:SlackMode) `
             -RoutingTable $routingTable `

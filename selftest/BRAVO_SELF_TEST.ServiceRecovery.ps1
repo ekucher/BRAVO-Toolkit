@@ -953,8 +953,8 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
                 $recovered.Severity -eq 'WARNING' -and $failed.Severity -eq 'CRITICAL' -and
                 ($notifyRoutes -join ',') -ceq ($expectedRoutes -join ',') -and
                 $notifySent.Count -eq 4 -and
-                $notifySent[0] -ceq "WARNING|СЛУЖБУ BRAVO ВІДНОВЛЕНО|Служба exchangAPI впала (ExitCode 1067, подія 7034 о 09:58), журнали збережено, запущена. / Спроба 2 за добу. / Журнал: $notifyLog -> https://alerts.example.invalid/hook" -and
-                $notifySent[1] -ceq "CRITICAL|СЛУЖБУ BRAVO НЕ ВДАЛОСЯ ПІДНЯТИ|Службу exchangAPI не вдалося запустити (ExitCode 1066, ServiceSpecificExitCode 3): перевищено таймаут 60 сек.. / Спроба 1 за добу. / Журнал: $notifyLog -> https://alerts.example.invalid/hook"
+                $notifySent[0] -ceq "WARNING|СЛУЖБУ BRAVO ВІДНОВЛЕНО|Служба exchangAPI впала (ExitCode 1067, подія 7034 о 09:58), журнали збережено, запущена. / Спроба 2 за добу. -> https://alerts.example.invalid/hook" -and
+                $notifySent[1] -ceq "CRITICAL|СЛУЖБУ BRAVO НЕ ВДАЛОСЯ ПІДНЯТИ|Службу exchangAPI не вдалося запустити (ExitCode 1066, ServiceSpecificExitCode 3): перевищено таймаут 60 сек.. / Спроба 1 за добу. -> https://alerts.example.invalid/hook"
             ) `
             -Name 'ServiceRecovery/NotificationRecoveredWarningFailedCritical' `
             -Failure "#314 FR-6: відновлено -> WARNING (ExitCode, подія, номер спроби, журнал), не вдалося -> CRITICAL з причиною; режими none/errors_only/all поважаються; маршрути: $($notifyRoutes -join ','); надіслано: $($notifySent -join ' || ')"

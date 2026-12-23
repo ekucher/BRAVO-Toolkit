@@ -3062,7 +3062,12 @@ function New-MaintenanceNotificationMessage {
         # нижче пропускається. Якщо не передано — поведінка ідентична
         # попередній (backward compatibility для наявних викликів).
         [ValidateSet("SUCCESS", "WARNING", "ERROR", "CRITICAL")]
-        [string]$Severity
+        [string]$Severity,
+
+        # Готові заголовок і дія (сповіщення про служби, #314). Не передано —
+        # два фіксовані заголовки й типова дія, як раніше.
+        [string]$Operation,
+        [string]$ActionText
     )
 
     $hostInformation = Get-HostInformation
@@ -3084,13 +3089,17 @@ function New-MaintenanceNotificationMessage {
     } else {
         "CRITICAL"
     }
-    $operation = if ($severity -eq "SUCCESS") {
+    $operation = if (-not [string]::IsNullOrWhiteSpace($Operation)) {
+        $Operation
+    } elseif ($severity -eq "SUCCESS") {
         "BRAVO MAINTENANCE — УСПІШНО"
     } else {
         "BRAVO MAINTENANCE — ПОТРІБНА ДІЯ"
     }
     $detailsTextForAction = (@($Details) -join "`n")
-    $actionText = if ($severity -eq "SUCCESS") {
+    $actionText = if (-not [string]::IsNullOrWhiteSpace($ActionText)) {
+        $ActionText
+    } elseif ($severity -eq "SUCCESS") {
         "Дій не потрібно"
     } elseif ($Title -match "місц|диск|space" -or $detailsTextForAction -match "Недостатньо вільного місця|залишилось .* потрібно мінімум") {
         "звільнити місце на проблемному диску або перевірити доступність дисків."
