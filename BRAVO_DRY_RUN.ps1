@@ -1746,7 +1746,9 @@ try {
                     } else {
                         [string]$bazaStateRead.State.LastFullAuditUtc
                     }
-                    $nextAuditText = if (-not $bazaSettingsEffective.FullAuditEnabled) {
+                    $nextAuditText = if (Test-BRAVOBazaAuditRulesOutdated -State $bazaStateRead.State) {
+                        "при наступному циклі (одноразово: оновлено правила звірки)"
+                    } elseif (-not $bazaSettingsEffective.FullAuditEnabled) {
                         "вимкнено"
                     } elseif ([string]::IsNullOrWhiteSpace([string]$bazaStateRead.State.LastFullAuditUtc)) {
                         "при наступному циклі (ще не було жодного Full Audit)"

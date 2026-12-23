@@ -1170,6 +1170,18 @@ manifest, SHA512 sidecar, фактичний хеш архіву, `7za t` і в�
 (`-Source SFTP`): архіви завантажуються у staging і проходять ту саму
 повну верифікацію. Окремий компонент — `-Component MODEL|BLOG|BRAVOEXCH`.
 
+Якщо `BackupRoot` лежить у каталозі комплекту (типове розгортання), для
+`-Source SFTP` обов'язково вкажіть `-StagingPath` — новий каталог поза
+комплектом і поза робочими даними, на диску з вільним місцем під архіви.
+Без нього запуск завершується кодом `30` («staging-шлях перетинається з
+захищеним розташуванням»):
+
+```powershell
+.\BRAVO_DATA_RESTORE.ps1 -GenerationId "20260808_154300" -Source SFTP `
+    -Mode OutOfPlace -TargetPath "D:\RESTORE\20260808" `
+    -StagingPath "D:\RESTORE_STAGING" -ConfigPath ".\BRAVO.config"
+```
+
 Інваріанти, на які можна покладатися:
 
 - жоден файл ніколи не розпаковується поверх наявних даних — ціль завжди
