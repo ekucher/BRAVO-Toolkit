@@ -8166,6 +8166,12 @@ function Invoke-ManualBAZASFTPSynchronization {
         }
         if ($null -ne $canonicalOutcome.SyncResult) {
             Send-BAZAAutoArchiveAlert -SyncResult $canonicalOutcome.SyncResult -ComponentName $syncTarget.Name
+            # Збій періодичного Full Audit не змінює статус циклу (наступний
+            # повторить аудит), але не може зникнути: Health тут не працює.
+            if ([bool]$canonicalOutcome.SyncResult.FullAuditAttempted -and
+                -not [bool]$canonicalOutcome.SyncResult.FullAuditSucceeded) {
+                Write-BRAVOLog -Component 'SFTP' -Message "$($syncTarget.Name): Full Audit не виконано: $($canonicalOutcome.SyncResult.FullAuditError)" -Level "WARNING"
+            }
         }
     }
 

@@ -3320,6 +3320,19 @@
             ) -Name 'BazaSync/SyncBazaBootstrapsMissingStateWithoutReupload' `
               -Failure "-SyncBAZA без стану має виконати bootstrap і передати лише відсутній файл; PutFiles=$(@($sbSession14.State.PutFilesCalledFor) -join ',') Status=$($sbRun14.Result.Results.SyncOutcomes['BAZA_APP'].Status)"
 
+            # 18. Збій періодичного Full Audit: код не змінюється, але є WARNING
+            $sbStateObject18 = (Read-BRAVOBazaState -Path $sbStatePath13).State
+            $sbStateObject18.LastFullAuditUtc = (Get-Date).ToUniversalTime().AddDays(-30).ToString('o')
+            Save-BRAVOBazaState -Path $sbStatePath13 -State $sbStateObject18
+            $sbAuditFailure = { param($Snapshot) throw 'simulated audit failure' }
+            $sbRun18 = & $sbRun $sbModule $sbCase13.Local $sbCase13.State $sbSession13 'IncrementalAppendOnly' 0 $sbAuditFailure
+            Test-BRAVOCondition -Condition (
+                $sbRun18.Result.Success -eq $true -and
+                @($sbRun18.Messages | Where-Object { $_ -like 'WARNING|*Full Audit*simulated audit failure*' }).Count -eq 1 -and
+                @($sbRun13.Messages | Where-Object { $_ -like '*Full Audit не виконано*' }).Count -eq 0
+            ) -Name 'BazaSync/SyncBazaPeriodicAuditFailureIsLogged' `
+              -Failure "збій періодичного Full Audit у -SyncBAZA не має зникати мовчки; Messages=$($sbRun18.Messages -join ' / ')"
+
             # 20. Стан не записався після авто-архівування: INCOMPLETE з
             #     причиною двигуна в КОЖНОМУ циклі, а не «нові передасть
             #     наступний цикл»; після усунення причини файл передається.
