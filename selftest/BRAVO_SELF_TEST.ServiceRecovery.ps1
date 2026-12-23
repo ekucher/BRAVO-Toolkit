@@ -110,6 +110,8 @@ function Start-Service {
     Add-ProbeEvent "START $Name"
     $script:ProbeServices[$Name] = 'Running'
 }
+# Стан задачі BRAVO_SERVICE_RECOVERY: типово її немає (маркер лишається Health).
+function Get-BRAVOScheduledTaskState { param($TaskPath, $TaskName) return [pscustomobject]@{ Exists = ($script:ProbeRecoveryTaskState -ne 'NotFound'); State = $script:ProbeRecoveryTaskState } }
 # #314 FR-5: state-файл обліку спроб — у каталозі сценарію (BRAVO.System у
 # пробі не імпортовано: шлях, захист каталогу й атомарний запис — стаби).
 function Get-BRAVOServiceRecoveryStatePath { return $script:ProbeRecoveryStatePath }
@@ -157,6 +159,8 @@ $BRAVOWEB_APP_LOG_FILTER = '*.log'
 $script:ProbeConditionStartModes = @{ 'BRAVO' = 'Automatic'; 'exchangAPI' = 'Automatic'; 'BravoWeb' = 'Manual' }
 $script:ProbeExitCodes = @{}
 $script:ProbeStartFailures = @()
+$script:ProbeRecoveryTaskState = 'NotFound'
+$schedulerSettings = @{ TaskPath = '\BRAVO\'; ServiceRecovery = @{ Enabled = $true; TaskName = 'BRAVO_SERVICE_RECOVERY' } }
 $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'BRAVO_SERVICE_RECOVERY_STATE.json'
 '@
 
@@ -260,6 +264,12 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
                 '$script:ProbeServices = @{ ''BRAVO'' = ''Running''; ''exchangAPI'' = ''Stopped''; ''BravoWeb'' = ''Running'' }',
                 '$script:ProbeExitCodes = @{ ''exchangAPI'' = 1067 }',
                 '$script:ProbeStartFailures = @(''exchangAPI'')'
+            )
+            'SRStartFailsTaskReady' = @(
+                '$script:ProbeServices = @{ ''BRAVO'' = ''Running''; ''exchangAPI'' = ''Stopped''; ''BravoWeb'' = ''Running'' }',
+                '$script:ProbeExitCodes = @{ ''exchangAPI'' = 1067 }',
+                '$script:ProbeStartFailures = @(''exchangAPI'')',
+                '$script:ProbeRecoveryTaskState = ''Ready'''
             )
             # #314 FR-5/FR-6: дві спроби за добу вже є, остання — хвилину тому
             # (пауза 15 хв не минула): нічний прогін паузу ігнорує, запускає
@@ -628,6 +638,23 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
             'LOG-WARNING Ownership-маркер зупинки служб збережено: не всі служби запустились — Health-watchdog повторить спробу автоматично'
             'STEP 7/8 Відновлення стану служб FAIL'
         ) 'ServiceRecovery/NightlyFailedServiceStartFailureIsCritical' '#314 FR-2: впала служба, що не стартує, — ERROR і критичне сповіщення, маркер лишається, код 60'
+        & $serviceRecoveryCheck 'SRStartFailsTaskReady' 60 @(
+            (& $srFailedAtStart 'exchangAPI' '1067')
+            $srStopHeader; 'MARKER-WRITE BRAVO,exchangAPI,BravoWeb'
+            $srStopWeb; 'LOG-INFO Служба exchangAPI вже зупинена'; $srStopBravoHead; $srStopBravoTail
+            'STEP 3/8 Зупинка служб OK'
+            $srRestoreSkipped
+            $srTraceLogs; $srExchangeLogs; $srWebLogs
+            'STEP 6/8 Обробка trace і логів OK'
+            $srStartHeader; $srStartBravo; $srTraceAfterStart
+            'LOG-INFO Запуск служби exchangAPI...'; 'START-FAIL exchangAPI'
+            'LOG-ERROR ПОМИЛКА: Помилка при запуску служби exchangAPI: перевищено таймаут 1 сек.'
+            $srStartWeb
+            'LOG-WARNING Не всі служби запустились — повторні спроби робитиме задача BRAVO_SERVICE_RECOVERY'
+            'RECOVERY-STATE-WRITE'
+            'MARKER-CLEAR'
+            'STEP 7/8 Відновлення стану служб FAIL'
+        ) 'ServiceRecovery/NightlyStartFailureLeavesRetryToRecoveryTask' '#314: задача відновлення готова — маркер знімається, службу далі запускає вона, а не Health до 4 год'
 
         # Стан обліку після прогону (state-файл каталогу сценарію).
         $serviceRecoveryStateAfter = {

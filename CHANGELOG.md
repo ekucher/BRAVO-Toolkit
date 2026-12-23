@@ -2,6 +2,9 @@
 
 ## Не випущено (developer)
 
+- **Fix: Maintenance: службу, яка не запустилася після нічного обслуговування, далі піднімає задача відновлення (#314).**
+  Раніше ownership-маркер затуляв її, і наступну спробу робив лише Health — до 4 год простою. Маркер аварійно
+  перерваного прогону, як і раніше, опрацьовує Health. Self-test: `ServiceRecovery/NightlyStartFailureLeavesRetryToRecoveryTask`.
 - **Fix: Maintenance: журнал відновлення служб показує код завершення служби (#314).** `ExitCode` був порожній або
   «невідомий»: модуль `BRAVO.System` не бачив функції читання WMI. На запуск служб це не впливало. Self-test:
   `ServiceRecovery/SystemModuleReadsServiceExitCodeByItself`.

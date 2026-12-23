@@ -189,6 +189,24 @@ function Revoke-BRAVOMaintenanceFailedServiceRestartIntent {
     return @()
 }
 
+function Test-BRAVOMaintenanceServiceRecoveryTaskReady {
+    # Чи підніме службу задача BRAVO_SERVICE_RECOVERY (кожні 15 хв): вузол
+    # увімкнено, задача існує й не вимкнена. Стан не прочитано — $false:
+    # викликач лишає ownership-маркер для Health-watchdog.
+    param([AllowNull()][object]$SchedulerSettings)
+
+    if ($SchedulerSettings -isnot [System.Collections.IDictionary] -or
+        $SchedulerSettings['ServiceRecovery'] -isnot [System.Collections.IDictionary]) { return $false }
+    $recoverySettings = $SchedulerSettings['ServiceRecovery']
+    if (-not [bool]$recoverySettings['Enabled'] -or [string]::IsNullOrWhiteSpace([string]$recoverySettings['TaskName'])) { return $false }
+    try {
+        $taskState = Get-BRAVOScheduledTaskState -TaskPath ([string]$SchedulerSettings['TaskPath']) -TaskName ([string]$recoverySettings['TaskName'])
+        return ([bool]$taskState.Exists -and @('Ready', 'Running', 'Queued') -contains [string]$taskState.State)
+    } catch {
+        return $false
+    }
+}
+
 function Complete-BRAVOMaintenanceFailedServiceRecovery {
     # #314 FR-2/FR-5/FR-6, нічний прогін — після запуску служб: для кожної
     # впалої служби, яку справді запускали ($Outcome.Attempted), — рядок
