@@ -1709,6 +1709,25 @@ function Get-BRAVOServiceRecoveryManagedServiceNames {
     return $names
 }
 
+function Get-BRAVOBootRestoreServiceNames {
+    # Служби, чий тип запуску інсталятор узгоджує з Restore.BootRestoreMode.
+    # HoldServices: також BRAVO Web. Вона залежить від BRAVO, і без затримки
+    # Windows підіймає разом із нею й BRAVO — до того, як Recovery виконає
+    # пропущену реставрацію.
+    # None: BRAVO Web не чіпаємо — затримку їй міг свідомо задати адміністратор.
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][object]$ServicesSettings,
+        [AllowNull()][object]$DiscoveryResult,
+        [Parameter(Mandatory = $true)][bool]$HoldServices
+    )
+
+    return @(Get-BRAVOServiceRecoveryManagedServiceNames `
+        -ServicesSettings $ServicesSettings `
+        -DiscoveryResult $(if ($HoldServices) { $DiscoveryResult }))
+}
+
 function Get-BRAVOServiceRecoveryStopEventFilter {
     # Відображувані імена керованих служб для фільтра події 7036 («служба
     # перейшла в стан ...») event-тригера BRAVO_SERVICE_RECOVERY (#314):
