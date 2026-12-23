@@ -2,6 +2,11 @@
 
 ## Не випущено (developer)
 
+- **Fix: Maintenance: Recovery не перезапускає служби, коли реставрацію цього тижня вже виконано примусово.**
+  Такий слот вважався пропущеним: `-RunMissedRestoreOnly` (зокрема `BRAVO_RESTORE_RECOVERY` після старту сервера з
+  `HoldServices`) зупиняв і запускав служби, хоча реставрації не робив, а recovery guard повідомляв про «не виконану»
+  реставрацію. Self-test: `Maintenance/RecoverySkipsServiceCycleWhenWeeklyQuotaConsumed`,
+  `ServiceRecovery/RecoveryGuardDoesNotReportQuotaCoveredRestore`.
 - **Fix: Maintenance: status-файл показує і невиконане обслуговування (#598, #478).** Зайнятий lock, зміна типів служб
   під час очікування й Recovery за працюючих служб пишуть `WARNINGS` (код 20), заблокована автоматична реставрація —
   `WARNINGS` (код 10); раніше лишалося старе «OK». Такий запис не затирає `ERROR` і новіший результат іншого прогону.

@@ -9748,13 +9748,17 @@ Write-Log -Message "Час: $($currentDate.ToString('HH:mm:ss'))" -NoTimestamp
 # #438 (P2-1): заблокована лімітом реставрація не "дійсна зараз" — інакше
 # boot-прогін HoldServices щоранку зупиняв/запускав служби заради
 # реставрації, яка не виконається. -ForceRestore ліміт не обмежує.
-$missedRestoreActionableNow = $missedRestoreDue -and (-not $automaticRestoreRetryBlocked -or $ForceRestore) -and ($restoreWindowOpen -or $bootRestoreIgnoresWindow)
+# Те саме з тижневою квотою: слот, покритий примусовою реставрацією, не
+# виконується, тож зупиняти заради нього служби не можна.
+$missedRestoreActionableNow = $missedRestoreDue -and (-not $automaticRestoreRetryBlocked -or $ForceRestore) -and ($restoreWindowOpen -or $bootRestoreIgnoresWindow) -and (-not $weeklyRestoreQuotaConsumed -or $ForceRestore)
 if ($RunMissedRestoreOnly -and -not $missedDailyWork -and -not $missedRestoreActionableNow) {
     if ($restoreSkippedByRetryBlock) {
         # #438 (P2-4): заблокована ніч НЕ мовчазна — WARNING у журналі й
         # критичний алерт тим самим хелпером, що й ніч ескалації.
         Write-Log -Message "Recovery: $restoreRetryBlockedMessage" -Level 'WARNING'
         Send-SlackAlert -Message $restoreRetryBlockedMessage -IsCritical
+    } elseif ($missedRestoreDue -and $weeklyRestoreQuotaConsumed) {
+        Write-Log -Message "Recovery: реставрацію цього тижня вже виконано примусово; завершення без дій" -Level 'INFO'
     } elseif ($missedRestoreDue) {
         Write-Log -Message "Recovery: пропущена реставрація поза вікном $RestoreWindowStart-$RestoreWindowEnd; вона виконається у вікні (плановим Maintenance) або запустіть -ForceRestore свідомо" -Level 'INFO'
     } else {
@@ -10223,6 +10227,9 @@ $postLockRestoreSnapshot = Get-BRAVOMaintenanceRestoreDecisionSnapshot `
     -Limit $RestoreRollbackRetryLimit
 # Повторна перевірка лише ВЕТУЄ (strict): pre=false/post=true не вмикає реставрацію.
 $missedRestoreDue = $missedRestoreDue -and [bool]$postLockRestoreSnapshot.MissedRestoreDue
+# Слот, покритий примусовою реставрацією цього тижня, не «пропущений»: recovery
+# guard нижче не має писати 'Pending' і повідомляти про невиконану реставрацію.
+if ([bool]$postLockRestoreSnapshot.WeeklyQuotaConsumed -and -not $ForceRestore) { $missedRestoreDue = $false }
 $restoreVeto = Get-BRAVOMaintenanceRestoreSnapshotVeto `
     -Before $preLockRestoreSnapshot -After $postLockRestoreSnapshot -ForceRestore ([bool]$ForceRestore)
 if ($restoreVeto.Veto) {
