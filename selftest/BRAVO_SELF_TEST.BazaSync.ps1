@@ -2900,6 +2900,7 @@
             $sbDefinitionScript = [scriptblock]::Create(@'
                 $script:LegacyMirrorCalls = 0
                 $script:EngineSessionCalls = 0
+                $script:ForceSkippedConcurrent = $false
                 $script:EngineSession = $null
                 $script:AuditProvider = $null
                 $script:Messages = New-Object System.Collections.Generic.List[string]
@@ -3013,7 +3014,9 @@
                     $script:Messages.Clear()
                     $script:Notifications.Clear()
                 } $Local $Session $provider
-                $result = & $Module { Invoke-ManualBAZASFTPSynchronization }
+                # Робочий запуск успадковує StrictMode 2.0. Без нього тут не було видно,
+                # що порожній список виключень валить синхронізацію (код 90).
+                $result = & $Module { Set-StrictMode -Version 2.0; Invoke-ManualBAZASFTPSynchronization }
                 $calls = & $Module { [pscustomobject]@{ Legacy = $script:LegacyMirrorCalls; Engine = $script:EngineSessionCalls; Messages = $script:Messages.ToArray(); Notifications = $script:Notifications.ToArray() } }
                 return [pscustomobject]@{ Result = $result; LegacyCalls = $calls.Legacy; EngineCalls = $calls.Engine; Messages = @($calls.Messages); Notifications = @($calls.Notifications) }
             }
