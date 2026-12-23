@@ -54,6 +54,7 @@ function Invoke-MaintenanceSpaceCheck {
         $script:SlackMode = 'none'
         $script:criticalErrorOccurred = $false
         $script:BRAVOWarningCount = 0
+        $script:BRAVOErrorLogCount = 0
         $MIN_FREE_SPACE = $MinFreeSpace
         $result = Invoke-BRAVOMaintenanceDiskSpaceCheck -ROOT_LIMS $RootLims -ExcludedDrives $ExcludedDrives -Drives $Drives
         [pscustomobject]@{
@@ -243,6 +244,7 @@ Remove-Item -LiteralPath $maintenanceDiskSpaceLogTempFile -Force -ErrorAction Si
     $m175Reset = {
         & $m175Module {
             $script:BRAVOWarningCount = 0
+            $script:BRAVOErrorLogCount = 0
             $script:criticalErrorOccurred = $false
             $script:restoreArchiveFailed = $false
             $script:restoreIntegrityFailed = $false

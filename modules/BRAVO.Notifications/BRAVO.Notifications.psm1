@@ -273,6 +273,77 @@ function Format-BRAVOOperatorStatusLine {
     return $line
 }
 
+# Блок «Стан етапів» операторського сповіщення: КОЖЕН етап прогону зі своїм
+# фактичним станом, незалежно від того, чи є помилки в інших. Приймає журнал
+# етапів будь-якого runtime (Health, Archive, Maintenance, DataRestore):
+# hashtable або об'єкт із полями name/status/details. NOT_RUN — черга до
+# етапу не дійшла. Невідомий стан показується як попередження, а не успіх.
+# Подробиці вкорочуються: блок не має витісняти опис самої проблеми.
+function Format-BRAVOOperatorStageLines {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$Stages = @(),
+        [string]$Title = 'Стан етапів:',
+        [ValidateRange(20, 500)][int]$MaximumDetailLength = 120
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $egressSecretSet = $null
+    foreach ($stage in @($Stages)) {
+        if ($null -eq $stage) { continue }
+        $values = @{ name = ''; status = ''; details = '' }
+        foreach ($field in @('name', 'status', 'details')) {
+            if ($stage -is [System.Collections.IDictionary]) {
+                if ($stage.Contains($field)) { $values[$field] = [string]$stage[$field] }
+            } elseif ($null -ne $stage.PSObject.Properties[$field]) {
+                $values[$field] = [string]$stage.PSObject.Properties[$field].Value
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($values.name)) { continue }
+
+        $icon = switch ($values.status) {
+            { $_ -in @('OK', 'SUCCESS') } { ':white_check_mark:' }
+            { $_ -in @('FAIL', 'ERROR', 'CRITICAL') } { ':x:' }
+            { $_ -in @('SKIPPED', 'NOT_RUN') } { ':fast_forward:' }
+            default { ':warning:' }
+        }
+        # Маскування — ДО зміни пробілів і вкорочення (F4/#481): уламок секрету
+        # на межі обрізання маскувальник транспорту вже не впізнав би.
+        if (-not [string]::IsNullOrWhiteSpace($values.details)) {
+            if ($null -eq $egressSecretSet) { $egressSecretSet = Resolve-BRAVOEgressSecretSet }
+            $values.details = [string](Protect-BRAVOEgressText -Text $values.details -SecretSet $egressSecretSet -Channel 'notification/stage').Text
+        }
+        $detail = ($values.details -replace '\s+', ' ').Trim()
+        if ($detail.Length -eq 0) {
+            $detail = switch ($values.status) {
+                { $_ -in @('OK', 'SUCCESS') } { '' }
+                'SKIPPED' { 'пропущено' }
+                'NOT_RUN' { 'не виконано' }
+                default { 'перевірте журнал' }
+            }
+        }
+        $detail = Limit-BRAVONotificationLine -Line $detail -MaximumLength $MaximumDetailLength
+        $line = "$icon $($values.name)"
+        if ($detail.Length -gt 0) { $line += " — $detail" }
+        [void]$lines.Add($line)
+    }
+    if ($lines.Count -eq 0) { return @() }
+    return @(@($Title) + $lines.ToArray())
+}
+
+function Limit-BRAVONotificationLine {
+    param(
+        [AllowEmptyString()][string]$Line,
+        [Parameter(Mandatory = $true)][int]$MaximumLength
+    )
+
+    if ($Line.Length -le $MaximumLength) { return $Line }
+    $cut = $MaximumLength - 1
+    # Сурогатну пару (емодзі) не розриваємо.
+    if ([char]::IsHighSurrogate($Line[$cut - 1])) { $cut-- }
+    return $Line.Substring(0, $cut) + '…'
+}
+
 function New-BRAVOOperatorNotificationMessage {
     param(
         [ValidateSet("SUCCESS", "WARNING", "CRITICAL", "ERROR")]
@@ -396,6 +467,8 @@ function ConvertTo-DiscordNotificationText {
         ":minidisc:" = "💽"
         ":satellite:" = "🛰️"
         ":wrench:" = "🔧"
+        ":gear:" = "⚙️"
+        ":information_source:" = "ℹ️"
         ":fast_forward:" = "⏭️"
         ":x:" = "❌"
     }
@@ -643,6 +716,9 @@ $script:BRAVONotificationMaximumListExamples = 5
 # guard Discord-split структурно не може дати більше одного chunk-а.
 $script:BRAVONotificationSafePayloadLimit = 1800
 
+# Межа одного рядка, коли повідомлення не вміщується в ліміт вище.
+$script:BRAVONotificationMaximumLineLength = 300
+
 # Канонічний рендер великого переліку в операторському notification:
 #   Приклади:
 #   • <рядок 1>
@@ -709,7 +785,32 @@ function Limit-BRAVONotificationPayload {
     }
     $tailText = ($tailLines.ToArray() -join "`n")
 
+    # Один задовгий рядок раніше обривав повідомлення: разом із ним зникало
+    # все після нього, зокрема стан інших етапів. Тепер вкорочується сам рядок.
+    # Рядок журналу вже стоїть у хвості, тому тут не повторюється.
+    if (@($allLines).Count -gt 1) {
+        $allLines = @($allLines | Where-Object {
+            @($logPathLine).Count -eq 0 -or [string]$_ -cne [string]$logPathLine[0]
+        })
+    }
+
     $budget = $MaximumLength - $tailText.Length - 1
+    # Вкорочується лише надлишок, починаючи з найдовшого рядка: причина на
+    # початку не має зникати, коли місце ще є.
+    if (@($allLines).Count -gt 1) {
+        $excessLength = ($allLines -join "`n").Length - $budget
+        while ($excessLength -gt 0) {
+            $longestIndex = 0
+            for ($lineIndex = 1; $lineIndex -lt $allLines.Count; $lineIndex++) {
+                if (([string]$allLines[$lineIndex]).Length -gt ([string]$allLines[$longestIndex]).Length) { $longestIndex = $lineIndex }
+            }
+            $longestLength = ([string]$allLines[$longestIndex]).Length
+            if ($longestLength -le $script:BRAVONotificationMaximumLineLength) { break }
+            $allLines[$longestIndex] = Limit-BRAVONotificationLine -Line ([string]$allLines[$longestIndex]) `
+                -MaximumLength ([Math]::Max($script:BRAVONotificationMaximumLineLength, $longestLength - $excessLength))
+            $excessLength -= $longestLength - ([string]$allLines[$longestIndex]).Length
+        }
+    }
     $keptLines = New-Object System.Collections.Generic.List[string]
     $usedLength = 0
     foreach ($line in $allLines) {

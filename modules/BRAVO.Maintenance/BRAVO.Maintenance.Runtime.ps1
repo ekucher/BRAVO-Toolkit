@@ -1546,6 +1546,7 @@ $script:criticalErrorOccurred = $false
 # Лічильник WARNING для контракту кодів завершення: успіх без жодного
 # попередження -> 0, успіх із попередженнями -> 10 (Resolve-BRAVOExitCode).
 $script:BRAVOWarningCount = 0
+$script:BRAVOErrorLogCount = 0
 # Уточнення категорії всередині $criticalErrorOccurred для операцій
 # створення/відновлення локального архіву (40) і перевірки його цілісності
 # (41) — решта відмов (сервіси, диск, файлове господарство, оркестрація
@@ -1812,6 +1813,8 @@ function Get-BRAVOMaintenanceStepStatus {
     param(
         [bool]$CriticalBefore,
         [int]$WarningsBefore,
+        # Зріз $script:BRAVOErrorLogCount; -1 — викликач його не передав.
+        [int]$ErrorsBefore = -1,
         [switch]$Skipped
     )
 
@@ -1819,6 +1822,12 @@ function Get-BRAVOMaintenanceStepStatus {
         return 'SKIPPED'
     }
     if ($script:criticalErrorOccurred -and -not $CriticalBefore) {
+        return 'FAIL'
+    }
+    # criticalErrorOccurred не скидається, тому після першої критичної помилки
+    # він не показує наступних: другий збійний етап виглядав успішним. Новий
+    # запис ERROR у межах етапу після ранішого збою теж означає FAIL.
+    if ($script:criticalErrorOccurred -and $ErrorsBefore -ge 0 -and $script:BRAVOErrorLogCount -gt $ErrorsBefore) {
         return 'FAIL'
     }
     if ($script:BRAVOWarningCount -gt $WarningsBefore) {
@@ -2152,6 +2161,10 @@ function Write-Log {
     $Message = Protect-BRAVOLogSecret -Text $Message
     if ($Level -eq "WARNING" -and -not $Environmental) {
         $script:BRAVOWarningCount++
+    }
+    if ($Level -in @('ERROR', 'FATAL')) {
+        # Get-Variable: Write-Log може бути викликано до ініціалізації лічильника.
+        $script:BRAVOErrorLogCount = 1 + [int](Get-Variable -Name BRAVOErrorLogCount -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
     }
 
     # Шкала спільна з BRAVO.Logging. SUCCESS свідомо НИЖЧЕ за WARNING:
@@ -3114,6 +3127,9 @@ function New-MaintenanceNotificationMessage {
     if ($detailLines.Count -gt 0) {
         $spaceDetailRendered = $false
         foreach ($detailLine in $detailLines) {
+            # Подробиці про місце замінюють лише власні пояснення, а не блок
+            # стану етапів: раніше після них зникало все до кінця.
+            if ($detailLine -eq 'Стан етапів:') { $spaceDetailRendered = $false }
             if ($severity -ne "SUCCESS" -and
                 [string]$detailLine -match 'диск\s+([A-Z]:):?\s+залишилось\s+([0-9]+([.,][0-9]+)?)\s+GB,\s+потрібно мінімум\s+([0-9]+([.,][0-9]+)?)\s+GB') {
                 $driveName = [string]$Matches[1]
@@ -3194,56 +3210,56 @@ function Get-MaintenanceFreeSpaceInlineText {
     return ":floppy_disk: $minimumLine · поріг: $MIN_FREE_SPACE ГБ"
 }
 
-# Блок "Виконано"/"Проблеми" фінального сповіщення. Джерело істини —
+# Блок "Стан етапів" сповіщення. Джерело істини —
 # ФАКТИЧНІ статуси етапів ($script:BRAVOMaintenanceStepLog), а не
 # конфігураційні прапорці: саме через прапорці збійний етап (Trace) раніше
 # показувався ✅ і оператор не бачив причини попередження.
 #
-# SKIPPED-етапи не друкуються (компонент вимкнено/не планувався — це не
-# результат). Для не-OK етапу деталь беремо з самого етапу (там причина),
-# а не декоративний текст успіху.
+# Показується КОЖЕН етап (вимога власника 2026-12-23): пропущений — із
+# причиною, а той, до якого прогін не дійшов, — як «не виконано». Інакше за
+# помилки одного етапу стан решти невідомий. Для не-OK етапу деталь беремо з
+# самого етапу (там причина), а не декоративний текст успіху.
 function New-BRAVOMaintenanceCompletedLines {
     param(
         [string]$LastRestoreText,
         [string]$FreeSpaceInlineText,
         [string]$TraceCountText,
-        [string]$ExchangeCountText
+        [string]$ExchangeCountText,
+        # Етап, що саме зараз зазнав збою і ще не має запису в журналі
+        # (негайне сповіщення про місце надсилається до запису етапу).
+        [string]$FailingStepName,
+        [string]$FailingStepDetails
     )
 
     $statusEmoji = @{ 'OK' = ':white_check_mark:'; 'WARN' = ':warning:'; 'FAIL' = ':x:'; 'SKIPPED' = ':fast_forward:' }
     # Порядок = порядок виконання; Steps — імена етапів, що покривають пункт
     # (гірший статус серед них перемагає: FAIL > WARN > OK).
     $map = @(
-        # ShowWhenSkipped: реставрація — головна операція Maintenance, і її
-        # ПРОПУСК оператор мусить бачити разом із причиною (тижнева квота,
-        # не плановий день, вікно закрилося). Реальне повідомлення прогону
-        # 22:23 не містило про реставрацію ЖОДНОГО рядка саме тому, що
-        # SKIPPED-етапи мовчки відкидались. Решта етапів залишаються
-        # прихованими при SKIPPED — інакше блок засмічується "вимкнено".
-        @{ Label = 'Реставрація'; Steps = @('Реставрація моделі'); OkDetail = 'за планом'; ShowWhenSkipped = $true }
+        @{ Label = 'Зупинка служб'; Steps = @('Зупинка служб'); OkDetail = 'виконано' }
+        @{ Label = 'Реставрація'; Steps = @('Реставрація моделі'); OkDetail = 'за планом' }
         @{ Label = '.md-файли'; Steps = @('Перевірка розмірів .md'); OkDetail = 'перевірено' }
         @{ Label = 'Інтервали ID'; Steps = @('Контроль діапазонів ID'); OkDetail = 'у нормі' }
-        @{ Label = 'Trace'; Steps = @('Обробка trace і логів', 'Trace: добовий архів і SFTP'); OkDetail = $null }
+        @{ Label = 'Trace'; Steps = @('Обробка trace і логів'); OkDetail = $null }
+        # Окремий рядок: спільний ховав, що саме не вдалося, обробка чи передача.
+        @{ Label = 'Trace: архів і SFTP'; Steps = @('Trace: добовий архів і SFTP'); OkDetail = 'виконано' }
         @{ Label = 'Очистка'; Steps = @('Очистка старих даних/логів'); OkDetail = 'виконано' }
         @{ Label = 'Вільне місце'; Steps = @('Перевірка вільного місця'); OkDetail = 'достатньо' }
     )
 
     $lines = New-Object System.Collections.Generic.List[string]
     $problems = New-Object System.Collections.Generic.List[string]
-    $lines.Add("Виконано:")
+    $lines.Add('Стан етапів:')
 
     foreach ($item in $map) {
         $worst = $null
-        # Етапи з ShowWhenSkipped показуються навіть коли пропущені —
-        # окремим "найгіршим" кандидатом нижчого рангу, щоб реальний
-        # OK/WARN/FAIL будь-якого з Steps завжди його перекривав.
-        $showWhenSkipped = ($null -ne $item['ShowWhenSkipped']) -and [bool]$item['ShowWhenSkipped']
+        # Пропуск — кандидат нижчого рангу: реальний OK/WARN/FAIL
+        # будь-якого з Steps завжди його перекриває.
         $skippedFallback = $null
         foreach ($stepName in @($item.Steps)) {
             $outcome = Get-BRAVOMaintenanceStepOutcome -Name $stepName
             if ($null -eq $outcome) { continue }
             if ([string]$outcome.Status -eq 'SKIPPED') {
-                if ($showWhenSkipped -and $null -eq $skippedFallback) { $skippedFallback = $outcome }
+                if ($null -eq $skippedFallback) { $skippedFallback = $outcome }
                 continue
             }
             $rank = switch ([string]$outcome.Status) { 'FAIL' { 3 } 'WARN' { 2 } default { 1 } }
@@ -3253,7 +3269,13 @@ function New-BRAVOMaintenanceCompletedLines {
             if ($rank -ge $worstRank) { $worst = $outcome }
         }
         if ($null -eq $worst) { $worst = $skippedFallback }
-        if ($null -eq $worst) { continue }
+        if ($null -eq $worst) {
+            $worst = if (-not [string]::IsNullOrWhiteSpace($FailingStepName) -and @($item.Steps) -contains $FailingStepName) {
+                [pscustomobject]@{ Status = 'FAIL'; Details = $FailingStepDetails }
+            } else {
+                [pscustomobject]@{ Status = 'SKIPPED'; Details = 'не виконано' }
+            }
+        }
 
         $status = [string]$worst.Status
         $detail = if ($status -eq 'OK') {
@@ -3263,6 +3285,8 @@ function New-BRAVOMaintenanceCompletedLines {
             }
         } elseif (-not [string]::IsNullOrWhiteSpace([string]$worst.Details)) {
             [string]$worst.Details
+        } elseif ($status -eq 'SKIPPED') {
+            'пропущено'
         } else {
             'перевірте журнал'
         }
@@ -3310,6 +3334,24 @@ function New-BRAVOMaintenanceCompletedLines {
         }
         $problems.Add("$([string]$statusEmoji[$entryStatus]) $entryName — $entryDetail")
     }
+    # Решта етапів поза списком (директорії, архівація після maintenance,
+    # автовимкнення тощо) — теж зі станом, останнім за журналом.
+    $listedOtherNames = @{}
+    for ($logIndex = 0; $logIndex -lt $script:BRAVOMaintenanceStepLog.Count; $logIndex++) {
+        $entryName = [string]$script:BRAVOMaintenanceStepLog[$logIndex].Name
+        if ($mappedStepNames.ContainsKey($entryName) -or $reportedProblemNames.ContainsKey($entryName) -or
+            $listedOtherNames.ContainsKey($entryName)) { continue }
+        $listedOtherNames[$entryName] = $true
+        $entry = Get-BRAVOMaintenanceStepOutcome -Name $entryName
+        $entryLine = "$([string]$statusEmoji[[string]$entry.Status]) $entryName"
+        if (-not [string]::IsNullOrWhiteSpace([string]$entry.Details)) { $entryLine += " — $([string]$entry.Details)" }
+        $lines.Add($entryLine)
+    }
+    # Служби, які прогін не дійшов відновити, — теж явно.
+    if (-not $reportedProblemNames.ContainsKey('Відновлення стану служб') -and
+        -not $listedOtherNames.ContainsKey('Відновлення стану служб')) {
+        $lines.Add("$([string]$statusEmoji['SKIPPED']) Відновлення стану служб — не виконано")
+    }
     if ($problems.Count -gt 0) {
         # Порожні рядки рендерер сповіщення відкидає, тому заголовок блоку
         # виділяється власним маркером, а не відступом.
@@ -3319,9 +3361,22 @@ function New-BRAVOMaintenanceCompletedLines {
     return $lines.ToArray()
 }
 
+# Стан етапів для негайних і дострокових сповіщень: прогін ще не дійшов до
+# Send-FinalReport, тож даних фінального звіту може не бути. Збій побудови
+# блоку не забирає саме сповіщення і не додає WARNING (змінив би код завершення).
+function Get-BRAVOMaintenanceInterimStageLines {
+    param([string]$FailingStepName, [string]$FailingStepDetails)
 
-
-
+    # Профіль -RecoverServices етапів обслуговування не має: «не виконано»
+    # біля кожного було б неправдою.
+    if ([bool](Get-Variable -Name RecoverServices -ValueOnly -ErrorAction SilentlyContinue)) { return @() }
+    try {
+        return @(New-BRAVOMaintenanceCompletedLines -FailingStepName $FailingStepName -FailingStepDetails $FailingStepDetails)
+    } catch {
+        Write-Log "Не вдалося додати стан етапів до сповіщення: $($_.Exception.Message)" -Level "INFO"
+        return @()
+    }
+}
 
 function Invoke-NotificationWebhook {
     param(
@@ -3458,7 +3513,9 @@ function Send-SlackAlert {
                 -TitleEmoji $spaceErrorTitleEmoji `
                 -Severity $effectiveSeverity `
                 -Duration ((Get-Date) - $script:ScriptStartTime) `
-                -Details @($Message) `
+                -Details (@($Message) + @(Get-BRAVOMaintenanceInterimStageLines `
+                    -FailingStepName 'Перевірка вільного місця' `
+                    -FailingStepDetails 'недостатньо місця або диск недоступний')) `
                 -LogPath $LOG_FILE
             Invoke-NotificationWebhook -Message $outboundMessage -WebhookUrl $script:NotificationWebhookUrls[$notificationRoute]
             Write-Log "Критичне повідомлення (помилки місця) відправлено в $NotificationProviderDisplayName" -Level "INFO"
@@ -3548,7 +3605,8 @@ function Send-BRAVOMaintenanceEarlyExitAlerts {
     }
     $earlyExitDetails = @($pendingCritical.ToArray()) +
         @($pendingQueue | ForEach-Object { [string]$_.Message }) +
-        @("Обслуговування завершено достроково: $Reason")
+        @("Обслуговування завершено достроково: $Reason") +
+        @(Get-BRAVOMaintenanceInterimStageLines)
 
     try {
         $notificationRoute = Resolve-BRAVONotificationRoute `
@@ -8764,7 +8822,7 @@ function Check-MdFileSizes {
     }
 }
 
-# Блок "Виконано:" (статуси всіх етапів прогону) для фінального сповіщення.
+# Блок "Стан етапів:" (стани всіх етапів прогону) для фінального сповіщення.
 # Винесено з Send-FinalReport, щоб той самий блок потрапляв у КОЖНУ гілку
 # звіту, а не лише в успішну: раніше, щойно Test-RangeIdUsage клав запис у
 # CriticalErrorsList (перевищення порогу діапазонів ID), фінальне
@@ -9913,6 +9971,7 @@ Write-BRAVOProgressPhase -Phase 'Перевірка вільного місця'
 # і оператор бачив "Попереджень: 0" поряд з "Код завершення: 10".
 $spaceCheckCriticalBefore = $script:criticalErrorOccurred
 $spaceCheckWarningsBefore = $script:BRAVOWarningCount
+$spaceCheckErrorsBefore = $script:BRAVOErrorLogCount
 $spaceCheckResult = Invoke-BRAVOMaintenanceDiskSpaceCheck -ROOT_LIMS $ROOT_LIMS -ExcludedDrives $FREE_SPACE_EXCLUDED_DRIVES
 
 # Перевірка критичних помилок після перевірки місця
@@ -9956,7 +10015,7 @@ Write-BRAVOMaintenanceStep `
     -Name 'Перевірка вільного місця' `
     -Status (Get-BRAVOMaintenanceStepStatus `
         -CriticalBefore $spaceCheckCriticalBefore `
-        -WarningsBefore $spaceCheckWarningsBefore)
+        -WarningsBefore $spaceCheckWarningsBefore -ErrorsBefore $spaceCheckErrorsBefore)
 
 # ===== СТВОРЕННЯ НЕОБХІДНИХ ДИРЕКТОРІЙ =====
 # Перевіряємо, чи потрібно створювати будь-які директорії
@@ -10510,6 +10569,7 @@ $stopServicesRequired = $serviceWasRunning.Bravo -or
 
 $stopServicesCriticalBefore = $script:criticalErrorOccurred
 $stopServicesWarningsBefore = $script:BRAVOWarningCount
+$stopServicesErrorsBefore = $script:BRAVOErrorLogCount
 
 # Ownership-маркер зупинки служб — ПЕРЕД першою зупинкою. Якщо процес
 # загине жорстко (kill/живлення) до finally, Health-watchdog за
@@ -10821,7 +10881,7 @@ Write-BRAVOMaintenanceStep `
     -Name 'Зупинка служб' `
     -Status (Get-BRAVOMaintenanceStepStatus `
         -CriticalBefore $stopServicesCriticalBefore `
-        -WarningsBefore $stopServicesWarningsBefore `
+        -WarningsBefore $stopServicesWarningsBefore -ErrorsBefore $stopServicesErrorsBefore `
         -Skipped:(-not $stopServicesRequired -and -not $script:maintenanceServiceStopAttempted -and
             $script:BRAVOWarningCount -eq $stopServicesWarningsBefore -and
             $script:criticalErrorOccurred -eq $stopServicesCriticalBefore))
@@ -10830,6 +10890,7 @@ Write-BRAVOMaintenanceStep `
 Write-BRAVOProgressPhase -Phase 'Реставрація моделі' -PercentComplete 35
 $restoreCriticalBefore = $script:criticalErrorOccurred
 $restoreWarningsBefore = $script:BRAVOWarningCount
+$restoreErrorsBefore = $script:BRAVOErrorLogCount
 $restoreStepReported = $false
 # Ініціалізується безумовно (не лише всередині бар'єрів нижче) — інакше під
 # Set-StrictMode посилання на неї у fallback Details ('Реставрація моделі')
@@ -10873,6 +10934,7 @@ $restoreDisabledBravoInfo = $null
 # знімається безпосередньо перед фазою обробки логів — див. нижче.
 $logsCriticalBefore = $script:criticalErrorOccurred
 $logsWarningsBefore = $script:BRAVOWarningCount
+$logsErrorsBefore = $script:BRAVOErrorLogCount
 $bravoStatus = if ($BravoMaintenanceEnabled -or $restoreOnDisabledBravo) { [string](Get-Service -Name $BravoServiceName).Status } else { 'Unavailable' }
 # #287: реставрація й обробка trace — лише над фактично ЗУПИНЕНОЮ службою
 # (StartPending/StopPending — служба ще працює з файлами). Призупинену
@@ -11469,7 +11531,7 @@ if ($bravoFilePhaseAllowed) {
             -Name 'Реставрація моделі' `
             -Status (Get-BRAVOMaintenanceStepStatus `
                 -CriticalBefore $restoreCriticalBefore `
-                -WarningsBefore $restoreWarningsBefore) `
+                -WarningsBefore $restoreWarningsBefore -ErrorsBefore $restoreErrorsBefore) `
             -Details $restoreStepDetails
         $restoreStepReported = $true
     }
@@ -11527,6 +11589,7 @@ if (-not $restoreStepReported) {
 Write-BRAVOProgressPhase -Phase 'Перевірка розмірів .md' -PercentComplete 55
 $checkSizeCriticalBefore = $script:criticalErrorOccurred
 $checkSizeWarningsBefore = $script:BRAVOWarningCount
+$checkSizeErrorsBefore = $script:BRAVOErrorLogCount
 # dev.15: крок завжди рендериться (стабільна нумерація [N/8]) — SKIPPED
 # 'вимкнено', коли перевірку розмірів вимкнено, а не пропуск номера кроку.
 if ($script:BRAVOMaintenanceCheckSizeStepEnabled) {
@@ -11535,7 +11598,7 @@ if ($script:BRAVOMaintenanceCheckSizeStepEnabled) {
         -Name 'Перевірка розмірів .md' `
         -Status (Get-BRAVOMaintenanceStepStatus `
             -CriticalBefore $checkSizeCriticalBefore `
-            -WarningsBefore $checkSizeWarningsBefore)
+            -WarningsBefore $checkSizeWarningsBefore -ErrorsBefore $checkSizeErrorsBefore)
 } else {
     Write-BRAVOMaintenanceStep `
         -Name 'Перевірка розмірів .md' `
@@ -11554,6 +11617,7 @@ if ($script:BRAVOMaintenanceCheckSizeStepEnabled) {
 # чужу помилку. Статус етапу мусить відображати ЙОГО ВЛАСНИЙ результат.
 $logsCriticalBefore = $script:criticalErrorOccurred
 $logsWarningsBefore = $script:BRAVOWarningCount
+$logsErrorsBefore = $script:BRAVOErrorLogCount
 if ($bravoFilePhaseAllowed) {
     Write-BRAVOProgressPhase -Phase 'Обробка trace і логів' -PercentComplete 60
 }
@@ -11606,18 +11670,26 @@ if (-not $script:BRAVOMaintenanceLogsStepEnabled) {
         $exchangAPILogsProcessedCount +
         $webApacheLogsProcessedCount +
         $webWwwLogsProcessedCount
+    $logsStepStatus = Get-BRAVOMaintenanceStepStatus `
+        -CriticalBefore $logsCriticalBefore `
+        -WarningsBefore $logsWarningsBefore -ErrorsBefore $logsErrorsBefore
+    # Без слова про збій рядок «❌ Trace — оброблено файлів: 3» читався як успіх.
+    $logsStepDetails = @(
+        if ($logsStepStatus -eq 'FAIL') { 'помилка обробки, перевірте журнал' }
+        if ($logsStepStatus -eq 'WARN') { 'є попередження, перевірте журнал' }
+        if ($processedLogCounts -gt 0) { "оброблено файлів: $processedLogCounts" }
+    ) -join '; '
     Write-BRAVOMaintenanceStep `
         -Name 'Обробка trace і логів' `
-        -Status (Get-BRAVOMaintenanceStepStatus `
-            -CriticalBefore $logsCriticalBefore `
-            -WarningsBefore $logsWarningsBefore) `
-        -Details $(if ($processedLogCounts -gt 0) { "оброблено файлів: $processedLogCounts" } else { $null })
+        -Status $logsStepStatus `
+        -Details $logsStepDetails
 }
 
 } finally {
 Write-BRAVOProgressPhase -Phase 'Відновлення стану служб' -PercentComplete 75
 $restoreServicesCriticalBefore = $script:criticalErrorOccurred
 $restoreServicesWarningsBefore = $script:BRAVOWarningCount
+$restoreServicesErrorsBefore = $script:BRAVOErrorLogCount
 Write-Log -Message "==="
 Write-Log -Message "=== ВІДНОВЛЕННЯ ПОЧАТКОВОГО СТАНУ СЛУЖБ ==="
 # Ownership-маркер можна прибрати лише коли ВСІ старти нижче успішні;
@@ -11706,7 +11778,7 @@ Write-BRAVOMaintenanceStep `
     -Name 'Відновлення стану служб' `
     -Status (Get-BRAVOMaintenanceStepStatus `
         -CriticalBefore $restoreServicesCriticalBefore `
-        -WarningsBefore $restoreServicesWarningsBefore) `
+        -WarningsBefore $restoreServicesWarningsBefore -ErrorsBefore $restoreServicesErrorsBefore) `
     -Details $failedServicesRecoveryText
 }
 
@@ -12178,6 +12250,8 @@ $script:currentMaintenanceOperation = 'Trace: добовий архів і SFTP'
 $traceArchiveOperationStartedAt = Get-Date
 $traceArchiveCriticalBefore = $script:criticalErrorOccurred
 $traceArchiveWarningsBefore = $script:BRAVOWarningCount
+$traceArchiveErrorsBefore = $script:BRAVOErrorLogCount
+$traceArchiveErrorCount = 0
 $traceArchiveOperationDetail = $null
 if (-not $BravoMaintenanceEnabled) {
     Write-BRAVOMaintenanceOperation `
@@ -12271,6 +12345,7 @@ if (-not $BravoMaintenanceEnabled) {
                 -Logger $bravoLogRotationLogger
             if ([int]$traceMigrationResult.Errors -gt 0) {
                 $script:criticalErrorOccurred = $true
+                $traceArchiveErrorCount += [int]$traceMigrationResult.Errors
             }
 
             # Одноразова (idempotent) міграція legacy-архівів MODEL на SFTP:
@@ -12288,6 +12363,8 @@ if (-not $BravoMaintenanceEnabled) {
                 -TargetDirectory ([string]$sftpDirectories.MODEL) `
                 -Logger $bravoLogRotationLogger `
                 -ConflictLevel 'WARNING')
+            # Її помилки (best-effort) не роблять збійним етап trace.
+            $traceArchiveErrorsBefore = $script:BRAVOErrorLogCount
         }
 
         # R3-2 (PR #136, третє коло review): "призначення" для grace-
@@ -12380,8 +12457,14 @@ if (-not $BravoMaintenanceEnabled) {
             }
             $traceDetailParts -join '; '
         }
+        $traceArchiveErrorCount += [int]$traceMaintenanceResult.Errors
+        if ($null -ne $exchangeArchiveMaintenanceResult) { $traceArchiveErrorCount += [int]$exchangeArchiveMaintenanceResult.Errors }
+        if ($traceArchiveErrorCount -gt 0) {
+            $traceArchiveOperationDetail = "помилок: $traceArchiveErrorCount, перевірте журнал; $traceArchiveOperationDetail"
+        }
     } catch {
         $script:criticalErrorOccurred = $true
+        $traceArchiveErrorCount++
         $traceArchiveOperationDetail = $_.Exception.Message
         Write-Log -Message "ПОМИЛКА: Trace добовий архів/SFTP: $($_.Exception.Message)" -Level "ERROR"
         Send-SlackAlert -Message "Trace добовий архів/SFTP: $($_.Exception.Message)" -IsCritical
@@ -12392,11 +12475,16 @@ if (-not $BravoMaintenanceEnabled) {
             }
         }
     }
+    $traceArchiveOperationStatus = if ($traceArchiveErrorCount -gt 0) {
+        'FAIL'
+    } else {
+        Get-BRAVOMaintenanceStepStatus `
+            -CriticalBefore $traceArchiveCriticalBefore `
+            -WarningsBefore $traceArchiveWarningsBefore -ErrorsBefore $traceArchiveErrorsBefore
+    }
     Write-BRAVOMaintenanceOperation `
         -Name 'Trace: добовий архів і SFTP' `
-        -Status (Get-BRAVOMaintenanceStepStatus `
-            -CriticalBefore $traceArchiveCriticalBefore `
-            -WarningsBefore $traceArchiveWarningsBefore) `
+        -Status $traceArchiveOperationStatus `
         -Duration ((Get-Date) - $traceArchiveOperationStartedAt) `
         -Details $traceArchiveOperationDetail
 }
@@ -12410,6 +12498,7 @@ $script:currentMaintenanceOperation = 'Очистка старих даних/л
 $cleanupOperationStartedAt = Get-Date
 $cleanupCriticalBefore = $script:criticalErrorOccurred
 $cleanupWarningsBefore = $script:BRAVOWarningCount
+$cleanupErrorsBefore = $script:BRAVOErrorLogCount
 # "Reported" — чи встиг цей блок надрукувати свій Write-BRAVOMaintenanceOperation
 # до того, як (якщо) стався виняток: outer catch перевіряє прапорець, щоб
 # не показати FAIL result двічі й не пропустити його, якщо виняток стався
@@ -12721,7 +12810,7 @@ $cleanupOperationFileCandidateCount = $traceOldLogs.Count + $expiredCompressedLo
 # помилок за $hasDataToClean = false крок, як і раніше, SKIPPED.
 $cleanupOperationStatus = Get-BRAVOMaintenanceStepStatus `
     -CriticalBefore $cleanupCriticalBefore `
-    -WarningsBefore $cleanupWarningsBefore
+    -WarningsBefore $cleanupWarningsBefore -ErrorsBefore $cleanupErrorsBefore
 # #424 (рев'ю P2, раунд 3): збій цілісності архівів реставрації в цьому
 # кроці — FAIL і тоді, коли criticalErrorOccurred уже виставила попередня
 # фаза (снепшот $cleanupCriticalBefore тоді не бачить нового збою).
@@ -12774,6 +12863,7 @@ $script:currentMaintenanceOperation = 'Архівація після maintenance
 $archiveOperationStartedAt = Get-Date
 $archiveCriticalBefore = $script:criticalErrorOccurred
 $archiveWarningsBefore = $script:BRAVOWarningCount
+$archiveErrorsBefore = $script:BRAVOErrorLogCount
 $script:archiveOperationReported = $false
 $archiveOperationDetail = $null
 if ($script:EnableArchiveAfterMaintenance) {
@@ -12828,7 +12918,7 @@ if ($script:EnableArchiveAfterMaintenance) {
         -Name 'Архівація після maintenance' `
         -Status (Get-BRAVOMaintenanceStepStatus `
             -CriticalBefore $archiveCriticalBefore `
-            -WarningsBefore $archiveWarningsBefore) `
+            -WarningsBefore $archiveWarningsBefore -ErrorsBefore $archiveErrorsBefore) `
         -Duration ((Get-Date) - $archiveOperationStartedAt) `
         -Details $archiveOperationDetail
     $script:archiveOperationReported = $true

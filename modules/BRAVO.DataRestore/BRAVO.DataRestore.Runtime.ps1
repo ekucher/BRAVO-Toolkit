@@ -2484,6 +2484,34 @@ function Add-BRAVODataRestoreComponentResult {
     })
 }
 
+# Стан кожного компонента для сповіщення. Коли відновлення зупинилось до
+# вибору компонентів, це сказано прямо, а не замовчано.
+function Get-BRAVODataRestoreStageLines {
+    param([AllowEmptyCollection()][object[]]$ComponentResults = @())
+
+    if ($ComponentResults.Count -eq 0) {
+        return @(Format-BRAVOOperatorStageLines -Title 'Стан компонентів:' -Stages @(
+            @{ name = 'Відновлення компонентів'; status = 'NOT_RUN'; details = 'не розпочато' }))
+    }
+    $stages = @(foreach ($componentResult in $ComponentResults) {
+        $state = switch ([string]$componentResult.Status) {
+            'RESTORED' { @('OK', 'відновлено') }
+            'ROLLED_BACK' { @('WARNING', 'відкочено до попередніх даних') }
+            'ROLLBACK_FAILED' { @('ERROR', 'ПОМИЛКА ВІДКАТУ') }
+            'FAILED' { @('ERROR', 'помилка') }
+            default { @('NOT_RUN', 'не виконано') }
+        }
+        $detail = [string]$componentResult.Detail
+        if ([string]::IsNullOrWhiteSpace($detail) -or $state[0] -eq 'NOT_RUN') {
+            $detail = $state[1]
+        } elseif ($state[0] -ne 'OK') {
+            $detail = "$($state[1]): $detail"
+        }
+        @{ name = [string]$componentResult.Component; status = $state[0]; details = $detail }
+    })
+    return @(Format-BRAVOOperatorStageLines -Title 'Стан компонентів:' -Stages $stages)
+}
+
 # ===== SFTP-ДЖЕРЕЛО =====
 
 function Get-BRAVODataRestoreTemporaryRoot {
@@ -4669,10 +4697,7 @@ Write-BRAVOResultFooter -LogFile $script:dataRestoreLogFile
 $notificationMode = ([string]$bravoSettings.NotificationMode).Trim().ToLowerInvariant()
 if ($notificationMode -ne 'none') {
     $notificationLines = @("Режим: $Mode, джерело: $Source, generation: $($script:dataRestoreSelectedGenerationId)")
-    foreach ($componentResult in $script:dataRestoreComponentResults) {
-        $notificationLines += ("{0}: {1}{2}" -f $componentResult.Component, $componentResult.Status,
-            $(if ([string]::IsNullOrWhiteSpace([string]$componentResult.Detail)) { '' } else { " — $($componentResult.Detail)" }))
-    }
+    $notificationLines += @(Get-BRAVODataRestoreStageLines -ComponentResults @($script:dataRestoreComponentResults))
     if (-not [string]::IsNullOrWhiteSpace([string]$script:dataRestoreAbortReason)) {
         $notificationLines += "Причина: $script:dataRestoreAbortReason"
     }

@@ -5119,7 +5119,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     $dataRestoreHappy.ExitCodeName -eq 'Success' -and
                     ($dataRestoreHappyPhases -join '|') -ceq ($dataRestoreExpectedHappyPhases -join '|') -and
                     $dataRestoreHappyNotificationText.Count -eq 1 -and
-                    $dataRestoreHappyNotificationText[0].Contains('MODEL: RESTORED') -and
+                    $dataRestoreHappyNotificationText[0].Contains(':white_check_mark: MODEL') -and
                     @($dataRestoreHappyEvents | Where-Object { $_ -like 'LOG-ERROR *' }).Count -eq 0
                 ) `
                 -Name "DataRestore/OrchestrationInPlaceRunsPhasesInContractOrder" `

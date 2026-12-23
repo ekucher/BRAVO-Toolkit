@@ -4017,6 +4017,7 @@ function Get-SFTPHealthIssues {
                     Kind = "SFTPSynchronization"
                     Component = $folderCheck.Component
                     Reason = $fastHealthResult.Message
+                    IncompatibleNamesOnly = $(if ($null -ne $fastHealthResult.PSObject.Properties['IncompatibleNamesOnly']) { [string]$fastHealthResult.IncompatibleNamesOnly } else { $null })
                     FileName = "немає даних"
                     LastWriteTime = $null
                     SizeBytes = $null
@@ -4956,7 +4957,7 @@ function Get-BRAVOHealthIssueActionText {
         return [string]$firstIssue[0].ActionText
     }
     switch ([string]$firstIssue[0].Kind) {
-        "Service" { return "запустити або перевірити службу $($firstIssue[0].Component)" }
+        "Service" { return "запустити або перевірити службу $([string]$firstIssue[0].Component -replace '^Служба\s+', '')" }
         { $_ -in @("LocalBackup", "LocalBackupGeneration") } { return "перевірити виконання BRAVO_ARCHIV" }
         { $_ -in @("SFTPArchive", "SFTPSynchronization", "SFTPConnection") } { return "перевірити SFTP-з'єднання та останній запуск BRAVO_ARCHIV" }
         { $_ -in @("SMBArchive", "SMBConnection") } { return "перевірити NAS/SMB доступ і останній запуск BRAVO_ARCHIV" }
@@ -5044,6 +5045,17 @@ function New-SlackAlertMessage {
     # Перелік компонентів уже в шапці причин; тут — лише лічильники
     # (окремий :package:-рядок з тим самим переліком був третім дублем).
     $resultLines.Add(":pushpin: Проблемних компонентів: $($problemComponentNames.Count) · перевірок: $($Issues.Count)")
+    # Стан КОЖНОЇ перевірки прогону, а не лише проблемних: інакше з алерту не
+    # видно, чи справні решта копій і напрямків. Джерело — журнал фактично
+    # виконаних кроків. Блок стоїть перед подробицями, щоб скорочення
+    # довгого повідомлення його не відкинуло. Get-Variable: функцію викликають
+    # і поза основним потоком (StrictMode).
+    $healthStageHistory = Get-Variable -Name BRAVOHealthStepHistory -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    # .ToArray(): @(<List[object]>) кидає ArgumentException у PowerShell 5.1.
+    $healthStages = if ($null -ne $healthStageHistory) { $healthStageHistory.ToArray() } else { @() }
+    foreach ($stageLine in @(Format-BRAVOOperatorStageLines -Stages $healthStages -Title 'Стан перевірок:')) {
+        $resultLines.Add($stageLine)
+    }
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
         $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }
@@ -5411,6 +5423,12 @@ function Get-AlertFingerprint {
                 # має давати новий fingerprint; для інших Kind набір полів незмінний.
                 $fields += (Get-BRAVOHealthIssueField -Issue $issue -Name 'Diagnosis')
             }
+            $incompatibleNames = Get-BRAVOHealthIssueField -Issue $issue -Name 'IncompatibleNamesOnly'
+            if ($incompatibleNames) {
+                # Повний перелік замість Reason: там лише перші п'ять імен у порядку
+                # обходу каталогу.
+                $fields[2] = $incompatibleNames
+            }
             $fields -join '|'
         }
     }) -join "`n")
@@ -5424,8 +5442,25 @@ function Get-AlertFingerprint {
     }
 }
 
+function Get-AlertRepeatAfterHours {
+    # Рішення власника 2026-12-23: алерт, у якому єдина проблема — несумісні з
+    # SFTP імена файлів, без змін нагадується раз на добу (22 год. — запас на
+    # зсув розкладу). Будь-яка інша проблема — за RepeatAlertAfterHours.
+    param([array]$Issues)
+
+    $configuredHours = [double]$backupMonitoring.RepeatAlertAfterHours
+    $otherIssues = @($Issues | Where-Object {
+        -not (Get-BRAVOHealthIssueField -Issue $_ -Name 'IncompatibleNamesOnly')
+    })
+    if (@($Issues).Count -gt 0 -and $otherIssues.Count -eq 0) { return [Math]::Max($configuredHours, 22.0) }
+    return $configuredHours
+}
+
 function Test-AlertSuppressed {
-    param([string]$Fingerprint)
+    param(
+        [string]$Fingerprint,
+        [double]$RepeatAfterHours = [double]$backupMonitoring.RepeatAlertAfterHours
+    )
 
     if ($ForceNotification -or -not (Test-Path -Path $backupMonitoring.AlertStatePath -PathType Leaf)) {
         return $false
@@ -5441,7 +5476,7 @@ function Test-AlertSuppressed {
         )
         $timeSinceLastAlert = [datetime]::UtcNow - $lastSent.ToUniversalTime()
         return $state.Fingerprint -eq $Fingerprint -and
-            $timeSinceLastAlert.TotalHours -lt [double]$backupMonitoring.RepeatAlertAfterHours
+            $timeSinceLastAlert.TotalHours -ge 0 -and $timeSinceLastAlert.TotalHours -lt $RepeatAfterHours
     } catch {
         Write-HealthLog "Не вдалося прочитати стан попереднього сповіщення: $($_.Exception.Message)" -Level "WARNING"
         return $false
@@ -7047,7 +7082,7 @@ if ($NoSlack -or $NotificationMode -eq "none") {
     })
 }
 
-if (Test-AlertSuppressed -Fingerprint $alertFingerprint) {
+if (Test-AlertSuppressed -Fingerprint $alertFingerprint -RepeatAfterHours (Get-AlertRepeatAfterHours -Issues $healthIssues)) {
     Write-HealthLog "Повторне однакове сповіщення тимчасово пригнічено" -Level "INFO"
     Send-BRAVOHealthBazaAutoArchiveAlerts -ArchiveEvents $bazaAutoArchiveEvents
     return Complete-BRAVOHealthResult -Result ([pscustomobject]@{

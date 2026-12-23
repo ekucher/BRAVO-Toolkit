@@ -84,7 +84,7 @@ function Format-BRAVONotificationListSummary { BRAVO.Notifications\Format-BRAVON
 '@
 $compareFileSizesModule = New-BRAVOSelfTestRuntimeModule `
     -SourceText ($compareFileSizesStubText + "`n" + $maintenanceRepairScriptText) `
-    -FunctionNames @('Write-Log', 'Send-SlackAlert', 'Get-BRAVOFiles', 'Format-FileSize', 'Get-BRAVOModelRelativePath', 'Format-BRAVOUkrainianCount', 'Format-BRAVONotificationListSummary', 'New-BRAVOCompareFileSizesResult', 'Compare-FileSizes')
+    -FunctionNames @('Write-Log', 'Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines', 'Get-BRAVOFiles', 'Format-FileSize', 'Get-BRAVOModelRelativePath', 'Format-BRAVOUkrainianCount', 'Format-BRAVONotificationListSummary', 'New-BRAVOCompareFileSizesResult', 'Compare-FileSizes')
 
 function Invoke-BRAVOCompareFileSizesScenario {
     param(
@@ -392,7 +392,7 @@ function Format-BRAVONotificationListSummary { BRAVO.Notifications\Format-BRAVON
 '@
     $mdSizeModule = New-BRAVOSelfTestRuntimeModule `
         -SourceText ($mdSizeStubText + "`n" + $maintenanceRepairScriptText) `
-        -FunctionNames @('Write-Log', 'Send-SlackAlert', 'Format-FileSize', 'Get-BRAVOModelRelativePath', 'Format-BRAVOUkrainianCount', 'Format-BRAVONotificationListSummary', 'Check-MdFileSizes')
+        -FunctionNames @('Write-Log', 'Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines', 'Format-FileSize', 'Get-BRAVOModelRelativePath', 'Format-BRAVOUkrainianCount', 'Format-BRAVONotificationListSummary', 'Check-MdFileSizes')
     $mdSizeRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_MDSIZE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
     try {
         $mdSizeScenario = {
