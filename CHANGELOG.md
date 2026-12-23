@@ -2,6 +2,14 @@
 
 ## Не випущено (developer)
 
+- **Fix: Maintenance: status-файл показує і невиконане обслуговування (#598, #478).** Зайнятий lock, зміна типів служб
+  під час очікування й Recovery за працюючих служб пишуть `WARNINGS` (код 20), заблокована автоматична реставрація —
+  `WARNINGS` (код 10); раніше лишалося старе «OK». Такий запис не затирає `ERROR` і новіший результат іншого прогону.
+  Схема файла не змінилася. Self-test: `Status/WeakerResultKeepsErrorAndNewerRun`,
+  `Status/MaintenanceLockExitsRecordDeferredRun`, `Status/EveryEarlyExitWritesStatusOrIsExempt`.
+- **Change: Maintenance: severity події Operations береться з `BRAVO.ExitCodes` (#479).** Відмова обслуговування
+  (коди 40/41/43/60) тепер `ERROR`, як в Archive, а не `CRITICAL`; `CRITICAL` лишається за порушенням безпеки й
+  цілісності. Сповіщення в Slack/Discord не змінилися. Self-test: `Status/FinalEventSeverityComesFromExitCodes`.
 - **Fix: сповіщення називають подію й установу.** Сповіщення про служби мають власний заголовок і дію
   («СЛУЖБУ BRAVO ВІДНОВЛЕНО», «… НЕ ВДАЛОСЯ ПІДНЯТИ», «… ЦИКЛІЧНО ПАДАЄ») замість загального «ПОТРІБНА ДІЯ»,
   не повторюють шлях журналу й поважають `NotificationRouting`. Сповіщення `BRAVO_RESTORE_TEST` підписане назвою

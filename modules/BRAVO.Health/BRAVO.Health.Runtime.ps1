@@ -186,10 +186,10 @@ function Get-BRAVOHealthCleanRunOperationsVerdict {
     $operationsHealthSeverity = 'SUCCESS'
     $operationsHealthMessage = 'Health-перевірка успішна'
     if ($ToolIntegrityShouldBlock) {
-        $operationsHealthSeverity = 'CRITICAL'
+        $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -ToolIntegrityViolation)
         $operationsHealthMessage = 'Health-перевірки без issue, але порушено цілісність комплекту інструментів — результат Health перекривається ToolIntegrityViolation'
     } elseif ($LogWarningCount -gt 0) {
-        $operationsHealthSeverity = 'WARNING'
+        $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -HasWarnings)
         $operationsHealthMessage = "Health-перевірки без issue, але журнал має попереджень: $LogWarningCount (код завершення 10)"
     }
     return [pscustomobject]@{ Severity = $operationsHealthSeverity; Message = $operationsHealthMessage }

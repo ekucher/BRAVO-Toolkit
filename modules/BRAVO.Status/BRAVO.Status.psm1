@@ -35,6 +35,7 @@ $script:ExitCodesModulePath = Join-Path (Split-Path -Path $PSScriptRoot -Parent)
 Import-Module -Name $script:ExitCodesModulePath -ErrorAction Stop
 
 $script:OperationStatusSchemaVersion = 1
+$script:OperationStatusWriteLockTimeoutMilliseconds = 5000
 
 function Get-BRAVOOperationStatusPath {
     [CmdletBinding()]
@@ -78,6 +79,58 @@ function Get-BRAVOOperationStatus {
     }
 }
 
+function Get-BRAVOOperationStatusKeepReason {
+    # Чи має наявний status-файл лишитися замість слабшого результату запуску,
+    # який роботи не виконав (#598). Повертає причину або $null (записувати):
+    # - PreviousError: файл фіксує ERROR, а новий статус слабший;
+    # - NewerResult: інший прогін завершився вже після старту цього (типово —
+    #   поки цей чекав на операційний lock).
+    # Відсутній, пошкоджений чи неповний файл запису не блокує.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$NewStatus,
+        [Parameter(Mandatory = $true)][datetime]$StartedAt
+    )
+
+    if ($NewStatus -ceq 'ERROR') { return $null }
+    $existing = Get-BRAVOOperationStatus -Path $Path
+    if (-not $existing.Exists -or $existing.Corrupt) { return $null }
+    $statusProperty = $existing.State.PSObject.Properties['status']
+    if ($null -eq $statusProperty -or @('OK', 'WARNINGS', 'ERROR') -cnotcontains [string]$statusProperty.Value) { return $null }
+    if ([string]$statusProperty.Value -ceq 'ERROR') { return 'PreviousError' }
+    $finishedProperty = $existing.State.PSObject.Properties['finishedAt']
+    if ($null -ne $finishedProperty) {
+        try {
+            $existingFinishedAt = [datetime]$finishedProperty.Value
+            # Час із майбутнього (переведений годинник) новішим не вважається.
+            if ($existingFinishedAt -gt $StartedAt -and $existingFinishedAt -le (Get-Date)) { return 'NewerResult' }
+        } catch {
+            return $null
+        }
+    }
+    return $null
+}
+
+function Enter-BRAVOOperationStatusWriteLock {
+    # Коротке блокування на час «прочитати -> вирішити -> замінити»: без нього
+    # слабший результат міг би затерти ERROR, записаний між читанням і заміною.
+    # Файл зникає разом із handle, тож аварійне завершення нічого не лишає.
+    # $null — блокування не отримано за відведений час.
+    param(
+        [Parameter(Mandatory = $true)][string]$StatusPath
+    )
+
+    $stopwatch = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            return (New-Object IO.FileStream("$StatusPath.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose))
+        } catch {
+            if ($stopwatch.ElapsedMilliseconds -ge $script:OperationStatusWriteLockTimeoutMilliseconds) { return $null }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
+
 function Write-BRAVOOperationStatus {
     # Atomic write: temp -> [IO.File]::Replace/Move (канонічний прийом
     # Save-BRAVOBazaState / Save-BRAVORestoreVerifyState) — crash посеред
@@ -98,7 +151,10 @@ function Write-BRAVOOperationStatus {
         # Ім'я exit-коду з канонічного BRAVO.ExitCodes; параметр лишається
         # (call-site уже має Get-BRAVOExitCodeName у scope), сигнатура
         # сумісна: нових обов'язкових параметрів немає.
-        [AllowNull()][AllowEmptyString()][string]$ExitCodeName
+        [AllowNull()][AllowEmptyString()][string]$ExitCodeName,
+        # Для запуску, який роботи не виконав: не затирати сильніший або новіший
+        # результат. Лише з цим перемикачем функція повертає {Written; Reason}.
+        [switch]$KeepStronger
     )
 
     # Якщо хтось зробив Remove-Module/Import-Module -Force для BRAVO.ExitCodes
@@ -138,7 +194,18 @@ function Write-BRAVOOperationStatus {
     $temporaryPath = Join-Path $statusDirectory ('.BRAVO_STATUS_{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     $backupPath = Join-Path $statusDirectory ('.BRAVO_STATUS_{0}.bak' -f [guid]::NewGuid().ToString('N'))
     $replaced = $false
+    $writeLock = Enter-BRAVOOperationStatusWriteLock -StatusPath $statusPath
     try {
+        if ($KeepStronger) {
+            # Без блокування рішення ненадійне: наявний файл лишається. Звичайний
+            # прогін пише й без блокування — його результат губити не можна.
+            $keepReason = if ($null -eq $writeLock) { 'Busy' } else {
+                Get-BRAVOOperationStatusKeepReason -Path $statusPath -NewStatus $status -StartedAt $StartedAt
+            }
+            if ($null -ne $keepReason) {
+                return [pscustomobject]@{ Written = $false; Reason = [string]$keepReason }
+            }
+        }
         $json = $serializable | ConvertTo-Json -Depth 4 -Compress
         [IO.File]::WriteAllText($temporaryPath, $json, (New-Object Text.UTF8Encoding($false)))
         if ([IO.File]::Exists($statusPath)) {
@@ -154,5 +221,7 @@ function Write-BRAVOOperationStatus {
         if ($replaced -and [IO.File]::Exists($backupPath)) {
             Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         }
+        if ($null -ne $writeLock) { $writeLock.Dispose() }
     }
+    if ($KeepStronger) { return [pscustomobject]@{ Written = $true; Reason = $null } }
 }

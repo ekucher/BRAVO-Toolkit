@@ -9106,7 +9106,9 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     Test-BRAVOCondition `
         -Condition (
             $healthScriptText.Contains("`$operationsHealthSeverity = 'SUCCESS'") -and
-            $healthScriptText.Contains("`$operationsHealthSeverity = 'CRITICAL'") -and
+            # #598: CRITICAL дає канонічна таблиця; саме значення перевіряє
+            # Health/CleanRunOperationsEventFollowsWarningExitCode.
+            $healthScriptText.Contains('$operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -ToolIntegrityViolation)') -and
             $healthScriptText.Contains('$script:BRAVOToolManifest.ShouldBlock')
         ) `
         -Name 'Health/OperationsSuccessEventSeverityEscalatesOnToolIntegrityBlock' `
@@ -18530,6 +18532,7 @@ function Enter-BRAVOMaintenanceOperationLock {
     return [pscustomobject]@{ Success = $true; Stream = $null; Path = 'self-test-lock'; Error = $null }
 }
 function Exit-BRAVOMaintenanceOperationLock { Add-ProbeEvent 'LOCK-EXIT' }
+function Write-BRAVOMaintenanceEarlyExitStatus { param([int]$ExitCode, [string]$Reason, [switch]$OperationLockBusy) Add-ProbeEvent "EARLY-STATUS $ExitCode $Reason" }
 function Invoke-BRAVOMaintenanceDiskSpaceCheck { param($ROOT_LIMS, $ExcludedDrives) return $true }
 function Initialize-BRAVOBackupManifestStorage {
     param($BackupRoot, $Logger)
@@ -19989,6 +19992,9 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     $maintenanceRecoveryBlocked.ProbeOk -and $maintenanceRecoveryBlocked.ExitCode -eq 10 -and
                     @($maintenanceRecoveryBlocked.Events | Where-Object { $_ -like 'STOP*' -or $_ -like 'START *' -or $_ -match '^STEP [2-8]/8 ' }).Count -eq 0 -and
                     @($maintenanceRecoveryBlocked.Events | Where-Object { $_ -ceq 'LOCK-EXIT' }).Count -eq 1 -and
+                    # #598: код 0 статус не змінює; код 10 пишеться ще під власним lock.
+                    @($maintenanceRecoveryVeto.Events | Where-Object { $_ -like 'EARLY-STATUS*' }).Count -eq 0 -and
+                    ($maintenanceRecoveryBlocked.Events -join '|') -match 'EARLY-STATUS 10 RestoreVetoedAfterLock\|LOCK-EXIT' -and
                     (& $maintenanceOrchestrationFinallyTail $maintenanceRecoveryBlocked.Events)
                 ) `
                 -Name "Maintenance/RecoveryVetoedAfterLockExitsWithoutWork" `
@@ -32857,7 +32863,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
             -not $archiveScriptText.Contains('[math]::Max(0, [int]$schedulerSettings.OperationLockWaitMinutes)') -and
             -not $maintenanceScriptText.Contains('[math]::Max(0, [int]$schedulerSettings.OperationLockWaitMinutes)') -and
             $archiveScriptText -match '(?s)\$processLockResult = Enter-BRAVOArchiveProcessLock.{0,600}?\$script:processExitCode = Resolve-BRAVOExitCode -LockBusy' -and
-            $maintenanceScriptText -match '(?s)\$maintenanceLockResult = Enter-BRAVOMaintenanceOperationLock.{0,900}?exit \(Resolve-BRAVOExitCode -LockBusy\)' -and
+            $maintenanceScriptText -match '(?s)\$maintenanceLockResult = Enter-BRAVOMaintenanceOperationLock.{0,1200}?exit \(Resolve-BRAVOExitCode -LockBusy\)' -and
             $taskInstallerText.Contains('(ConvertTo-BRAVOSchedulerExecutionTimeLimit -Hours $TaskSettings.ExecutionTimeLimitHours)') -and
             -not $taskInstallerText.Contains('[timespan]::FromHours([double]$TaskSettings.ExecutionTimeLimitHours)')
         ) `
@@ -36625,11 +36631,10 @@ function Write-BRAVOLog {
     # статусу 'УСПІШНО З ПОПЕРЕДЖЕННЯМИ' (як STRING-літерал в AST, не
     # рахуючи пояснювальні коментарі) має існувати РІВНО один раз —
     # усередині самої Get-BRAVOMaintenanceFinalStatus, — а сама функція
-    # має викликатися рівно сім разів поза власним визначенням (звичайні
-    # ЛОГ/консоль/notification Title + ранній disk-preflight summary + PR
-    # #225 Send-BRAVOMaintenanceOperationsEvent, яка навмисно повторно
-    # використовує ЦЕЙ САМИЙ канонічний резолвер для Operations-severity,
-    # а не заводить власну паралельну класифікацію, + #438 Recovery без
+    # має викликатися рівно шість разів поза власним визначенням (звичайні
+    # ЛОГ/консоль/notification Title + ранній disk-preflight summary
+    # (Send-BRAVOMaintenanceOperationsEvent з #598 бере severity напряму з
+    # Get-BRAVOExitCodeSeverity) + #438 Recovery без
     # роботи: заблокована retry-cap реставрація повертає 10 і бере текст
     # «УСПІШНО З ПОПЕРЕДЖЕННЯМИ» з того самого резолвера, + #476 Recovery
     # після вето знімка рішення за lock: реставрацію скасовано, дій немає,
@@ -36657,10 +36662,10 @@ function Write-BRAVOLog {
     Test-BRAVOCondition `
         -Condition (
             $maintenanceSuccessWithWarningsLiteralAsts.Count -eq 1 -and
-            $maintenanceFinalStatusCallAsts.Count -eq 7
+            $maintenanceFinalStatusCallAsts.Count -eq 6
         ) `
         -Name 'Maintenance/FinalStatusDoesNotCallIndependentWarningPolicy' `
-        -Failure "'УСПІШНО З ПОПЕРЕДЖЕННЯМИ' має бути ОДНИМ канонічним літералом (усередині Get-BRAVOMaintenanceFinalStatus), а сама функція — викликатись РІВНО 7 разів (ЛОГ/консоль/notification/ранній disk-preflight summary/Send-BRAVOMaintenanceOperationsEvent/#438 Recovery без роботи/#476 Recovery після вето за lock), а не мати незалежні дубльовані `if (`$script:BRAVOWarningCount -gt 0)` гілки з власним текстом статусу; знайдено літералів: $($maintenanceSuccessWithWarningsLiteralAsts.Count), викликів: $($maintenanceFinalStatusCallAsts.Count)"
+        -Failure "'УСПІШНО З ПОПЕРЕДЖЕННЯМИ' має бути ОДНИМ канонічним літералом (усередині Get-BRAVOMaintenanceFinalStatus), а сама функція — викликатись РІВНО 6 разів (ЛОГ/консоль/notification/ранній disk-preflight summary/#438 Recovery без роботи/#476 Recovery після вето за lock), а не мати незалежні дубльовані `if (`$script:BRAVOWarningCount -gt 0)` гілки з власним текстом статусу; знайдено літералів: $($maintenanceSuccessWithWarningsLiteralAsts.Count), викликів: $($maintenanceFinalStatusCallAsts.Count)"
 
     # --- PR #225 review thread 9/Maintenance (414b4a4): regression-guard
     # AST-канарка на ПОРЯДОК -- Send-BRAVOMaintenanceOperationsEvent (ЦЕЙ
