@@ -211,6 +211,17 @@ function Write-BRAVOOperationStatus {
         if ([IO.File]::Exists($statusPath)) {
             [IO.File]::Replace($temporaryPath, $statusPath, $backupPath)
             $replaced = $true
+            if ($KeepStronger) {
+                # Справжній прогін пише й без блокування, коли не дочекався його,
+                # тож міг встигнути між читанням і заміною. $backupPath — саме те,
+                # що було замінено: сильніший результат повертається на місце.
+                $keepReason = Get-BRAVOOperationStatusKeepReason -Path $backupPath -NewStatus $status -StartedAt $StartedAt
+                if ($null -ne $keepReason) {
+                    # $temporaryPath тут — лише місце для відкинутого запису; його прибирає finally.
+                    [IO.File]::Replace($backupPath, $statusPath, $temporaryPath)
+                    return [pscustomobject]@{ Written = $false; Reason = [string]$keepReason }
+                }
+            }
         } else {
             [IO.File]::Move($temporaryPath, $statusPath)
         }

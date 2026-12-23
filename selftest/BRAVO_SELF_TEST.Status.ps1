@@ -464,6 +464,37 @@
         # Справжній прогін замінює помилку, як і раніше, і нічого не повертає.
         $statusKeepRealOutput = @(Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 0 -StartedAt $statusKeepNow)
         if ($statusKeepRealOutput.Count -ne 0 -or [string](Get-BRAVOOperationStatus -Path $statusKeepPath).State.status -cne 'OK') { $statusKeepProblems += 'realRun' }
+        # Справжній прогін записав ERROR між читанням і заміною слабшого запису.
+        $statusKeepOriginal = & $statusKeepModule { ${function:Get-BRAVOOperationStatusKeepReason} }
+        try {
+            & $statusKeepModule {
+                param($Original, $Root)
+                $script:SelfTestKeepOriginal = $Original
+                $script:SelfTestKeepRoot = $Root
+                $script:SelfTestKeepCalls = 0
+                function script:Get-BRAVOOperationStatusKeepReason {
+                    param($Path, $NewStatus, $StartedAt)
+                    $script:SelfTestKeepCalls++
+                    $reason = & $script:SelfTestKeepOriginal -Path $Path -NewStatus $NewStatus -StartedAt $StartedAt
+                    if ($script:SelfTestKeepCalls -eq 1) {
+                        $script:OperationStatusWriteLockTimeoutMilliseconds = 100
+                        Write-BRAVOOperationStatus -StateRoot $script:SelfTestKeepRoot -Operation Maintenance -ExitCode 60 -StartedAt (Get-Date)
+                    }
+                    return $reason
+                }
+            } $statusKeepOriginal $statusKeepRoot
+            $statusKeepRace = Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 20 -StartedAt (Get-Date) -KeepStronger
+            $statusKeepRaceFinal = [string](Get-BRAVOOperationStatus -Path $statusKeepPath).State.status
+            if ([bool]$statusKeepRace.Written -or [string]$statusKeepRace.Reason -cne 'PreviousError' -or $statusKeepRaceFinal -cne 'ERROR') {
+                $statusKeepProblems += "race: written=$($statusKeepRace.Written) final=$statusKeepRaceFinal"
+            }
+        } finally {
+            & $statusKeepModule {
+                param($Original)
+                Set-Item -LiteralPath 'Function:script:Get-BRAVOOperationStatusKeepReason' -Value $Original
+                Remove-Variable -Name SelfTestKeepOriginal, SelfTestKeepRoot, SelfTestKeepCalls -Scope Script -ErrorAction SilentlyContinue
+            } $statusKeepOriginal
+        }
         # Файл зайнятий іншим записом: слабший результат відступає, справжній пишеться.
         & $statusKeepModule { $script:OperationStatusWriteLockTimeoutMilliseconds = 200 }
         $statusKeepHeld = New-Object IO.FileStream("$statusKeepPath.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
