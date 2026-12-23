@@ -12,6 +12,7 @@
         'Get-BRAVOOperatorPublicIpLine',
         'Format-BRAVOOperatorVersionLine',
         'Format-BRAVOOperatorStatusLine',
+        'Format-BRAVOOperatorStageLines',
         'New-BRAVOOperatorNotificationMessage',
         'ConvertTo-DiscordNotificationText',
         'Split-DiscordNotificationText',

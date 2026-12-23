@@ -4956,7 +4956,7 @@ function Get-BRAVOHealthIssueActionText {
         return [string]$firstIssue[0].ActionText
     }
     switch ([string]$firstIssue[0].Kind) {
-        "Service" { return "запустити або перевірити службу $($firstIssue[0].Component)" }
+        "Service" { return "запустити або перевірити службу $([string]$firstIssue[0].Component -replace '^Служба\s+', '')" }
         { $_ -in @("LocalBackup", "LocalBackupGeneration") } { return "перевірити виконання BRAVO_ARCHIV" }
         { $_ -in @("SFTPArchive", "SFTPSynchronization", "SFTPConnection") } { return "перевірити SFTP-з'єднання та останній запуск BRAVO_ARCHIV" }
         { $_ -in @("SMBArchive", "SMBConnection") } { return "перевірити NAS/SMB доступ і останній запуск BRAVO_ARCHIV" }
@@ -5044,6 +5044,17 @@ function New-SlackAlertMessage {
     # Перелік компонентів уже в шапці причин; тут — лише лічильники
     # (окремий :package:-рядок з тим самим переліком був третім дублем).
     $resultLines.Add(":pushpin: Проблемних компонентів: $($problemComponentNames.Count) · перевірок: $($Issues.Count)")
+    # Стан КОЖНОЇ перевірки прогону, а не лише проблемних: інакше з алерту не
+    # видно, чи справні решта копій і напрямків. Джерело — журнал фактично
+    # виконаних кроків. Блок стоїть перед подробицями, щоб скорочення
+    # довгого повідомлення його не відкинуло. Get-Variable: функцію викликають
+    # і поза основним потоком (StrictMode).
+    $healthStageHistory = Get-Variable -Name BRAVOHealthStepHistory -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    # .ToArray(): @(<List[object]>) кидає ArgumentException у PowerShell 5.1.
+    $healthStages = if ($null -ne $healthStageHistory) { $healthStageHistory.ToArray() } else { @() }
+    foreach ($stageLine in @(Format-BRAVOOperatorStageLines -Stages $healthStages -Title 'Стан перевірок:')) {
+        $resultLines.Add($stageLine)
+    }
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
         $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }

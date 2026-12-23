@@ -6175,7 +6175,7 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
         -InstitutionCode "00000000" `
         -HostInformation $notifyHostPublic `
         -ResultLines @(
-            "Виконано:",
+            "Стан етапів:",
             ":white_check_mark: Реставрація — за планом",
             ":white_check_mark: .md-файли — перевірено",
             ":white_check_mark: Інтервали ID — у нормі",
@@ -7079,7 +7079,7 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
     $egressMaintenanceText = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1'), [Text.Encoding]::UTF8)
     $egressSlackModule = New-BRAVOSelfTestRuntimeModule `
         -SourceText $egressMaintenanceText `
-        -FunctionNames @('Send-SlackAlert')
+        -FunctionNames @('Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines')
     Register-BRAVOEgressSecretSource -Resolver (& { param($ClosureSecret) { , @($ClosureSecret) }.GetNewClosure() } $egressPlantedArchiveValue)
     $egressSlackProbe = & $egressSlackModule {
         param($Secret, $UrlToken)
@@ -7835,7 +7835,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         (Join-Path $root "modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1"), [Text.Encoding]::UTF8)
     $sendSlackAlertTestModule = New-BRAVOSelfTestRuntimeModule `
         -SourceText $maintenanceRuntimeSourceForSeverity `
-        -FunctionNames @('Send-SlackAlert', 'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage')
+        -FunctionNames @('Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines', 'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage')
 
     function Invoke-MaintenanceSeverityLifecycleScenario {
         param([scriptblock]$SendCalls)
@@ -8040,7 +8040,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     try {
         $earlyExitAlertModule = New-BRAVOSelfTestRuntimeModule `
             -SourceText $maintenanceRuntimeSourceForSeverity `
-            -FunctionNames @('Send-SlackAlert', 'Send-FinalReport', 'Send-BRAVOMaintenanceEarlyExitAlerts', 'Send-BRAVOMaintenanceSkippedRunAlert', 'Get-BRAVOMaintenanceCriticalAlertMessage')
+            -FunctionNames @('Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines', 'Send-FinalReport', 'Send-BRAVOMaintenanceEarlyExitAlerts', 'Send-BRAVOMaintenanceSkippedRunAlert', 'Get-BRAVOMaintenanceCriticalAlertMessage')
     } catch {
         $earlyExitAlertModuleError = $_.Exception.Message
     }
@@ -8407,7 +8407,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         function Get-MaintenanceFreeSpaceInlineText { return ":floppy_disk: C: 100 ГБ · поріг: 20 ГБ" }
         function New-BRAVOMaintenanceCompletedLines {
             param($LastRestoreText, $FreeSpaceInlineText, $TraceCountText, $ExchangeCountText)
-            return @("Виконано:", ":white_check_mark: Реставрація — за планом")
+            return @("Стан етапів:", ":white_check_mark: Реставрація — за планом")
         }
         function Format-BRAVOUkrainianCount { param([int]$Count, [string]$One, [string]$Few, [string]$Many) return "$Count" }
         function Resolve-BRAVONotificationRoute {
@@ -8464,8 +8464,8 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         -FunctionNames @('Get-BRAVOMaintenanceFinalReportCheckLines', 'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage')
     $completedLinesScenarios = @(
         @{ Name = 'Zero'; Lines = @() },
-        @{ Name = 'One'; Lines = @('Виконано:') },
-        @{ Name = 'Many'; Lines = @('Виконано:', ':white_check_mark: Реставрація — за планом', ':floppy_disk: C: 100 ГБ') }
+        @{ Name = 'One'; Lines = @('Стан етапів:') },
+        @{ Name = 'Many'; Lines = @('Стан етапів:', ':white_check_mark: Реставрація — за планом', ':floppy_disk: C: 100 ГБ') }
     )
     foreach ($completedLinesScenario in $completedLinesScenarios) {
         $completedLinesCapture = & $completedLinesModule {
@@ -8681,11 +8681,11 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     # ID — без статусів реставрації/.md/trace/очистки/вільного місця, без
     # проблемних етапів і без попереджень з NotificationAlertQueue. Реальні
     # Test-RangeIdUsage, Send-SlackAlert, Send-FinalReport і побудова блоку
-    # "Виконано:"; стабами лише транспорт і рендер.
+    # "Стан етапів:"; стабами лише транспорт і рендер.
     $rangeIdFinalReportModule = New-BRAVOSelfTestRuntimeModule `
         -SourceText $maintenanceRuntimeSourceForSeverity `
         -FunctionNames @(
-            'Test-RangeIdUsage', 'Send-SlackAlert',
+            'Test-RangeIdUsage', 'Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines',
             'Get-BRAVOMaintenanceStepOutcome', 'New-BRAVOMaintenanceCompletedLines',
             'Get-BRAVOMaintenanceFinalReportCheckLines', 'Get-BRAVOMaintenanceFinalReportCheckLinesSafe',
             'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage'
@@ -8777,7 +8777,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
             'Перевищено поріг використання діапазонів ID (80%): 1 діапазон.',
             'range_test_A: 84.22%',
             'Тестове попередження з черги сповіщень',
-            'Виконано:',
+            'Стан етапів:',
             ':white_check_mark: Реставрація — за планом',
             ':white_check_mark: .md-файли — перевірено',
             ':warning: Інтервали ID — перевищено поріг 80%: 1',
@@ -8818,7 +8818,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                 $rangeIdFinalReportCapture.DeliveredCount -eq 1 -and
                 $rangeIdFinalReportCapture.Text.Contains('range_test_A: 84.22%') -and
                 $rangeIdFinalReportCapture.Text.Contains('Тестове попередження з черги сповіщень') -and
-                -not $rangeIdFinalReportCapture.Text.Contains('Виконано:')
+                -not $rangeIdFinalReportCapture.Text.Contains('Стан етапів:')
             ) `
             -Name 'Maintenance/FinalReportCheckLinesFailureKeepsAlert' `
             -Failure "збій побудови блоку статусів не повинен забирати саме сповіщення про проблему; доставлено: $($rangeIdFinalReportCapture.DeliveredCount), текст: $($rangeIdFinalReportCapture.Text)"
@@ -26550,7 +26550,7 @@ $result = [ordered]@{
                 'Write-Log', 'Get-BRAVOMaintenanceResolvedExitCode',
                 'Test-BRAVOMaintenanceSevenZipArchiveIntegrity',
                 'Add-BRAVOMaintenanceLegacyBomFallbackAlert',
-                'Send-SlackAlert', 'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage'
+                'Send-SlackAlert', 'Get-BRAVOMaintenanceInterimStageLines', 'Send-FinalReport', 'Get-BRAVOMaintenanceCriticalAlertMessage'
             )
         $t006MaintenanceScenario = {
             param([string[]]$ArchiveNames, [string]$Secret)
@@ -36127,8 +36127,9 @@ function Write-BRAVOLog {
     $maintenanceCompletedTraceFailedText = ($maintenanceCompletedTraceFailed -join "`n")
     Test-BRAVOCondition `
         -Condition (
-            $maintenanceCompletedTraceFailedText.Contains(':x: Trace — архів не пройшов 7z t') -and
-            -not $maintenanceCompletedTraceFailedText.Contains(':white_check_mark: Trace') -and
+            $maintenanceCompletedTraceFailedText.Contains(':x: Trace: архів і SFTP — архів не пройшов 7z t') -and
+            $maintenanceCompletedTraceFailedText.Contains(':white_check_mark: Trace — оброблено 1 файл') -and
+            -not $maintenanceCompletedTraceFailedText.Contains(':white_check_mark: Trace: архів') -and
             # Етап зі списку НЕ дублюється в блоці "Також потребує уваги" —
             # він уже показаний з ❌ і причиною (компактність на мобільних).
             -not $maintenanceCompletedTraceFailedText.Contains('Також потребує уваги')
@@ -36184,13 +36185,14 @@ function Write-BRAVOLog {
     Test-BRAVOCondition `
         -Condition (
             $maintenanceCompletedQuotaSkipText.Contains(':fast_forward: Реставрація — цього тижня вже виконано примусову · :arrows_counterclockwise: остання: 22.08.2026 22:14') -and
-            # Решта етапів при SKIPPED лишаються прихованими — інакше блок
-            # засмічується рядками "вимкнено".
-            -not $maintenanceCompletedQuotaSkipText.Contains('Очистка') -and
+            # Кожен етап видно завжди: пропущений — із причиною, а той, до
+            # якого не дійшло, — «не виконано» (вимога власника 2026-12-23).
+            $maintenanceCompletedQuotaSkipText.Contains(':fast_forward: Очистка — вимкнено') -and
+            $maintenanceCompletedQuotaSkipText.Contains(':fast_forward: Trace — не виконано') -and
             -not $maintenanceCompletedQuotaSkipText.Contains('Також потребує уваги')
         ) `
         -Name 'Maintenance/CompletedLinesShowSkippedRestoreWithReason' `
-        -Failure "пропущена реставрація має показуватись ⏭️ з причиною і датою останньої, а інші SKIPPED-етапи лишатись прихованими; отримано:`n$maintenanceCompletedQuotaSkipText"
+        -Failure "пропущена реставрація має показуватись ⏭️ з причиною і датою останньої, а інші етапи — зі станом «вимкнено»/«не виконано»; отримано:`n$maintenanceCompletedQuotaSkipText"
 
     # Реальний статус етапу перекриває SKIPPED-показ: якщо реставрація
     # ВИКОНУВАЛАСЬ і впала, рядок мусить бути ❌, а не ⏭️.
@@ -36203,10 +36205,233 @@ function Write-BRAVOLog {
     Test-BRAVOCondition `
         -Condition (
             $maintenanceCompletedRestoreFailedText.Contains(':x: Реставрація — bravocmd exit=-1') -and
-            -not $maintenanceCompletedRestoreFailedText.Contains(':fast_forward:')
+            -not $maintenanceCompletedRestoreFailedText.Contains(':fast_forward: Реставрація')
         ) `
         -Name 'Maintenance/CompletedLinesRealStatusOverridesSkippedFallback' `
         -Failure "фактичний FAIL реставрації має перекривати SKIPPED-показ; отримано:`n$maintenanceCompletedRestoreFailedText"
+
+    # --- Стан КОЖНОГО етапу видно незалежно від помилок (2026-12-23) ---
+    $stageLines = @(Format-BRAVOOperatorStageLines -Stages @(
+        [ordered]@{ name = 'Перший'; status = 'OK'; details = $null },
+        [pscustomobject]@{ Name = 'Другий'; Status = 'ERROR'; Details = "проблем: 2`r`nдруга" },
+        @{ name = 'Третій'; status = 'SKIPPED' },
+        @{ name = 'Четвертий'; status = 'NOT_RUN' },
+        @{ name = 'Пʼятий'; status = 'UNKNOWN' },
+        @{ name = 'Шостий'; status = 'WARN'; details = ('д' * 500) }))
+    Test-BRAVOCondition `
+        -Condition (
+            $stageLines.Count -eq 7 -and
+            $stageLines[0] -ceq 'Стан етапів:' -and
+            $stageLines[1] -ceq ':white_check_mark: Перший' -and
+            $stageLines[2] -ceq ':x: Другий — проблем: 2 друга' -and
+            $stageLines[3] -ceq ':fast_forward: Третій — пропущено' -and
+            $stageLines[4] -ceq ':fast_forward: Четвертий — не виконано' -and
+            $stageLines[5] -ceq ':warning: Пʼятий — перевірте журнал' -and
+            $stageLines[6].Length -lt 150 -and $stageLines[6].EndsWith('…') -and
+            @(Format-BRAVOOperatorStageLines -Stages @()).Count -eq 0 -and
+            @(Format-BRAVOOperatorStageLines -Stages $null).Count -eq 0
+        ) `
+        -Name 'Notifications/StageLinesShowEveryStage' `
+        -Failure "блок етапів має містити кожен етап зі станом, а невідомий стан не вважати успіхом; отримано: $($stageLines -join ' | ')"
+
+    $longLineMessage = (@('Заголовок', ':cloud: ХМАРА', ('x' * 3000), 'Рядок після довгого', ':memo: Журнал: C:\LOGS\a.log') -join "`n")
+    $longLineLimited = Limit-BRAVONotificationPayload -Message $longLineMessage 3>$null
+    Test-BRAVOCondition `
+        -Condition (
+            $longLineLimited.Length -le 1800 -and
+            $longLineLimited.Contains('Рядок після довгого') -and
+            $longLineLimited.Contains(('x' * 200)) -and
+            $longLineLimited.Contains('Повідомлення скорочено') -and
+            ([regex]::Matches($longLineLimited, 'Журнал: C:')).Count -eq 1
+        ) `
+        -Name 'Notifications/LongLineDoesNotDropFollowingLines' `
+        -Failure "один задовгий рядок має вкоротитись сам, а не забрати все після себе; отримано: $longLineLimited"
+
+    $serviceEmojiText = ConvertTo-DiscordNotificationText -Message ':gear: СЛУЖБИ :information_source: x'
+    Test-BRAVOCondition `
+        -Condition ($serviceEmojiText -notmatch ':(gear|information_source):') `
+        -Name 'Notifications/ServiceAndInfoEmojiAreRendered' `
+        -Failure "емодзі :gear: і :information_source: мають перетворюватись; отримано: $serviceEmojiText"
+
+    # Подробиці про місце не забирають блок етапів (New-MaintenanceNotificationMessage).
+    $spaceStageModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $maintenanceScriptText `
+        -FunctionNames @('Get-BRAVOMaintenanceStepOutcome', 'New-BRAVOMaintenanceCompletedLines',
+            'Get-BRAVOMaintenanceInterimStageLines', 'New-MaintenanceNotificationMessage')
+    $spaceStageText = & $spaceStageModule {
+        Set-StrictMode -Version 2.0
+        $script:BRAVOMaintenanceStepLog = New-Object System.Collections.Generic.List[object]
+        $script:ScriptBuildId = 'self-test'; $script:ScriptVersion = 'self-test'; $script:ObjectName = 'TEST'
+        function Get-HostInformation { return $null }
+        function New-BRAVOOperatorNotificationMessage { param($ResultLines) return @($ResultLines) -join "`n" }
+        New-MaintenanceNotificationMessage -Title 'ПОМИЛКА' -TitleEmoji ':x:' -Severity CRITICAL -Duration ([timespan]::Zero) -LogPath 'x.log' -Details (@(
+            'Недостатньо вільного місця: диск D: залишилось 5 GB, потрібно мінімум 20 GB', 'зайвий рядок пояснення') +
+            @(Get-BRAVOMaintenanceInterimStageLines -FailingStepName 'Перевірка вільного місця' -FailingStepDetails 'недостатньо місця'))
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $spaceStageText.Contains('Дефіцит: 15 ГБ') -and
+            -not $spaceStageText.Contains('зайвий рядок пояснення') -and
+            $spaceStageText.Contains(':x: Вільне місце — недостатньо місця') -and
+            $spaceStageText.Contains(':fast_forward: Реставрація — не виконано') -and
+            $spaceStageText.Contains(':fast_forward: Зупинка служб — не виконано') -and
+            $spaceStageText.Contains(':fast_forward: Відновлення стану служб — не виконано')
+        ) `
+        -Name 'Maintenance/SpaceAlertKeepsStageBlock' `
+        -Failure "сповіщення про нестачу місця має показувати стан усіх етапів; отримано: $spaceStageText"
+
+    # Алерт Health: справні перевірки видно поряд із проблемною, до подробиць.
+    $healthStageModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $healthScriptText `
+        -FunctionNames @('Get-HealthIssueComponentName', 'ConvertTo-NotificationLiteralText',
+            'Get-BRAVOHealthCollapsedCloudIssues', 'Get-BRAVOHealthIssueActionText', 'New-SlackAlertMessage')
+    $healthStageText = & $healthStageModule {
+        Set-StrictMode -Version Latest
+        $script:NotificationProvider = 'discord'
+        $global:ScriptVersion = 'self-test'; $global:ScriptBuildId = 'self-test'
+        $backupMonitoring = [pscustomobject]@{ MaxBackupAgeHours = 24; InstitutionName = 'TEST'; InstitutionCode = '0'; SFTP = [pscustomobject]@{ Enabled = $false; CheckBAZASynchronization = $false } }
+        $bazaAppLocalHealthEnabled = $false; $bazaWWWLocalHealthEnabled = $false; $bazaAppSFTPHealthEnabled = $false; $bazaWWWSFTPHealthEnabled = $false
+        $healthCheckStarted = Get-Date; $healthLogFile = 'self-test.log'
+        $script:healthLatestArchives = @{}
+        $script:BRAVOHealthStepHistory = New-Object System.Collections.Generic.List[object]
+        $script:BRAVOHealthStepHistory.Add([ordered]@{ name = 'Керовані служби'; status = 'ERROR'; details = 'проблем: 1' })
+        $script:BRAVOHealthStepHistory.Add([ordered]@{ name = 'Локальні резервні копії'; status = 'OK'; details = $null })
+        $script:BRAVOHealthStepHistory.Add([ordered]@{ name = 'NAS/SMB'; status = 'OK'; details = $null })
+        function Get-HostInformation { return $null }
+        function Get-BRAVOHealthLatestBackupSummary { return [pscustomobject]@{ Found = $false; TimestampText = 'немає'; AgeText = ''; ComponentLines = @() } }
+        function New-BRAVOOperatorNotificationMessage { param($ActionText, $ResultLines) return (@($ActionText) + @($ResultLines)) -join "`n" }
+        New-SlackAlertMessage -Duration ([timespan]::FromSeconds(1)) -Issues @([pscustomobject]@{
+            Kind = 'Service'; Component = 'Служба exchangAPI'; Reason = 'не запущена'; FileName = ''; LastWriteTime = $null; SizeBytes = $null; Location = 'exchangAPI' })
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $healthStageText.Contains(':x: Керовані служби — проблем: 1') -and
+            $healthStageText.Contains(':white_check_mark: Локальні резервні копії') -and
+            $healthStageText.Contains(':white_check_mark: NAS/SMB') -and
+            $healthStageText.IndexOf('Стан перевірок:') -lt $healthStageText.IndexOf('СЛУЖБИ') -and
+            $healthStageText.Contains('перевірити службу exchangAPI')
+        ) `
+        -Name 'Health/AlertShowsEveryCheckState' `
+        -Failure "алерт Health має показувати стан кожної перевірки перед подробицями; отримано: $healthStageText"
+
+    $restoreStageModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText ([IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1'), [Text.Encoding]::UTF8)) `
+        -FunctionNames @('Get-BRAVODataRestoreStageLines')
+    $restoreStageText = & $restoreStageModule {
+        (@(Get-BRAVODataRestoreStageLines -ComponentResults @(
+            [pscustomobject]@{ Component = 'MODEL'; Status = 'RESTORED'; Detail = '' },
+            [pscustomobject]@{ Component = 'BLOG'; Status = 'FAILED'; Detail = 'хеш не збігся' },
+            [pscustomobject]@{ Component = 'BRAVOEXCH'; Status = 'NOT_RUN'; Detail = 'очікує' })) +
+            @(Get-BRAVODataRestoreStageLines -ComponentResults @())) -join "`n"
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $restoreStageText.Contains(':white_check_mark: MODEL — відновлено') -and
+            $restoreStageText.Contains(':x: BLOG — помилка: хеш не збігся') -and
+            $restoreStageText.Contains(':fast_forward: BRAVOEXCH — не виконано') -and
+            $restoreStageText.Contains(':fast_forward: Відновлення компонентів — не розпочато')
+        ) `
+        -Name 'DataRestore/NotificationShowsEveryComponentState' `
+        -Failure "сповіщення відновлення має показувати стан кожного компонента; отримано: $restoreStageText"
+
+    # Сповіщення про несумісні імена йде ПІСЛЯ етапів, один раз, із їхнім станом.
+    $pendingNamesModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $archiveScriptText `
+        -FunctionNames @('Write-BAZARemoteNameCompatibilityAudit', 'Send-BRAVOPendingIncompatibleNameAlerts', 'Get-BRAVOIncompatibleNamesAlertStatePath', 'Clear-BRAVOIncompatibleNamesAlertState')
+    $pendingNamesResult = & $pendingNamesModule {
+        Set-StrictMode -Version 2.0
+        $script:pendingIncompatibleNameAlerts = New-Object System.Collections.Generic.List[object]
+        $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
+        $script:sentNames = New-Object System.Collections.Generic.List[object]
+        function Write-BRAVOLog { param($Component, $Message, $Level, [switch]$NoConsole) }
+        function Send-BAZAIncompatibleNameAlert { param($Issues, $ComponentName, $Stages, $RepeatStatePath) $script:sentNames.Add([pscustomobject]@{ Name = $ComponentName; Issues = @($Issues).Count; Stages = @($Stages).Count }) }
+        Write-BAZARemoteNameCompatibilityAudit -ComponentName 'BAZA_APP' -CompatibilityResult ([pscustomobject]@{ Success = $true; Error = $null; Issues = @(
+            [pscustomobject]@{ IsDirectory = $false; CharacterCount = 1; Utf8ByteCount = 300; MaximumUtf8Bytes = 246; Path = 'x' }) })
+        $before = $script:sentNames.Count
+        $script:BRAVOArchiveStepHistory.Add([ordered]@{ name = 'SFTP: BAZA_APP'; status = 'WARNING'; details = 'x' })
+        Send-BRAVOPendingIncompatibleNameAlerts
+        Send-BRAVOPendingIncompatibleNameAlerts
+        [pscustomobject]@{ Before = $before; Sent = @($script:sentNames.ToArray()) }
+    }
+    Test-BRAVOCondition `
+        -Condition (
+            $pendingNamesResult.Before -eq 0 -and $pendingNamesResult.Sent.Count -eq 1 -and
+            $pendingNamesResult.Sent[0].Name -eq 'BAZA_APP' -and $pendingNamesResult.Sent[0].Issues -eq 1 -and
+            $pendingNamesResult.Sent[0].Stages -eq 1 -and
+            ([regex]::Matches($archiveScriptText, '(?m)^\s+Send-BRAVOPendingIncompatibleNameAlerts\r?$')).Count -eq 3
+        ) `
+        -Name 'Archive/IncompatibleNamesAlertSentOnceAfterStages' `
+        -Failure "сповіщення про несумісні імена має йти один раз після етапів, зі станом етапів; отримано: $($pendingNamesResult | ConvertTo-Json -Depth 4 -Compress)"
+
+    # Той самий перелік — раз на добу; змінений, виправлений або недоставлений — одразу.
+    $repeatNamesRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_NAMES_ALERT_' + [guid]::NewGuid().ToString('N'))
+    $repeatNamesModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $archiveScriptText `
+        -FunctionNames @(
+            'Write-BAZARemoteNameCompatibilityAudit', 'Send-BRAVOPendingIncompatibleNameAlerts', 'Send-BAZAIncompatibleNameAlert',
+            'Get-BRAVOIncompatibleNamesAlertStatePath', 'Get-BRAVOIncompatibleNamesFingerprint', 'Test-BRAVOIncompatibleNamesAlertRepeated',
+            'Save-BRAVOIncompatibleNamesAlertState', 'Clear-BRAVOIncompatibleNamesAlertState'
+        )
+    try {
+        $repeatNamesResult = & $repeatNamesModule {
+            param($Root)
+            Set-StrictMode -Version 2.0
+            $stateRoot = $Root
+            $NoSlack = $false; $ScriptBuildId = 'self-test'; $global:ScriptVersion = 'self-test'
+            $script:notificationMode = 'discord'; $script:notificationProvider = 'discord'
+            $script:notificationProviderDisplayName = 'Discord'; $script:notificationRequestTimeoutSeconds = 5
+            $script:logFile = 'self-test.log'; $script:incompatibleNamesAlertRepeatHours = 23
+            $backupMonitoring = [pscustomobject]@{ InstitutionName = 'TEST'; InstitutionCode = '0'; NotificationRouting = @{}; NotificationCredentialTargets = @{} }
+            $operationsReportingSettings = @{ Enabled = $true }; $credentialSettings = [pscustomobject]@{ Targets = @{} }
+            $script:pendingIncompatibleNameAlerts = New-Object System.Collections.Generic.List[object]
+            $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
+            $script:sent = 0; $script:events = 0; $script:failDelivery = $false
+            function Write-BRAVOLog { param($Component, $Message, $Level, [switch]$NoConsole) }
+            function Get-HostInformation { return $null }
+            function Resolve-BRAVONotificationRoute { return 'alerts' }
+            function Resolve-BRAVONotificationEndpoint { return 'self-test-endpoint' }
+            function New-BRAVOOperatorNotificationMessage { return 'message' }
+            function ConvertTo-BRAVONotificationPayloadText { return ,@('message') }
+            function Protect-BRAVOLogSecret { param($Text) return $Text }
+            function Write-BRAVOStateFileAtomic { param($Path, $Text) [void](New-Item -ItemType Directory -Path (Split-Path -Path $Path -Parent) -Force); [IO.File]::WriteAllText($Path, $Text) }
+            function Send-BRAVONotificationChunks { if ($script:failDelivery) { throw 'self-test' }; $script:sent++ }
+            function Send-BRAVOOperationsEventSafely { $script:events++ }
+            function Invoke-Cycle {
+                param([string[]]$Paths = @())
+                $issues = @($Paths | ForEach-Object { [pscustomobject]@{ Path = $_; Name = $_; IsDirectory = $false; CharacterCount = 1; Utf8ByteCount = 300; MaximumUtf8Bytes = 246 } })
+                Write-BAZARemoteNameCompatibilityAudit -ComponentName 'BAZA_APP' -CompatibilityResult ([pscustomobject]@{ Success = $true; Error = $null; Issues = $issues })
+                $before = $script:sent
+                Send-BRAVOPendingIncompatibleNameAlerts
+                return ($script:sent - $before)
+            }
+            $statePath = Get-BRAVOIncompatibleNamesAlertStatePath -ComponentName 'BAZA_APP'
+            function Set-SentAge { param([double]$Hours)
+                $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+                [IO.File]::WriteAllText($statePath, (@{ Fingerprint = $state.Fingerprint; LastSentUtc = [datetime]::UtcNow.AddHours(-$Hours).ToString('o') } | ConvertTo-Json))
+            }
+            $script:failDelivery = $true
+            $undelivered = Invoke-Cycle -Paths 'a', 'b'
+            $script:failDelivery = $false
+            $steps = [ordered]@{
+                AfterFailedDelivery = Invoke-Cycle -Paths 'a', 'b'
+                SameReordered = Invoke-Cycle -Paths 'b', 'a'
+                Changed = Invoke-Cycle -Paths 'a', 'b', 'c'
+            }
+            Set-SentAge -Hours 22; $steps.Same22h = Invoke-Cycle -Paths 'a', 'b', 'c'
+            Set-SentAge -Hours 23.9; $steps.NextDay = Invoke-Cycle -Paths 'a', 'b', 'c'
+            Set-SentAge -Hours -5; $steps.FutureTime = Invoke-Cycle -Paths 'a', 'b', 'c'
+            [IO.File]::WriteAllText($statePath, '{broken'); $steps.BrokenState = Invoke-Cycle -Paths 'a', 'b', 'c'
+            $steps.Fixed = Invoke-Cycle
+            $steps.Returned = Invoke-Cycle -Paths 'a', 'b', 'c'
+            [pscustomobject]@{ Undelivered = $undelivered; Steps = ($steps.Values -join ','); Events = $script:events }
+        } $repeatNamesRoot
+    } finally {
+        if (Test-Path -LiteralPath $repeatNamesRoot) { Remove-Item -LiteralPath $repeatNamesRoot -Recurse -Force }
+    }
+    Test-BRAVOCondition `
+        -Condition ($repeatNamesResult.Undelivered -eq 0 -and $repeatNamesResult.Steps -eq '1,0,1,0,1,1,1,0,1' -and $repeatNamesResult.Events -eq 9) `
+        -Name 'Archive/IncompatibleNamesAlertRepeatsOncePerDay' `
+        -Failure "незмінний перелік несумісних імен має нагадуватися раз на добу, а змінений, недоставлений чи повернутий — одразу; подія Operations — щоциклу; отримано: $($repeatNamesResult | ConvertTo-Json -Compress)"
 
     # Емодзі ⏭️ мусить бути в мапі рендерера — інакше оператор побачить
     # сирий плейсхолдер ':fast_forward:' у Discord.
