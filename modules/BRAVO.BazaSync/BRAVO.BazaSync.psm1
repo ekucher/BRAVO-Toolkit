@@ -17,6 +17,12 @@ $archiveRuntimeManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Ar
 Import-Module -Name $archiveRuntimeManifest -ErrorAction Stop
 
 $script:BazaStateSchemaVersion = 1
+# Версія ПРАВИЛ Full Audit, за якими виставлено Verified. Записи, зроблені
+# старими правилами (до 2), могли хибно підтвердити файли каталогів, яких на
+# SFTP немає, тому стан із меншою версією отримує одну позачергову звірку.
+# Це додаткове поле стану, а не SchemaVersion: після відкату старіший
+# комплект має читати стан, а не вважати його пошкодженим.
+$script:BazaAuditRulesVersion = 2
 
 # =====================================================================
 # STATE: %ProgramData%\BRAVO\State\BAZA\<Component>.state.json
@@ -126,6 +132,8 @@ function New-BRAVOBazaEmptyState {
         # могло не відбутися — старим Verified-записам довіряти не можна,
         # доки Archive не заверше реконсиляцію і не збереже стан успішно.
         AuditReconciliationPending = $false
+        # 0 = жодного Full Audit за чинними правилами ще не було.
+        AuditRulesVersion = 0
         # Hashtable, не array: O(1) lookup за RelativePath — критично для
         # сотень тисяч файлів (план інкременту читає це на КОЖЕН локальний
         # файл, щоб вирішити trusted-skip чи candidate).
@@ -178,6 +186,8 @@ function Read-BRAVOBazaState {
             # Старі файли стану без цього поля -> $false (додаткове поле,
             # без підняття SchemaVersion).
             AuditReconciliationPending = [bool]$parsed.AuditReconciliationPending
+            # Немає поля -> 0: стан писали старі правила аудиту.
+            AuditRulesVersion = if ($null -ne $parsed.PSObject.Properties['AuditRulesVersion']) { [int]$parsed.AuditRulesVersion } else { 0 }
             Files = $filesHashtable
         }
         return [pscustomobject]@{ Exists = $true; Corrupt = $false; State = $state; Reason = $null }
@@ -209,6 +219,7 @@ function Save-BRAVOBazaState {
         LastSuccessfulSyncUtc = $State.LastSuccessfulSyncUtc
         LastFullAuditUtc = $State.LastFullAuditUtc
         AuditReconciliationPending = [bool]$State.AuditReconciliationPending
+        AuditRulesVersion = if ($null -ne $State.PSObject.Properties['AuditRulesVersion']) { [int]$State.AuditRulesVersion } else { 0 }
         Files = $State.Files
     }
     $temporaryPath = Join-Path $stateDirectory ('.BRAVO_BAZA_STATE_{0}.tmp' -f [guid]::NewGuid().ToString('N'))
@@ -255,14 +266,22 @@ function Get-BRAVOBazaLocalSnapshot {
 
     $snapshotUtc = (Get-Date).ToUniversalTime()
     $entries = @{}
+    # Приховані/системні файли не передаються, але й не зникають безслідно:
+    # лічильник і кілька прикладів ідуть у журнал викликача.
+    $hiddenSystemSkipped = 0
+    $hiddenSystemExamples = New-Object System.Collections.Generic.List[string]
     if (-not [IO.Directory]::Exists($LocalDirectory)) {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = 0; HiddenSystemExamples = @(); Success = $false; Error = "каталог не знайдено: $LocalDirectory" }
     }
     try {
         $rootInfo = New-Object IO.DirectoryInfo($LocalDirectory)
         $normalizedRoot = $rootInfo.FullName.TrimEnd('\', '/')
         foreach ($file in $rootInfo.EnumerateFiles('*', [IO.SearchOption]::AllDirectories)) {
             if (([int]$file.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System)) -ne 0) {
+                $hiddenSystemSkipped++
+                if ($hiddenSystemExamples.Count -lt 3) {
+                    $hiddenSystemExamples.Add($file.FullName.Substring($normalizedRoot.Length).TrimStart('\', '/'))
+                }
                 continue
             }
             $relativePath = $file.FullName.Substring($normalizedRoot.Length).TrimStart('\', '/')
@@ -273,9 +292,9 @@ function Get-BRAVOBazaLocalSnapshot {
                 FullPath = $file.FullName
             }
         }
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $true; Error = $null }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $true; Error = $null }
     } catch {
-        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; Success = $false; Error = $_.Exception.Message }
+        return [pscustomobject]@{ SnapshotUtc = $snapshotUtc; Entries = $entries; HiddenSystemSkipped = $hiddenSystemSkipped; HiddenSystemExamples = $hiddenSystemExamples.ToArray(); Success = $false; Error = $_.Exception.Message }
     }
 }
 
@@ -527,6 +546,39 @@ function Get-BRAVOBazaExistingRemoteUploadOutcome {
     }
 }
 
+function Remove-BRAVOBazaStaleRemotePartial {
+    # Прибирає залишок '<ім'я>.filepart' обірваної передачі ПЕРЕД новою.
+    # WinSCP за ResumeSupport=On дописує наявний .filepart, не звіряючи його
+    # з локальним файлом: якщо файл між обривом і повтором змінився, у копії
+    # опинялася суміш двох версій з правильним розміром. Чиїй версії належить
+    # залишок, встановити неможливо, тому передача починається з нуля.
+    #
+    # Це ЄДИНИЙ вузький виняток із "двигун не видаляє файлів на SFTP": один
+    # точний шлях, лише незавершений файл самого WinSCP. Викликач зобов'язаний
+    # сам виключити справжній файл із такою назвою.
+    # Fail closed: Success=$false означає "передачу не починати".
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$Session,
+        [Parameter(Mandatory = $true)][string]$RemoteFullPath
+    )
+
+    $partialRemotePath = "$RemoteFullPath.filepart"
+    if (-not [bool]$Session.FileExists($partialRemotePath)) {
+        return [pscustomobject]@{ Success = $true; Error = $null }
+    }
+    # RemoveFiles приймає МАСКУ: без екранування 'doc[1].pdf.filepart' не
+    # знайшовся б, а '*' чи '?' в імені зачепив би сусідні файли.
+    $removalResult = $Session.RemoveFiles([WinSCP.RemotePath]::EscapeFileMask($partialRemotePath))
+    if (-not $removalResult.IsSuccess -or [bool]$Session.FileExists($partialRemotePath)) {
+        return [pscustomobject]@{
+            Success = $false
+            Error = "не вдалося видалити залишок попередньої передачі $partialRemotePath — файл не передано, щоб не змішати дві версії"
+        }
+    }
+    return [pscustomobject]@{ Success = $true; Error = $null }
+}
+
 function Invoke-BRAVOBazaFileUpload {
     # Один цільовий upload + легка remote-верифікація (розмір) — O(1) per
     # candidate, не O(усі файли). $Session — injectable (WinSCP.Session або
@@ -565,7 +617,10 @@ function Invoke-BRAVOBazaFileUpload {
         # розміру не сміє його мовчки скасувати. remote відсутній ->
         # звичайний upload; remote існує -> Outcome=AuditDrift (нуль
         # PutFiles, без перезапису).
-        [switch]$DisallowExistingRemoteRecovery
+        [switch]$DisallowExistingRemoteRecovery,
+        # Файли стану (ключ — RelativePath): захист справжнього файла з
+        # назвою '<ім'я>.filepart', якого локально вже немає.
+        [hashtable]$KnownFiles = @{}
     )
 
     $remoteRelative = $Entry.RelativePath.Replace('\', '/')
@@ -585,6 +640,17 @@ function Invoke-BRAVOBazaFileUpload {
         # керований BAZA remote root (див. OPERATIONS).
         $existingOutcome = Get-BRAVOBazaExistingRemoteUploadOutcome -Session $Session -Entry $Entry -RemoteFullPath $remoteFullPath -DisallowRecovery:$DisallowExistingRemoteRecovery
         if ($null -ne $existingOutcome) { return $existingOutcome }
+        if ((Test-Path -LiteralPath "$($Entry.FullPath).filepart") -or $KnownFiles.ContainsKey("$($Entry.RelativePath).filepart")) {
+            return [pscustomobject]@{
+                RelativePath = $Entry.RelativePath; Success = $false; Outcome = 'Failed'
+                Error = "у BAZA є окремий файл '$($Entry.RelativePath).filepart': його назва збігається з тимчасовою назвою передачі, тому файл не передано. Перейменуйте один із них."
+                Bytes = 0; RemoteSize = $null
+            }
+        }
+        $partialRemoval = Remove-BRAVOBazaStaleRemotePartial -Session $Session -RemoteFullPath $remoteFullPath
+        if (-not $partialRemoval.Success) {
+            return [pscustomobject]@{ RelativePath = $Entry.RelativePath; Success = $false; Outcome = 'Failed'; Error = $partialRemoval.Error; Bytes = 0; RemoteSize = $null }
+        }
         $transferOptions = New-Object WinSCP.TransferOptions
         $transferOptions.TransferMode = [WinSCP.TransferMode]::Binary
         # P1 (hardening round 2): resume вмикається ЯВНО, а не через
@@ -594,8 +660,10 @@ function Invoke-BRAVOBazaFileUpload {
         # (Test-BRAVOBazaRemoteNameCompatibility, ліміт файла 246 байт =
         # 255 - 9 байт ".filepart") — legacy-шлях так само працює в парі
         # resumesupport=on + ліміт 246. Свідомо НЕ вимикаємо resume заради
-        # "довших імен": обрив передачі великого BAZA-файлу без resume
-        # коштує дорожче, ніж 9 байт запасу в імені.
+        # "довших імен": без resume обірвана передача лишала б обрізаний
+        # файл одразу під остаточним ім'ям. Докачування між циклами немає
+        # (залишок видалено вище); у межах однієї передачі WinSCP після
+        # обриву зв'язку продовжує її сам.
         $transferOptions.ResumeSupport.State = [WinSCP.TransferResumeSupportState]::On
         $transferResult = $Session.PutFiles($Entry.FullPath, $remoteFullPath, $false, $transferOptions)
         if (-not $transferResult.IsSuccess) {
@@ -663,6 +731,10 @@ function New-BRAVOBazaSyncResult {
         # (це не транзієнтна помилка передачі, перезапуск сам по собі
         # нічого не виправить, доки оператор не скоротить ім'я).
         IncompatibleFiles = @()
+        # Приховані/системні файли, яких двигун не передає (лише видимість:
+        # на Status не впливають).
+        HiddenSystemSkipped = 0
+        HiddenSystemExamples = @()
         # P1 (hardening round 3): захист від перезапису наявних remote-файлів.
         # RecoveredRemote — кандидати, чий remote-шлях уже існував із ТИМ
         # САМИМ розміром (типово: crash-вікно "PutFiles встиг, Save-State ні")
@@ -749,7 +821,9 @@ function ConvertTo-BRAVOBazaFullAuditResult {
     # (кінцевий "\", змішані роздільники) — файл тоді помилково потрапляв
     # би в "already matching" замість "pending", і drift не виявлявся б.
     $normalizedRoot = ([IO.Path]::GetFullPath($LocalDirectory)).TrimEnd('\', '/')
-    $pendingRelativePaths = New-Object System.Collections.Generic.HashSet[string]
+    $rootPrefix = $normalizedRoot + '\'
+    $pendingRelativePaths = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $missingDirectories = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     # P1 (round 4): pending-вердикт БІЛЬШЕ НЕ втрачається редукцією до
     # "already matching": PendingItems зберігає RelativePath + Action
     # (UploadNew/UploadUpdate з WinSCP ComparisonDifference) + Reason, щоб
@@ -757,22 +831,57 @@ function ConvertTo-BRAVOBazaFullAuditResult {
     # AlreadyRemote same-size recovery для явно pending кандидатів.
     $pendingItems = New-Object System.Collections.Generic.List[object]
     foreach ($pendingFile in $PendingFiles) {
-        if ([bool]$pendingFile.IsDirectory) { continue }
+        # "Збігається" нижче означає лише "різниці немає", тому жодну різницю
+        # не можна мовчки пропустити: непередані файли стали б Verified.
+        # Різниця, яку не вдалося зіставити з файлами, — провал аудиту.
         $rawPath = [string]$pendingFile.Path
-        if ([string]::IsNullOrWhiteSpace($rawPath)) { continue }
-        $absolutePath = try { [IO.Path]::GetFullPath($rawPath) } catch { $rawPath }
-        if (-not $absolutePath.StartsWith($normalizedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $pendingAction = if ($null -ne $pendingFile.PSObject.Properties['Action']) { [string]$pendingFile.Action } else { $null }
+        $absolutePath = if ([string]::IsNullOrWhiteSpace($rawPath)) { '' } else {
+            try { ([IO.Path]::GetFullPath($rawPath)).TrimEnd('\', '/') } catch { '' }
+        }
+        $isDirectory = [bool]$pendingFile.IsDirectory
+        if (-not $absolutePath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            ($isDirectory -and $pendingAction -ne 'UploadNew')) {
+            return [pscustomobject]@{
+                Success = $false
+                Error = "різницю порівняння не вдалося зіставити з файлами $normalizedRoot (шлях: '$rawPath', дія: '$pendingAction', каталог: $isDirectory) — результат аудиту не враховано"
+                AlreadyMatchingRelativePaths = @(); LocalSizes = @{}; LastWriteTimesUtc = @{}
+                PendingItems = @()
+            }
+        }
+        $relative = $absolutePath.Substring($rootPrefix.Length)
+        if ($isDirectory) {
+            # Відсутній на SFTP каталог WinSCP повертає ОДНІЄЮ різницею, без
+            # його файлів: їх додає цикл нижче.
+            [void]$missingDirectories.Add($relative)
             continue
         }
-        $relative = $absolutePath.Substring($normalizedRoot.Length).TrimStart('\', '/')
         [void]$pendingRelativePaths.Add($relative)
-        $pendingAction = if ($null -ne $pendingFile.PSObject.Properties['Action']) { [string]$pendingFile.Action } else { $null }
         $pendingReason = if ($null -ne $pendingFile.PSObject.Properties['Reason']) { [string]$pendingFile.Reason } else { $null }
         [void]$pendingItems.Add([pscustomobject]@{
             RelativePath = $relative
             Action = $pendingAction
             Reason = $pendingReason
         })
+    }
+    if ($missingDirectories.Count -gt 0) {
+        # Один прохід за батьківськими каталогами кожного файла, а не
+        # "каталоги x файли": і тих, і тих можуть бути тисячі.
+        foreach ($relativePath in $LocalSnapshot.Entries.Keys) {
+            $parentPath = [string]$relativePath
+            while (($separatorIndex = $parentPath.LastIndexOf('\')) -gt 0) {
+                $parentPath = $parentPath.Substring(0, $separatorIndex)
+                if (-not $missingDirectories.Contains($parentPath)) { continue }
+                if ($pendingRelativePaths.Add([string]$relativePath)) {
+                    [void]$pendingItems.Add([pscustomobject]@{
+                        RelativePath = [string]$relativePath
+                        Action = 'UploadNew'
+                        Reason = 'каталог відсутній у хмарі'
+                    })
+                }
+                break
+            }
+        }
     }
 
     $alreadyMatching = New-Object System.Collections.Generic.List[string]
@@ -946,6 +1055,7 @@ function Invoke-BRAVOBazaSynchronization {
             }
         }
         $state.LastFullAuditUtc = $startedUtc.ToString('o')
+        $state.AuditRulesVersion = $script:BazaAuditRulesVersion
         $isFirstRun = $false
         $bootstrapPerformed = $true
         $fullAuditSucceededThisCycle = $true
@@ -1019,7 +1129,11 @@ function Invoke-BRAVOBazaSynchronization {
         # цикл). FullAuditEveryDays <= 0 вимикає періодичний шлях;
         # лишається лише bootstrap першого запуску.
         $fullAuditOverdue = $false
-        if (-not $isFirstRun -and ($ForceFullAudit -or $auditReconciliationForced)) {
+        # Стан, підтверджений старими правилами аудиту, звіряється один раз
+        # незалежно від FullAuditEveryDays: інакше хибні Verified лишалися б
+        # до наступного планового аудиту, а за вимкненого аудиту — назавжди.
+        $auditRulesOutdated = ([int]$state.AuditRulesVersion -lt $script:BazaAuditRulesVersion)
+        if (-not $isFirstRun -and ($ForceFullAudit -or $auditReconciliationForced -or $auditRulesOutdated)) {
             $fullAuditOverdue = $true
         } elseif (-not $isFirstRun -and $FullAuditEveryDays -gt 0) {
             $lastFullAuditUtc = $null
@@ -1166,6 +1280,7 @@ function Invoke-BRAVOBazaSynchronization {
                         }
                     }
                     $state.LastFullAuditUtc = $startedUtc.ToString('o')
+                    $state.AuditRulesVersion = $script:BazaAuditRulesVersion
                     $bootstrapPerformed = $true
                     # P1-2 (round 6): результати audit інтегровано в
                     # пам'ять — маркер знімається В ПАМ'ЯТІ; на диск false
@@ -1186,6 +1301,8 @@ function Invoke-BRAVOBazaSynchronization {
     $result = New-BRAVOBazaSyncResult -Component $Component -CycleId $cycleId -StartedUtc $startedUtc -CutoffUtc $cutoffUtc
     $result.Bootstrap = $bootstrapPerformed
     $result.DiscoveredWithinCutoff = $snapshot.Entries.Count
+    $result.HiddenSystemSkipped = $snapshot.HiddenSystemSkipped
+    $result.HiddenSystemExamples = $snapshot.HiddenSystemExamples
     $result.CutoffSnapshotRelativePaths = @($snapshot.Entries.Keys)
     $result.AlreadyVerified = $plan.TrustedSkip.Count
     $result.MutationViolations = $plan.MutationViolations
@@ -1260,7 +1377,7 @@ function Invoke-BRAVOBazaSynchronization {
             [string]$candidateStateEntry.BlockReason -eq 'AuditDrift'
         )
         $recoveryDisallowed = ($null -ne $candidateAuditPending) -or $persistedAuditBlock
-        $uploadOutcome = Invoke-BRAVOBazaFileUpload -Session $Session -Entry $candidate -LocalDirectory $LocalDirectory -RemoteRootPath $RemoteRootPath -DisallowExistingRemoteRecovery:$recoveryDisallowed
+        $uploadOutcome = Invoke-BRAVOBazaFileUpload -Session $Session -Entry $candidate -LocalDirectory $LocalDirectory -RemoteRootPath $RemoteRootPath -DisallowExistingRemoteRecovery:$recoveryDisallowed -KnownFiles $state.Files
         if ($uploadOutcome.Outcome -eq 'AuditDrift') {
             $blockAction = if ($null -ne $candidateAuditPending) {
                 $candidateAuditPending.Action
@@ -1466,10 +1583,14 @@ function Invoke-BRAVOBazaSynchronization {
         # маркер AuditReconciliationPending (round 6) у такому випадку
         # лишається true на диску, і наступний цикл реконсилюється
         # fail-closed замість довіри застарілим Verified-записам.
-        if ($result.Status -eq 'COMPLETE') {
+        # MUTATION_AUTO_ARCHIVED так само: стару версію вже перейменовано, але
+        # запис не прибрано зі стану, тож наступний цикл знову побачить
+        # мутацію і нову версію НЕ передасть, доки стан не запишеться.
+        if ($result.Status -in @('COMPLETE', 'MUTATION_AUTO_ARCHIVED')) {
             $result.Status = 'INCOMPLETE'
         }
-        $result.Error = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $stateSaveError = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $result.Error = if ([string]::IsNullOrWhiteSpace([string]$result.Error)) { $stateSaveError } else { "$($result.Error); $stateSaveError" }
     }
 
     # P1-3/SKIPPED_CONCURRENT hardening: LastSuccessfulSyncUtc З ЦЬОГО
@@ -2037,7 +2158,9 @@ function Invoke-BRAVOBazaMutationAcceptanceCore {
         $remoteFullPath = ($RemoteRootPath.TrimEnd('/') + '/' + $acceptPath.Replace('\', '/'))
         try {
             if ($Session.FileExists($remoteFullPath)) {
-                $Session.MoveFile($remoteFullPath, $remoteFullPath + $renameSuffix)
+                # Джерело MoveFile WinSCP трактує як маску: без екранування
+                # `doc[1].pdf` збіглося б із сусіднім `doc1.pdf` (#366).
+                $Session.MoveFile([WinSCP.RemotePath]::EscapeFileMask($remoteFullPath), $remoteFullPath + $renameSuffix)
                 $result.RenamedRemote += [pscustomobject]@{ RelativePath = $acceptPath; RemotePath = $remoteFullPath; RenamedTo = $remoteFullPath + $renameSuffix }
             } else {
                 # Remote відсутній (нетиповий стан: state вірив, файлу
@@ -2303,6 +2426,7 @@ Export-ModuleMember -Function @(
     'Test-BRAVOBazaRemoteNameCompatibility',
     'Test-BRAVOBazaRemoteDirectoryExists',
     'New-BRAVOBazaRemoteDirectoryRecursive',
+    'Remove-BRAVOBazaStaleRemotePartial',
     'Invoke-BRAVOBazaFileUpload',
     'New-BRAVOBazaSyncResult',
     'ConvertTo-BRAVOBazaFullAuditResult',

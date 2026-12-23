@@ -271,6 +271,21 @@ function Complete-BRAVOProcessOutputCapture { BRAVO.Compatibility\Complete-BRAVO
             [string]$taSendSession.State.LastResumeSupportState -eq 'On'
         ) -Name 'TraceArchive/SftpPublishGoesThroughVerifiedTempName' -Failure "успішна публікація: передача у .new (Resume=On), verify, звільнення старої версії, rename, фінальний розмір 300/140; факт: $($taSendResult.Error)"
 
+        # --- 5.2.7-rc.2: залишок .new.filepart старої версії добового архіву
+        # не докачується новою; невдале видалення зупиняє передачу. ---
+        $taSendPartialSession = New-BRAVOSelfTestFakeBazaSession
+        $taSendPartialSession.State.RemoteSizes['/trace/Trace_20260815.mdz.new.filepart'] = [int64]50
+        $taSendPartialResult = & $traceArchiveModule { param($s, $a, $sc, $d) Send-BRAVOTraceArchive -Session $s -ArchivePath $a -SidecarPath $sc -RemoteDirectory $d } $taSendPartialSession $taSendArchive $taSendSidecar 'trace'
+        $taSendPartialFailSession = New-BRAVOSelfTestFakeBazaSession -RemoveFilesShouldFail
+        $taSendPartialFailSession.State.RemoteSizes['/trace/Trace_20260815.mdz.new.filepart'] = [int64]50
+        $taSendPartialFailResult = & $traceArchiveModule { param($s, $a, $sc, $d) Send-BRAVOTraceArchive -Session $s -ArchivePath $a -SidecarPath $sc -RemoteDirectory $d } $taSendPartialFailSession $taSendArchive $taSendSidecar 'trace'
+        Test-BRAVOCondition -Condition (
+            $taSendPartialResult.Success -eq $true -and
+            -not $taSendPartialSession.State.RemoteSizes.ContainsKey('/trace/Trace_20260815.mdz.new.filepart') -and
+            $taSendPartialFailResult.Success -eq $false -and
+            $taSendPartialFailSession.State.PutFilesCallCount -eq 0
+        ) -Name 'TraceArchive/SftpStalePartialIsRemovedBeforeTransfer' -Failure "залишок .new.filepart має бути видалений до передачі, а збій видалення — зупинити її; ok=$($taSendPartialResult.Success), fail=$($taSendPartialFailResult.Success)/$($taSendPartialFailSession.State.PutFilesCallCount)"
+
         # --- РЕГРЕСІЯ (реальний HOST-11): remote-каталог /trace/ не існував,
         # session.PutFiles його НЕ створює, і кожен прогін падав із
         # "Cannot create remote file '/trace/....new.filepart'. No such file

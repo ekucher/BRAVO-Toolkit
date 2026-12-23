@@ -259,9 +259,10 @@ $script:notificationProviderDisplayName = if ($script:notificationProvider -eq "
 } else {
     "Slack"
 }
-# -SyncBAZA can emit an alert about objects which will never be uploaded.
-# Load its webhook too, but treat a missing webhook as a notification error,
-# not as a reason to stop the synchronization itself.
+# -SyncBAZA can emit an alert too: automatic archiving of changed files, and
+# (explicit Legacy mode only) names which can never be uploaded. Load its
+# webhook, but treat a missing webhook as a notification error, not as a
+# reason to stop the synchronization itself.
 $notificationCredentialRequired = $script:notificationMode -ne "none"
 $credentialHelperLoaded = $false
 
@@ -4914,6 +4915,72 @@ function Send-BAZAIncompatibleNameAlert {
     }
 }
 
+function Send-BAZAAutoArchiveAlert {
+    # -SyncBAZA виконує авто-архівування сам і прибирає запис зі стану, тому
+    # пізніший Health бачить уже COMPLETE і мовчить. Подію повідомляє той, хто
+    # її виконав: одне сповіщення на цикл, у якому щось заархівовано.
+    # Щоцикла не повторюється: наступний цикл цих мутацій уже не бачить, а якщо
+    # стан не записався — remote вже перейменовано (RenamedRemote порожній) і
+    # статус INCOMPLETE. Коли запис відновиться, можливе ще одне сповіщення
+    # про ту саму подію. Збій сповіщення не змінює результат синхронізації.
+    param(
+        [Parameter(Mandatory = $true)][object]$Outcome,
+        [string]$ComponentName = 'BAZA'
+    )
+
+    try {
+        $syncResult = $Outcome.SyncResult
+        if ($null -eq $syncResult -or $null -eq $syncResult.AutoArchivedMutations) { return }
+        if ($Outcome.Status -ne 'MUTATION_AUTO_ARCHIVED' -and
+            @($syncResult.AutoArchivedMutations.RenamedRemote).Count -eq 0) { return }
+
+        if ($NoSlack -or $script:notificationMode -eq 'none') {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName вимкнено параметрами запуску або конфігурацією" -Level "INFO"
+            return
+        }
+        $archivedCount = @($syncResult.AutoArchivedMutations.Accepted).Count
+        $archivedText = Format-BRAVOUkrainianCount -Count $archivedCount -One 'файл' -Few 'файли' -Many 'файлів'
+        $detailText = Protect-BRAVOLogSecret -Text ([string]$Outcome.Error)
+        if ($script:notificationProvider -eq 'discord') {
+            $detailText = $detailText -replace '([\\*_~|>`])', '\$1'
+        } else {
+            # Slack трактує <...> як посилання.
+            $detailText = $detailText.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+        }
+        $buildIdText = if ([string]::IsNullOrWhiteSpace([string]$ScriptBuildId)) { 'невідома' } else { [string]$ScriptBuildId }
+        $message = New-BRAVOOperatorNotificationMessage `
+            -Severity 'WARNING' `
+            -Operation "$ComponentName — ЗМІНЕНО ВЖЕ ПЕРЕДАНІ ФАЙЛИ: $archivedCount" `
+            -ActionText 'перевірити, чи зміна цих файлів легітимна.' `
+            -InstitutionName ([string]$backupMonitoring.InstitutionName) `
+            -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
+            -HostInformation (Get-HostInformation) `
+            -ResultLines @("Автоматично заархівовано: $archivedText.", $detailText) `
+            -Timestamp (Get-Date) `
+            -ProductName 'BRAVO Archive' `
+            -Version ([string]$global:ScriptVersion) `
+            -BuildId $buildIdText `
+            -LogPath ([string]$script:logFile) `
+            -LogLabel 'Журнал'
+        $delivery = Send-BRAVONotification `
+            -Severity 'WARNING' `
+            -Message $message `
+            -Provider $script:notificationProvider `
+            -NotificationMode $script:notificationMode `
+            -RoutingTable $backupMonitoring.NotificationRouting `
+            -CredentialTargets $backupMonitoring.NotificationCredentialTargets `
+            -TimeoutSeconds $script:notificationRequestTimeoutSeconds `
+            -PassThru
+        if ([bool]$delivery.Sent) {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName відправлено у $($script:notificationProviderDisplayName)" -Level "SUCCESS"
+        } else {
+            Write-BRAVOLog -Component 'SFTP' -Message "Сповіщення про авто-архівування $ComponentName не відправлено: $($delivery.Reason)" -Level "INFO"
+        }
+    } catch {
+        Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося відправити сповіщення про авто-архівування ${ComponentName}: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -Level "ERROR"
+    }
+}
+
 function Initialize-BRAVOSFTPRemoteDirectories {
     # Створює відсутні кореневі каталоги на SFTP (model/blog/bravoexch/
     # baza_app/...) одним пакетним викликом WinSCP, перед тим як
@@ -5556,6 +5623,153 @@ function Invoke-BRAVOBazaIncrementalSync {
         -WriteCheckpoint
 }
 
+function Invoke-BRAVOBazaCanonicalSync {
+    # ЄДИНИЙ production-диспетчер синхронізації BAZA_APP/BAZA_WWW (#292).
+    # І основний прогін Archive (Main), і ручна/планова -SyncBAZA (задача
+    # BAZASync, кожні 4 год) викликають РІВНО цю функцію — розходження
+    # "Main = безпечний двигун, -SyncBAZA = legacy mirror" структурно
+    # неможливе: режим обирається тут і лише тут.
+    #   IncrementalAppendOnly (типовий) -> Invoke-BRAVOBazaIncrementalSync:
+    #     append-only контракт, MutationPolicy, remote conflict, audit drift,
+    #     несумісні імена, mutation archive, оновлення incremental-стану.
+    #   Legacy (лише якщо оператор явно виставив BAZA.Mode = "Legacy") ->
+    #     Sync-FolderToSFTP (`synchronize remote -mirror`, що ПЕРЕЗАПИСУЄ
+    #     remote за time/size і не знає про MutationPolicy).
+    # Невідоме значення Mode НЕ деградує мовчки до legacy mirror (так
+    # опечатка в конфігурації відкривала б шлях перезапису): fail-closed ERROR.
+    # Повертає нормалізований результат (Success лише для COMPLETE/успішного
+    # legacy); SyncResult — сирий результат двигуна (лише для incremental),
+    # який Main передає Health (ONE synchronization, ONE SyncResult).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet('BAZA_APP', 'BAZA_WWW')][string]$Component,
+        [Parameter(Mandatory = $true)][string]$LocalDirectory,
+        [Parameter(Mandatory = $true)][string]$RemoteDirectory,
+        [string]$ComponentName = 'BAZA'
+    )
+
+    $mode = ([string](Get-BRAVOBazaSyncModeEffective)).Trim()
+    # Порожній/пробільний Mode = "не задано" -> типовий режим; fail-closed
+    # лише для непорожнього невідомого значення.
+    if ([string]::IsNullOrWhiteSpace($mode)) { $mode = 'IncrementalAppendOnly' }
+    $outcome = [pscustomobject]@{
+        Component = $Component
+        Mode = $mode
+        Success = $false
+        # Skipped: SKIPPED_CONCURRENT (інший процес зараз синхронізує
+        # компонент) — не успіх циклу; як це трактувати, вирішує викликач.
+        Skipped = $false
+        Status = 'ERROR'
+        SyncResult = $null
+        Degraded = $false
+        Completed = 0
+        Remaining = $null
+        IncompatibleNames = 0
+        Error = $null
+    }
+
+    if ($mode -eq 'IncrementalAppendOnly') {
+        $syncResult = Invoke-BRAVOBazaIncrementalSync -Component $Component -LocalDirectory $LocalDirectory -RemoteDirectory $RemoteDirectory
+        $outcome.SyncResult = $syncResult
+        $outcome.Status = [string]$syncResult.Status
+        $outcome.Success = ($outcome.Status -eq 'COMPLETE')
+        $outcome.Skipped = ($outcome.Status -eq 'SKIPPED_CONCURRENT')
+        $outcome.Completed = [int]($syncResult.Uploaded + $syncResult.AlreadyVerified)
+        $outcome.Remaining = [int]$syncResult.Failed
+        $outcome.IncompatibleNames = @($syncResult.IncompatibleFiles).Count
+        if ([int]$syncResult.HiddenSystemSkipped -gt 0) {
+            # INFO, а не WARNING: WARNING змінив би код нічного прогону 0 на 10.
+            Write-BRAVOLog -Component 'SFTP' -Message (
+                "${ComponentName}: приховані й системні файли не передаються на SFTP: $($syncResult.HiddenSystemSkipped) " +
+                "(напр.: $(@($syncResult.HiddenSystemExamples) -join ', '))"
+            ) -Level "INFO"
+        }
+        if (-not $outcome.Success) {
+            # -SyncBAZA не має вбудованого Health, тому рядок помилки називає
+            # файли сам. Статус показує лише одну категорію, а в циклі їх може
+            # бути кілька: текст двигуна (SyncResult.Error) не замінюється,
+            # решта категорій додається кількістю.
+            $errorParts = New-Object System.Collections.Generic.List[string]
+            $mutations = @($syncResult.MutationViolations)
+            $archivedMutations = $syncResult.AutoArchivedMutations
+            if ($mutations.Count -gt 0) {
+                $mutationPreview = @($mutations | Select-Object -First 3 | ForEach-Object { [string]$_.RelativePath }) -join ', '
+                $mutationText = "змінено вже підтверджені файли: $($mutations.Count) (напр.: $mutationPreview)"
+                if ($outcome.Status -eq 'MUTATION_VIOLATION') {
+                    $mutationText += (
+                        " — перезапис заборонено MutationPolicy; перевірте файли: " +
+                        "BRAVO_BAZA_RECONCILE.ps1 -Component $Component -ListOnly"
+                    )
+                }
+                $errorParts.Add($mutationText)
+            }
+            if ($null -ne $archivedMutations) {
+                $renamedCount = @($archivedMutations.RenamedRemote).Count
+                $absentCount = @($archivedMutations.RemoteAbsent).Count
+                if ($renamedCount -gt 0) { $errorParts.Add("попередні версії збережено на SFTP як *.replaced_<дата>: $renamedCount") }
+                if ($absentCount -gt 0) { $errorParts.Add("попередньої версії під цим іменем на SFTP уже немає: $absentCount") }
+                foreach ($renameFailure in @($archivedMutations.Failures)) {
+                    $errorParts.Add("не вдалося перейменувати попередню версію на SFTP: $($renameFailure.RelativePath): $($renameFailure.Error)")
+                }
+                if ($outcome.Status -eq 'MUTATION_AUTO_ARCHIVED') { $errorParts.Add('нові версії передасть наступний цикл') }
+            }
+            if (@($syncResult.FailedFiles).Count -gt 0) {
+                $failedPreview = @(
+                    @($syncResult.FailedFiles) | Select-Object -First 3 | ForEach-Object { "$($_.RelativePath): $($_.Error)" }
+                ) -join '; '
+                $errorParts.Add("не передано файлів: $(@($syncResult.FailedFiles).Count) (напр.: $failedPreview)")
+            }
+            if (-not [string]::IsNullOrWhiteSpace([string]$syncResult.Error)) { $errorParts.Add([string]$syncResult.Error) }
+            if ($outcome.Status -ne 'AUDIT_DRIFT' -and @($syncResult.AuditDriftFiles).Count -gt 0) {
+                $errorParts.Add("також шляхи з розбіжністю Full Audit: $(@($syncResult.AuditDriftFiles).Count)")
+            }
+            if ($outcome.Status -ne 'REMOTE_CONFLICT' -and @($syncResult.RemoteConflicts).Count -gt 0) {
+                $errorParts.Add("також конфлікти з файлами іншого розміру на SFTP: $(@($syncResult.RemoteConflicts).Count)")
+            }
+            if ($outcome.Status -ne 'INCOMPATIBLE_NAME' -and @($syncResult.IncompatibleFiles).Count -gt 0) {
+                $errorParts.Add("також несумісні з SFTP імена: $(@($syncResult.IncompatibleFiles).Count)")
+            }
+            $errorText = $errorParts.ToArray() -join '; '
+            $outcome.Error = if ([string]::IsNullOrWhiteSpace($errorText)) { [string]$outcome.Status } else { "$($outcome.Status): $errorText" }
+        }
+    } elseif ($mode -eq 'Legacy') {
+        $legacySuccess = Sync-FolderToSFTP `
+            -WinSCPPath $winSCPPath `
+            -RepositorySFTPUrl $sftpUrl `
+            -HostKey $sftpHostKey `
+            -LocalDirectory $LocalDirectory `
+            -RemoteDirectory $RemoteDirectory `
+            -ComponentName $ComponentName
+        $outcome.Success = [bool]$legacySuccess
+        $outcome.Status = if ($outcome.Success) { 'LEGACY_OK' } else { 'LEGACY_FAILED' }
+        if ($null -ne $script:lastBAZASyncOutcome) {
+            $outcome.Degraded = [bool]$script:lastBAZASyncOutcome.IsDegraded
+            $outcome.Completed = [int]$script:lastBAZASyncOutcome.CompletedCount
+            $outcome.Remaining = [int]$script:lastBAZASyncOutcome.RetryableRemainingCount
+            $outcome.IncompatibleNames = [int]$script:lastBAZASyncOutcome.IncompatibleRemainingCount
+        }
+        if (-not $outcome.Success) { $outcome.Error = 'post-sync verification failed' }
+    } else {
+        $outcome.Error = "невідомий backupMonitoring.SFTP.BAZA.Mode = '$mode' (підтримуються IncrementalAppendOnly і Legacy) — синхронізацію зупинено, щоб не деградувати до legacy mirror"
+        Write-BRAVOLog -Component 'SFTP' -Message $outcome.Error -Level "ERROR"
+    }
+    return $outcome
+}
+
+function Get-BRAVOManualSyncRunOutcomeLabel {
+    # SKIPPED_CONCURRENT у -SyncBAZA дає exit 0, але підсумок має казати
+    # "ПРОПУЩЕНО": інакше завислий власник lock непомітно блокував би кожен
+    # цикл. Рядки "УСПIШНО"/"ПОМИЛКА" — ті самі, що й у попередніх версіях
+    # (з латинською "I"), бо їх може читати зовнішній моніторинг журналу.
+    param([Parameter(Mandatory = $true)][object]$ManualSyncResult)
+    if (-not [bool]$ManualSyncResult.Success) { return 'ПОМИЛКА' }
+    $skippedProperty = $ManualSyncResult.PSObject.Properties['Skipped']
+    if ($null -ne $skippedProperty -and [bool]$skippedProperty.Value) {
+        return 'ПРОПУЩЕНО (інший процес синхронізує компонент)'
+    }
+    return 'УСПIШНО'
+}
+
 function Invoke-ManualBAZASFTPSynchronization {
     Write-BRAVOLog -Component 'SFTP' -Message "==="
     Write-BRAVOLog -Component 'SFTP' -Message "=== РУЧНА СИНХРОНIЗАЦIЯ BAZA_APP / BAZA_WWW НА SFTP ==="
@@ -5566,6 +5780,8 @@ function Invoke-ManualBAZASFTPSynchronization {
         SFTPConnection = New-BRAVOTransferOperationResult -Name 'SFTP connection' -Enabled $true
         BAZA_APP = New-BRAVOTransferOperationResult -Name 'SFTP: BAZA_APP' -Enabled ([bool]$componentSettings.Synchronization.BAZA_APP_SFTP)
         BAZA_WWW = New-BRAVOTransferOperationResult -Name 'SFTP: BAZA_WWW' -Enabled ([bool]$componentSettings.Synchronization.BAZA_WWW_SFTP)
+        # Режим і статус двигуна по компонентах — для підсумку в журналі.
+        SyncOutcomes = @{}
     }
     $syncTargets = @()
     $sourceConfigurationFailed = $false
@@ -5602,14 +5818,14 @@ function Invoke-ManualBAZASFTPSynchronization {
     }
     if ($syncTargets.Count -eq 0) {
         Write-BRAVOLog -Component 'SFTP' -Message "Ручну синхронізацію скасовано: BAZA_APP_SFTP і BAZA_WWW_SFTP вимкнені або їхні джерела недоступні" -Level "ERROR"
-        return [pscustomobject]@{ Success = $false; Results = $manualResults }
+        return [pscustomobject]@{ Success = $false; Skipped = $false; Results = $manualResults }
     }
 
     if (-not (Test-SFTPConfig -SynchronizationOnly)) {
         Write-BRAVOLog -Component 'SFTP' -Message "Ручну синхронiзацiю BAZA_APP / BAZA_WWW зупинено через помилки конфiгурацiї SFTP" -Level "ERROR"
         $manualResults.SFTPConnection.Success = $false
         $manualResults.SFTPConnection.Error = 'SFTP configuration invalid'
-        return [pscustomobject]@{ Success = $false; Results = $manualResults }
+        return [pscustomobject]@{ Success = $false; Skipped = $false; Results = $manualResults }
     }
 
     Show-ScriptProgress -Status "Перевiрка з'єднання з SFTP" -PercentComplete 35
@@ -5621,7 +5837,7 @@ function Invoke-ManualBAZASFTPSynchronization {
         $manualResults.SFTPConnection.Attempted = $true
         $manualResults.SFTPConnection.Success = $false
         $manualResults.SFTPConnection.Error = 'actual SFTP endpoint unavailable'
-        return [pscustomobject]@{ Success = $false; Results = $manualResults }
+        return [pscustomobject]@{ Success = $false; Skipped = $false; Results = $manualResults }
     }
     $manualResults.SFTPConnection.Attempted = $true
     $manualResults.SFTPConnection.Success = $true
@@ -5633,37 +5849,65 @@ function Invoke-ManualBAZASFTPSynchronization {
         -RemoteDirectories @($syncTargets | ForEach-Object { [string]$_.Destination })
 
     $syncFailed = $sourceConfigurationFailed
+    $anySyncSkipped = $false
     $syncIndex = 0
     foreach ($syncTarget in $syncTargets) {
         $syncIndex++
         $progressPercent = 55 + [math]::Floor(($syncIndex - 1) * 35 / [math]::Max(1, $syncTargets.Count))
         Show-ScriptProgress -Status "Синхронiзацiя $($syncTarget.Name) на SFTP" -PercentComplete $progressPercent
-        $syncSuccess = Sync-FolderToSFTP `
-            -WinSCPPath $winSCPPath `
-            -RepositorySFTPUrl $sftpUrl `
-            -HostKey $sftpHostKey `
+        $targetResult = $manualResults[$syncTarget.Name]
+        # Запобіжник порожнього джерела (synchronizationSafety) для -SyncBAZA
+        # раніше жив лише в Sync-FolderToSFTP; двигун порожній каталог вважає
+        # звичайним циклом, тож перевірка лишається тут.
+        if ([bool]$synchronizationSafety.RequireNonEmptyBAZASource -and
+            $null -eq (Get-BRAVOFiles -LiteralPath $syncTarget.Source -Recurse -Force | Select-Object -First 1)) {
+            $syncFailed = $true
+            $targetResult.Success = $false
+            $targetResult.Error = 'локальний каталог порожній або недоступний'
+            Write-BRAVOLog -Component 'SFTP' -Message "SFTP-синхронiзацiю $($syncTarget.Name) заблоковано: локальний каталог порожнiй або недоступний" -Level "ERROR"
+            continue
+        }
+        # #292: той самий канонічний диспетчер, що й у Main; legacy mirror —
+        # лише за явного BAZA.Mode = "Legacy".
+        $canonicalOutcome = Invoke-BRAVOBazaCanonicalSync `
+            -Component $syncTarget.Name `
             -LocalDirectory $syncTarget.Source `
             -RemoteDirectory $syncTarget.Destination `
             -ComponentName $syncTarget.Name
-        $targetResult = $manualResults[$syncTarget.Name]
+        # SKIPPED_CONCURRENT (напр. Health тримає lock компонента) — не збій.
+        $syncSkipped = [bool]$canonicalOutcome.Skipped
+        $syncSuccess = ([bool]$canonicalOutcome.Success -or $syncSkipped)
+        $manualResults.SyncOutcomes[$syncTarget.Name] = $canonicalOutcome
         $targetResult.Attempted = $true
-        $targetResult.Success = [bool]$syncSuccess
-        if ($null -ne $script:lastBAZASyncOutcome) {
-            $targetResult.Degraded = [bool]$script:lastBAZASyncOutcome.IsDegraded
-            $targetResult.Completed = [int]$script:lastBAZASyncOutcome.CompletedCount
-            $targetResult.Remaining = [int]$script:lastBAZASyncOutcome.RetryableRemainingCount
-            $targetResult.IncompatibleNames = [int]$script:lastBAZASyncOutcome.IncompatibleRemainingCount
-        }
-        if ($syncSuccess) {
+        $targetResult.Success = $syncSuccess
+        $targetResult.Degraded = ([bool]$canonicalOutcome.Degraded -or $syncSkipped)
+        $targetResult.Completed = $canonicalOutcome.Completed
+        $targetResult.Remaining = $canonicalOutcome.Remaining
+        $targetResult.IncompatibleNames = $canonicalOutcome.IncompatibleNames
+        if ($syncSkipped) {
+            $anySyncSkipped = $true
+            $targetResult.Error = 'пропущено: інший процес синхронізує компонент (lock зайнято)'
+            Write-BRAVOLog -Component 'SFTP' -Message "Ручну синхронiзацiю $($syncTarget.Name) пропущено: інший процес зараз синхронізує компонент; наступний цикл BAZASync повторить" -Level "INFO"
+        } elseif ($syncSuccess) {
             Write-BRAVOLog -Component 'SFTP' -Message "Ручну синхронiзацiю $($syncTarget.Name) на SFTP завершено успiшно" -Level "SUCCESS"
         } else {
             $syncFailed = $true
-            $targetResult.Error = 'post-sync verification failed'
-            Write-BRAVOLog -Component 'SFTP' -Message "Ручна синхронiзацiя $($syncTarget.Name) на SFTP завершилася з помилкою" -Level "ERROR"
+            $targetResult.Error = [string]$canonicalOutcome.Error
+            Write-BRAVOLog -Component 'SFTP' -Message "Ручна синхронiзацiя $($syncTarget.Name) на SFTP завершилася з помилкою: $($canonicalOutcome.Error)" -Level "ERROR"
+        }
+        Send-BAZAAutoArchiveAlert -Outcome $canonicalOutcome -ComponentName $syncTarget.Name
+        # Збій періодичного Full Audit не змінює статус циклу (наступний цикл
+        # повторить аудит), але не може зникнути: Health цього прогону немає.
+        if ($null -ne $canonicalOutcome.SyncResult -and
+            [bool]$canonicalOutcome.SyncResult.FullAuditAttempted -and
+            -not [bool]$canonicalOutcome.SyncResult.FullAuditSucceeded) {
+            Write-BRAVOLog -Component 'SFTP' -Message "$($syncTarget.Name): Full Audit не виконано: $($canonicalOutcome.SyncResult.FullAuditError)" -Level "WARNING"
         }
     }
 
-    return [pscustomobject]@{ Success = (-not $syncFailed); Results = $manualResults }
+    # Skipped: хоча б один компонент SKIPPED_CONCURRENT — exit 0, але результат
+    # запуску не "УСПIШНО": для нього нічого не передано.
+    return [pscustomobject]@{ Success = (-not $syncFailed); Skipped = $anySyncSkipped; Results = $manualResults }
 }
 
 function Get-BRAVOArchiveFreeSpaceResult {
@@ -6442,12 +6686,17 @@ function Main {
         $manualSyncStarted = Get-Date
         $manualSyncResult = Invoke-ManualBAZASFTPSynchronization
         $manualSyncSuccess = [bool]$manualSyncResult.Success
+        $manualSyncOutcomeLabel = Get-BRAVOManualSyncRunOutcomeLabel -ManualSyncResult $manualSyncResult
         $manualSyncFinished = Get-Date
         $manualSyncDuration = $manualSyncFinished - $manualSyncStarted
 
         Write-Log "==="
         Write-Log "=== ЗАВЕРШЕННЯ РУЧНОЇ СИНХРОНIЗАЦIЇ BAZA_APP / BAZA_WWW ==="
-        Write-Log "Результат: $(if ($manualSyncSuccess) {'УСПIШНО'} else {'ПОМИЛКА'})" -NoTimestamp
+        Write-Log "Результат: $manualSyncOutcomeLabel" -NoTimestamp
+        foreach ($manualOutcomeKey in @($manualSyncResult.Results.SyncOutcomes.Keys | Sort-Object)) {
+            $manualOutcome = $manualSyncResult.Results.SyncOutcomes[$manualOutcomeKey]
+            Write-Log "${manualOutcomeKey}: режим $($manualOutcome.Mode), статус $($manualOutcome.Status)" -NoTimestamp
+        }
         Write-Log "Тривалiсть: $($manualSyncDuration.ToString($durationFormat))" -NoTimestamp
         Write-Log "Лог-файл: $logFile" -NoTimestamp
         # -SyncBAZA — це суто SFTP-операція за визначенням.
@@ -6484,7 +6733,7 @@ function Main {
         $manualSyncMetrics.Add('Попереджень', [string]$manualSyncStatistics.Warnings)
         $manualSyncMetrics.Add('Помилок', [string]$manualSyncStatistics.Errors)
         Write-BRAVOSummary `
-            -Result $(if ($manualSyncSuccess) { 'УСПІШНО' } else { 'ПОМИЛКА' }) `
+            -Result $(if (-not $manualSyncSuccess) { 'ПОМИЛКА' } elseif ([bool]$manualSyncResult.Skipped) { 'ЧАСТКОВО' } else { 'УСПІШНО' }) `
             -Duration $manualSyncDuration `
             -Metrics $manualSyncMetrics `
             -LogFile $script:logFile
@@ -7948,40 +8197,22 @@ function Main {
                 Show-ScriptProgress -Status "Синхронiзацiя BAZA APP на SFTP" -PercentComplete 90
                 Write-Log "==="
                 Write-Log "=== СИНХРОНIЗАЦIЯ BAZA APP НА SFTP ==="
-                if (Test-BRAVOBazaIncrementalModeEnabled) {
-                    # Incremental append-only режим (safety-review): targeted
-                    # upload лише нових/pending/failed файлів замість повного
-                    # synchronize/CompareDirectories на весь каталог. Відома
-                    # прогалина відносно legacy Sync-FolderToSFTP: перевірка
-                    # сумісності імен для SFTP (Get-BAZARemoteNameCompatibilityIssues)
-                    # цим шляхом поки НЕ виконується — IncompatibleNames
-                    # завжди 0 у цьому режимі.
-                    $script:bazaAppSyncResult = Invoke-BRAVOBazaIncrementalSync -Component 'BAZA_APP' -LocalDirectory $bazaAppPaths.Source -RemoteDirectory $sftpDirectories.BAZA
-                    $bazaAppSFTPSync = ($script:bazaAppSyncResult.Status -eq 'COMPLETE')
-                    $transferResults.BAZA_APP.Success = $bazaAppSFTPSync
-                    $transferResults.BAZA_APP.Completed = [int]($script:bazaAppSyncResult.Uploaded + $script:bazaAppSyncResult.AlreadyVerified)
-                    $transferResults.BAZA_APP.Remaining = [int]$script:bazaAppSyncResult.Failed
-                    if (-not $bazaAppSFTPSync) {
-                        $transferResults.BAZA_APP.Error = [string]$script:bazaAppSyncResult.Error
-                        Write-Log "Каталог BAZA APP не вдалося синхронiзувати з SFTP (incremental): $($script:bazaAppSyncResult.Status)" -Level "WARNING"
-                        $operationFailed = $true
-                    } else {
-                        Write-Log "BAZA APP: cycle $($script:bazaAppSyncResult.CycleId) — передано $($script:bazaAppSyncResult.Uploaded), вже підтверджено $($script:bazaAppSyncResult.AlreadyVerified), помилок 0" -Level "SUCCESS"
-                    }
-                } else {
-                    $bazaAppSFTPSync = Sync-FolderToSFTP -WinSCPPath $winSCPPath -RepositorySFTPUrl $sftpUrl -HostKey $sftpHostKey -LocalDirectory $bazaAppPaths.Source -RemoteDirectory $sftpDirectories.BAZA
-                    $transferResults.BAZA_APP.Success = [bool]$bazaAppSFTPSync
-                    if ($null -ne $script:lastBAZASyncOutcome) {
-                        $transferResults.BAZA_APP.Degraded = [bool]$script:lastBAZASyncOutcome.IsDegraded
-                        $transferResults.BAZA_APP.Completed = [int]$script:lastBAZASyncOutcome.CompletedCount
-                        $transferResults.BAZA_APP.Remaining = [int]$script:lastBAZASyncOutcome.RetryableRemainingCount
-                        $transferResults.BAZA_APP.IncompatibleNames = [int]$script:lastBAZASyncOutcome.IncompatibleRemainingCount
-                    }
-                    if (-not $bazaAppSFTPSync) {
-                        $transferResults.BAZA_APP.Error = 'post-sync verification failed'
-                        Write-Log "Каталог BAZA APP не вдалося синхронiзувати з SFTP" -Level "WARNING"
-                        $operationFailed = $true
-                    }
+                # #292: Main і -SyncBAZA ділять ОДИН диспетчер; режим обирається
+                # в Invoke-BRAVOBazaCanonicalSync, а не дублюється тут.
+                $bazaAppOutcome = Invoke-BRAVOBazaCanonicalSync -Component 'BAZA_APP' -LocalDirectory $bazaAppPaths.Source -RemoteDirectory $sftpDirectories.BAZA -ComponentName 'BAZA'
+                $script:bazaAppSyncResult = $bazaAppOutcome.SyncResult
+                $bazaAppSFTPSync = [bool]$bazaAppOutcome.Success
+                $transferResults.BAZA_APP.Success = $bazaAppSFTPSync
+                $transferResults.BAZA_APP.Degraded = $bazaAppOutcome.Degraded
+                $transferResults.BAZA_APP.Completed = $bazaAppOutcome.Completed
+                $transferResults.BAZA_APP.Remaining = $bazaAppOutcome.Remaining
+                $transferResults.BAZA_APP.IncompatibleNames = $bazaAppOutcome.IncompatibleNames
+                if (-not $bazaAppSFTPSync) {
+                    $transferResults.BAZA_APP.Error = [string]$bazaAppOutcome.Error
+                    Write-Log "Каталог BAZA APP не вдалося синхронiзувати з SFTP: $($bazaAppOutcome.Error)" -Level "WARNING"
+                    $operationFailed = $true
+                } elseif ($null -ne $script:bazaAppSyncResult) {
+                    Write-Log "BAZA APP: cycle $($script:bazaAppSyncResult.CycleId) — передано $($script:bazaAppSyncResult.Uploaded), вже підтверджено $($script:bazaAppSyncResult.AlreadyVerified), помилок 0" -Level "SUCCESS"
                 }
             } elseif ($bazaAppSFTPSyncEnabled) {
                 $transferResults.BAZA_APP.Success = $false
@@ -7997,41 +8228,21 @@ function Main {
                 Show-ScriptProgress -Status "Синхронiзацiя BAZA WWW на SFTP" -PercentComplete 91
                 Write-Log "==="
                 Write-Log "=== СИНХРОНIЗАЦIЯ BAZA WWW НА SFTP ==="
-                if (Test-BRAVOBazaIncrementalModeEnabled) {
-                    # Той самий incremental append-only режим, що BAZA APP
-                    # вище — див. коментар там.
-                    $script:bazaWWWSyncResult = Invoke-BRAVOBazaIncrementalSync -Component 'BAZA_WWW' -LocalDirectory $bazaWWWPaths.Source -RemoteDirectory $sftpDirectories.BAZAWWW
-                    $bazaWWWSFTPSync = ($script:bazaWWWSyncResult.Status -eq 'COMPLETE')
-                    $transferResults.BAZA_WWW.Success = $bazaWWWSFTPSync
-                    $transferResults.BAZA_WWW.Completed = [int]($script:bazaWWWSyncResult.Uploaded + $script:bazaWWWSyncResult.AlreadyVerified)
-                    $transferResults.BAZA_WWW.Remaining = [int]$script:bazaWWWSyncResult.Failed
-                    if (-not $bazaWWWSFTPSync) {
-                        $transferResults.BAZA_WWW.Error = [string]$script:bazaWWWSyncResult.Error
-                        Write-Log "Каталог BAZA WWW не вдалося синхронiзувати з SFTP (incremental): $($script:bazaWWWSyncResult.Status)" -Level "WARNING"
-                        $operationFailed = $true
-                    } else {
-                        Write-Log "BAZA WWW: cycle $($script:bazaWWWSyncResult.CycleId) — передано $($script:bazaWWWSyncResult.Uploaded), вже підтверджено $($script:bazaWWWSyncResult.AlreadyVerified), помилок 0" -Level "SUCCESS"
-                    }
-                } else {
-                    $bazaWWWSFTPSync = Sync-FolderToSFTP `
-                        -WinSCPPath $winSCPPath `
-                        -RepositorySFTPUrl $sftpUrl `
-                        -HostKey $sftpHostKey `
-                        -LocalDirectory $bazaWWWPaths.Source `
-                        -RemoteDirectory $sftpDirectories.BAZAWWW `
-                        -ComponentName "BAZA WWW"
-                    $transferResults.BAZA_WWW.Success = [bool]$bazaWWWSFTPSync
-                    if ($null -ne $script:lastBAZASyncOutcome) {
-                        $transferResults.BAZA_WWW.Degraded = [bool]$script:lastBAZASyncOutcome.IsDegraded
-                        $transferResults.BAZA_WWW.Completed = [int]$script:lastBAZASyncOutcome.CompletedCount
-                        $transferResults.BAZA_WWW.Remaining = [int]$script:lastBAZASyncOutcome.RetryableRemainingCount
-                        $transferResults.BAZA_WWW.IncompatibleNames = [int]$script:lastBAZASyncOutcome.IncompatibleRemainingCount
-                    }
-                    if (-not $bazaWWWSFTPSync) {
-                        $transferResults.BAZA_WWW.Error = 'post-sync verification failed'
-                        Write-Log "Каталог BAZA WWW не вдалося синхронiзувати з SFTP" -Level "WARNING"
-                        $operationFailed = $true
-                    }
+                # Той самий канонічний диспетчер, що BAZA APP вище.
+                $bazaWWWOutcome = Invoke-BRAVOBazaCanonicalSync -Component 'BAZA_WWW' -LocalDirectory $bazaWWWPaths.Source -RemoteDirectory $sftpDirectories.BAZAWWW -ComponentName 'BAZA WWW'
+                $script:bazaWWWSyncResult = $bazaWWWOutcome.SyncResult
+                $bazaWWWSFTPSync = [bool]$bazaWWWOutcome.Success
+                $transferResults.BAZA_WWW.Success = $bazaWWWSFTPSync
+                $transferResults.BAZA_WWW.Degraded = $bazaWWWOutcome.Degraded
+                $transferResults.BAZA_WWW.Completed = $bazaWWWOutcome.Completed
+                $transferResults.BAZA_WWW.Remaining = $bazaWWWOutcome.Remaining
+                $transferResults.BAZA_WWW.IncompatibleNames = $bazaWWWOutcome.IncompatibleNames
+                if (-not $bazaWWWSFTPSync) {
+                    $transferResults.BAZA_WWW.Error = [string]$bazaWWWOutcome.Error
+                    Write-Log "Каталог BAZA WWW не вдалося синхронiзувати з SFTP: $($bazaWWWOutcome.Error)" -Level "WARNING"
+                    $operationFailed = $true
+                } elseif ($null -ne $script:bazaWWWSyncResult) {
+                    Write-Log "BAZA WWW: cycle $($script:bazaWWWSyncResult.CycleId) — передано $($script:bazaWWWSyncResult.Uploaded), вже підтверджено $($script:bazaWWWSyncResult.AlreadyVerified), помилок 0" -Level "SUCCESS"
                 }
             } elseif ($bazaWWWSFTPSyncEnabled) {
                 $transferResults.BAZA_WWW.Success = $false

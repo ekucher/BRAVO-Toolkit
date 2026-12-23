@@ -4656,6 +4656,12 @@ function Send-BRAVOTraceArchiveFile {
     $transferOptions.TransferMode = [WinSCP.TransferMode]::Binary
     $transferOptions.ResumeSupport.State = [WinSCP.TransferResumeSupportState]::On
 
+    # Добовий архів між прогонами змінюється, а ім'я те саме: залишок
+    # обірваної передачі старої версії не можна докачувати новою.
+    $partialRemoval = Remove-BRAVOBazaStaleRemotePartial -Session $Session -RemoteFullPath $remoteTempPath
+    if (-not $partialRemoval.Success) {
+        return [pscustomobject]@{ Success = $false; RemoteSize = $null; Error = $partialRemoval.Error }
+    }
     $transferResult = $Session.PutFiles($LocalPath, $remoteTempPath, $false, $transferOptions)
     if (-not $transferResult.IsSuccess) {
         $failureMessages = @(
