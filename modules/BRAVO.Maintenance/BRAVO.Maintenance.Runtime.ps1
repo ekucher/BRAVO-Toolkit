@@ -1166,7 +1166,7 @@ $ExpectedApacheExecutable = if ($BravoWebComponentEnabled) {
 }
 $WindowsServices = if ($BravoWebComponentEnabled) {
     try {
-        @(Get-BRAVOWmiInstance -ClassName Win32_Service)
+        @(Get-BRAVOServiceInventory)
     } catch {
         @()
     }
@@ -13355,7 +13355,11 @@ exit $script:maintenanceRuntimeExitCode
     if (Get-Command -Name Send-BRAVOMaintenanceEarlyExitAlerts -CommandType Function -ErrorAction SilentlyContinue) {
         Send-BRAVOMaintenanceEarlyExitAlerts -Reason "дострокове завершення прогону"
     }
-    Invoke-BRAVOMaintenanceOwnLogUpload
+    # Та сама причина: помилка конфігурації завершує прогін ще до визначення
+    # функції, і виклик без перевірки підміняв код 30 на 90.
+    if (Get-Command -Name Invoke-BRAVOMaintenanceOwnLogUpload -CommandType Function -ErrorAction SilentlyContinue) {
+        Invoke-BRAVOMaintenanceOwnLogUpload
+    }
     Wait-BRAVOManualExit -NoPause:$NoPause
 }
 }

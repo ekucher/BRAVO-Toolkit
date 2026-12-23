@@ -66,6 +66,33 @@ $maintenanceScriptText = [IO.File]::ReadAllText(
         -Failure "явний LIMSRoot має використовуватись точно й не перевизначатись service discovery"
 
     # --- Paths/03: відсутня служба -> fail-closed ---
+    # Служба, що саме запускається: WMI віддає коротке ім'я замість повної назви
+    # (спостережено на тестовому сервері одразу після старту Windows).
+    $pendingRegistryRoot = 'HKCU:\Software\BRAVO_SELF_TEST_' + [guid]::NewGuid().ToString('N')
+    try {
+        foreach ($pendingEntry in @(@('BRAVO', 'BRAVO Service'), @('Indirect', '@mui.dll,-1'), @('Same', 'Same'))) {
+            [void](New-Item -Path (Join-Path $pendingRegistryRoot $pendingEntry[0]) -Force)
+            [void](New-ItemProperty -Path (Join-Path $pendingRegistryRoot $pendingEntry[0]) -Name 'DisplayName' -Value $pendingEntry[1])
+        }
+        $pendingServices = @(foreach ($pendingName in 'BRAVO', 'Indirect', 'Same', 'NotRegistered') {
+            [pscustomobject]@{ Name = $pendingName; DisplayName = $pendingName; State = 'Start Pending'; StartMode = 'Auto'; PathName = '"D:\LIMS\bravo.exe"' }
+        })
+        $pendingBefore = Resolve-BRAVOEffectiveLimsRoot -ConfiguredPath '' -Services $pendingServices
+        $pendingInventory = @(Get-BRAVOServiceInventory -Services $pendingServices -RegistryRoot $pendingRegistryRoot)
+        $pendingAfter = Resolve-BRAVOEffectiveLimsRoot -ConfiguredPath '' -Services $pendingInventory
+        Test-BRAVOCondition `
+            -Condition (
+                [string]$pendingBefore.Source -eq 'Error' -and
+                [string]$pendingAfter.EffectivePath -ceq 'D:\LIMS' -and
+                (@($pendingInventory | ForEach-Object { [string]$_.DisplayName }) -join '|') -ceq 'BRAVO Service|Indirect|Same|NotRegistered' -and
+                [string]$pendingInventory[0].State -ceq 'Start Pending'
+            ) `
+            -Name 'Discovery/PendingServiceKeepsRegisteredDisplayName' `
+            -Failure "служба у стані Start Pending має визначатися за назвою з реєстру: до=$($pendingBefore.Source), після=$($pendingAfter.EffectivePath) ($($pendingAfter.Reason)); назви=$(@($pendingInventory | ForEach-Object { $_.DisplayName }) -join '|')"
+    } finally {
+        Remove-Item -LiteralPath $pendingRegistryRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     $noServiceLims = Resolve-BRAVOEffectiveLimsRoot -ConfiguredPath '' -Services @()
     Test-BRAVOCondition `
         -Condition ([string]$noServiceLims.Source -eq 'Error' -and [string]::IsNullOrWhiteSpace([string]$noServiceLims.EffectivePath)) `

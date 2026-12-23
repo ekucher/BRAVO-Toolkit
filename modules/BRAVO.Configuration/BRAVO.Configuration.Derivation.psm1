@@ -222,7 +222,9 @@ function Resolve-BRAVOConfigurationDerivation {
         -EffectiveLimsRoot $global:effectiveLimsRoot
     if ([string]$backupRootResult.Source -eq 'Error' -or
         [string]::IsNullOrWhiteSpace([string]$backupRootResult.EffectivePath)) {
-        throw "Не вдалося визначити BackupRoot: $($backupRootResult.Reason)"
+        # Першопричина — чому немає кореня LIMS, а не лише те, що його немає.
+        $limsRootFailure = if ([string]::IsNullOrWhiteSpace([string]$global:effectiveLimsRoot)) { " Причина: $($global:limsRootResult.Reason)" } else { '' }
+        throw "Не вдалося визначити BackupRoot: $($backupRootResult.Reason)$limsRootFailure"
     }
     $global:backupRootPath = [string]$backupRootResult.EffectivePath
 
