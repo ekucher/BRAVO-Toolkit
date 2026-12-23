@@ -286,6 +286,7 @@
     $statusMaintenanceText = [IO.File]::ReadAllText($statusMaintenancePath, [Text.Encoding]::UTF8)
     # Дозволені сирі exit: Recovery/lock-busy/RecoverServices/диск-preflight/
     # дочірній елевований процес/фінальний, а також єдиний exit у helper'і.
+    # Чи пише кожен із них статус, перевіряє Status/EveryEarlyExitWritesStatusOrIsExempt.
     $statusMaintenanceAllowedRawExits = @(
         'exit $ExitCode',
         'Exit $elevatedProcess.ExitCode',
@@ -363,6 +364,196 @@
         ) `
         -Name 'Status/ArchiveEarlyExitsWriteStatus' `
         -Failure "Archive: ранні виходи конфігурації (#478) мають писати статус через `$writeArchiveEarlyExitStatus перед буквальним Exit; пари: $($statusArchiveEarlyPairs -join ','); числові exit: $($statusArchiveNumericExits -join ',')"
+
+    # #598: кожен exit Maintenance і Archive або має перед собою запис статусу
+    # в тому самому блоці, або названий тут як свідомий виняток.
+    $statusExitExemptions = @{
+        Maintenance = @{
+            'Exit $elevatedProcess.ExitCode' = 'статус пише дочірній елевований процес'
+            'exit (Invoke-BRAVOMaintenanceRecoverServicesProfile -ForceRestore:$ForceRestore -RunMissedRestoreOnly:$RunMissedRestoreOnly)' = 'окрема операція, не обслуговування'
+        }
+        Archive = @{
+            'exit $LASTEXITCODE' = 'переадресація в BRAVO_HEALTH: Health пише власний статус'
+            'Exit $elevatedProcess.ExitCode' = 'статус пише дочірній елевований процес'
+            'exit 90' = 'бракує BRAVO_HEALTH.ps1: прогін архівації не починався'
+            # Статус пише Main до return. Свідомо не пишуть зайнятий lock (#291),
+            # непотрібне підхоплення копії та -SyncBAZA.
+            'Exit $script:processExitCode' = 'фінальний вихід після Main'
+        }
+    }
+    $statusExitWriters = @('Write-BRAVOMaintenanceEarlyExitStatus', 'Write-BRAVOArchiveOperationStatus', 'Write-BRAVOOperationStatus')
+    $statusExitProblems = @()
+    foreach ($statusExitCase in @(@{ Label = 'Maintenance'; Path = $statusMaintenancePath }, @{ Label = 'Archive'; Path = (Join-Path $root 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1') })) {
+        $statusParseErrors = $null
+        $statusParseTokens = $null
+        $statusExitAst = [Management.Automation.Language.Parser]::ParseFile($statusExitCase.Path, [ref]$statusParseTokens, [ref]$statusParseErrors)
+        foreach ($statusExitNode in $statusExitAst.FindAll({ param($node) $node -is [Management.Automation.Language.ExitStatementAst] }, $true)) {
+            $statusExitText = ([string]$statusExitNode.Extent.Text -replace '\s+', ' ').Trim()
+            if ($statusExitExemptions[$statusExitCase.Label].ContainsKey($statusExitText)) { continue }
+            $statusExitWritten = $false
+            foreach ($statusSibling in @($statusExitNode.Parent.Statements)) {
+                if ($statusSibling.Extent.StartOffset -ge $statusExitNode.Extent.StartOffset) { break }
+                foreach ($statusSiblingCommand in $statusSibling.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true)) {
+                    if ($statusExitWriters -contains $statusSiblingCommand.GetCommandName() -or
+                        $statusSiblingCommand.CommandElements[0].Extent.Text -ceq '$writeArchiveEarlyExitStatus') { $statusExitWritten = $true }
+                }
+            }
+            if (-not $statusExitWritten) { $statusExitProblems += ('{0}:{1} {2}' -f $statusExitCase.Label, $statusExitNode.Extent.StartLineNumber, $statusExitText) }
+        }
+    }
+    Test-BRAVOCondition `
+        -Condition ($statusExitProblems.Count -eq 0) `
+        -Name 'Status/EveryEarlyExitWritesStatusOrIsExempt' `
+        -Failure "exit без запису статусу і без явного винятку (#598): $($statusExitProblems -join '; ')"
+
+    # #479/#598: severity події про завершення прогону — лише з BRAVO.ExitCodes.
+    $statusSeverityProblems = @()
+    foreach ($statusSeverityCase in @(
+            @{ Path = $statusMaintenancePath; Variable = '$operationsSeverity' }
+            @{ Path = (Join-Path $root 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1'); Variable = '$finalSeverity' }
+        )) {
+        $statusSeverityErrors = $null
+        $statusSeverityTokens = $null
+        $statusSeverityAst = [Management.Automation.Language.Parser]::ParseFile($statusSeverityCase.Path, [ref]$statusSeverityTokens, [ref]$statusSeverityErrors)
+        $statusSeverityAssignments = @($statusSeverityAst.FindAll({ param($node)
+                    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq $statusSeverityCase.Variable }, $true))
+        if ($statusSeverityAssignments.Count -ne 1 -or $statusSeverityAssignments[0].Right.Extent.Text -notmatch '^Get-BRAVOExitCodeSeverity -Code \$\w+$') {
+            $statusSeverityProblems += "$($statusSeverityCase.Variable): $(@($statusSeverityAssignments | ForEach-Object { $_.Right.Extent.Text }) -join ' | ')"
+        }
+    }
+    Test-BRAVOCondition `
+        -Condition ($statusSeverityProblems.Count -eq 0) `
+        -Name 'Status/FinalEventSeverityComesFromExitCodes' `
+        -Failure "severity фінальної Operations-події має братися з Get-BRAVOExitCodeSeverity: $($statusSeverityProblems -join '; ')"
+
+    # #598: -KeepStronger — слабший результат не затирає помилку чи новіший прогін.
+    $statusKeepRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_STATUS_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+    $statusKeepModule = Get-Module -Name 'BRAVO.Status'
+    $statusKeepTimeout = & $statusKeepModule { $script:OperationStatusWriteLockTimeoutMilliseconds }
+    try {
+        $statusKeepPath = Get-BRAVOOperationStatusPath -StateRoot $statusKeepRoot -Operation Maintenance
+        [void](New-Item -ItemType Directory -Path (Split-Path -Path $statusKeepPath -Parent) -Force)
+        $statusKeepNow = Get-Date
+        $statusKeepCases = @(
+            @{ Name = 'missing'; Code = 20; Written = $true; Final = 'WARNINGS' }
+            @{ Name = 'corrupt'; Raw = '{"schemaVersion":1,'; Code = 20; Written = $true; Final = 'WARNINGS' }
+            @{ Name = 'legacyNoFinishedAt'; Raw = '{"schemaVersion":1,"status":"OK","exitCode":0}'; Code = 20; Written = $true; Final = 'WARNINGS' }
+            @{ Name = 'legacyErrorNoFinishedAt'; Raw = '{"schemaVersion":1,"status":"ERROR","exitCode":60}'; Code = 10; Written = $false; Final = 'ERROR' }
+            @{ Name = 'olderOk'; Previous = 0; Finished = $statusKeepNow.AddHours(-10); Code = 20; Written = $true; Final = 'WARNINGS' }
+            @{ Name = 'newerOk'; Previous = 0; Finished = $statusKeepNow.AddMinutes(-1); Code = 20; Written = $false; Final = 'OK' }
+            @{ Name = 'futureOk'; Previous = 0; Finished = $statusKeepNow.AddDays(2); Code = 20; Written = $true; Final = 'WARNINGS' }
+            @{ Name = 'previousError'; Previous = 60; Finished = $statusKeepNow.AddHours(-10); Code = 10; Written = $false; Final = 'ERROR' }
+            @{ Name = 'errorOverError'; Previous = 60; Finished = $statusKeepNow.AddHours(-10); Code = 32; Written = $true; Final = 'ERROR' }
+        )
+        $statusKeepProblems = @()
+        foreach ($statusKeepCase in $statusKeepCases) {
+            if ([IO.File]::Exists($statusKeepPath)) { [IO.File]::Delete($statusKeepPath) }
+            if ($statusKeepCase.ContainsKey('Raw')) { [IO.File]::WriteAllText($statusKeepPath, $statusKeepCase.Raw) }
+            if ($statusKeepCase.ContainsKey('Previous')) {
+                Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode $statusKeepCase.Previous `
+                    -StartedAt $statusKeepCase.Finished.AddMinutes(-5) -FinishedAt $statusKeepCase.Finished
+            }
+            $statusKeepResult = Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode $statusKeepCase.Code `
+                -StartedAt $statusKeepNow.AddMinutes(-30) -KeepStronger
+            $statusKeepFinal = Get-BRAVOOperationStatus -Path $statusKeepPath
+            $statusKeepFinalText = if ($statusKeepFinal.Corrupt) { 'CORRUPT' } else { [string]$statusKeepFinal.State.status }
+            if ([bool]$statusKeepResult.Written -ne $statusKeepCase.Written -or $statusKeepFinalText -cne $statusKeepCase.Final) {
+                $statusKeepProblems += "$($statusKeepCase.Name): written=$($statusKeepResult.Written) final=$statusKeepFinalText"
+            }
+        }
+        # Справжній прогін замінює помилку, як і раніше, і нічого не повертає.
+        $statusKeepRealOutput = @(Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 0 -StartedAt $statusKeepNow)
+        if ($statusKeepRealOutput.Count -ne 0 -or [string](Get-BRAVOOperationStatus -Path $statusKeepPath).State.status -cne 'OK') { $statusKeepProblems += 'realRun' }
+        # Справжній прогін записав ERROR між читанням і заміною слабшого запису.
+        $statusKeepOriginal = & $statusKeepModule { ${function:Get-BRAVOOperationStatusKeepReason} }
+        try {
+            & $statusKeepModule {
+                param($Original, $Root)
+                $script:SelfTestKeepOriginal = $Original
+                $script:SelfTestKeepRoot = $Root
+                $script:SelfTestKeepCalls = 0
+                function script:Get-BRAVOOperationStatusKeepReason {
+                    param($Path, $NewStatus, $StartedAt)
+                    $script:SelfTestKeepCalls++
+                    $reason = & $script:SelfTestKeepOriginal -Path $Path -NewStatus $NewStatus -StartedAt $StartedAt
+                    if ($script:SelfTestKeepCalls -eq 1) {
+                        $script:OperationStatusWriteLockTimeoutMilliseconds = 100
+                        Write-BRAVOOperationStatus -StateRoot $script:SelfTestKeepRoot -Operation Maintenance -ExitCode 60 -StartedAt (Get-Date)
+                    }
+                    return $reason
+                }
+            } $statusKeepOriginal $statusKeepRoot
+            $statusKeepRace = Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 20 -StartedAt (Get-Date) -KeepStronger
+            $statusKeepRaceFinal = [string](Get-BRAVOOperationStatus -Path $statusKeepPath).State.status
+            if ([bool]$statusKeepRace.Written -or [string]$statusKeepRace.Reason -cne 'PreviousError' -or $statusKeepRaceFinal -cne 'ERROR') {
+                $statusKeepProblems += "race: written=$($statusKeepRace.Written) final=$statusKeepRaceFinal"
+            }
+        } finally {
+            & $statusKeepModule {
+                param($Original)
+                Set-Item -LiteralPath 'Function:script:Get-BRAVOOperationStatusKeepReason' -Value $Original
+                Remove-Variable -Name SelfTestKeepOriginal, SelfTestKeepRoot, SelfTestKeepCalls -Scope Script -ErrorAction SilentlyContinue
+            } $statusKeepOriginal
+        }
+        # Файл зайнятий іншим записом: слабший результат відступає, справжній пишеться.
+        & $statusKeepModule { $script:OperationStatusWriteLockTimeoutMilliseconds = 200 }
+        $statusKeepHeld = New-Object IO.FileStream("$statusKeepPath.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            $statusKeepBusy = Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 20 -StartedAt (Get-Date) -KeepStronger
+            if ([bool]$statusKeepBusy.Written -or [string]$statusKeepBusy.Reason -cne 'Busy') { $statusKeepProblems += 'busyWeak' }
+            Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 60 -StartedAt (Get-Date)
+            if ([string](Get-BRAVOOperationStatus -Path $statusKeepPath).State.status -cne 'ERROR') { $statusKeepProblems += 'busyReal' }
+        } finally {
+            $statusKeepHeld.Dispose()
+            Remove-Item -LiteralPath "$statusKeepPath.lock" -Force -ErrorAction SilentlyContinue
+        }
+        Write-BRAVOOperationStatus -StateRoot $statusKeepRoot -Operation Maintenance -ExitCode 0 -StartedAt (Get-Date)
+        $statusKeepLeftovers = @(Get-ChildItem -LiteralPath (Split-Path -Path $statusKeepPath -Parent) -Force | Where-Object { $_.Name -cne 'BRAVO_STATUS_Maintenance.json' })
+        if ($statusKeepLeftovers.Count -ne 0) { $statusKeepProblems += "leftovers=$($statusKeepLeftovers.Name -join ',')" }
+        Test-BRAVOCondition `
+            -Condition ($statusKeepProblems.Count -eq 0) `
+            -Name 'Status/WeakerResultKeepsErrorAndNewerRun' `
+            -Failure "-KeepStronger (#598): $($statusKeepProblems -join '; ')"
+    } finally {
+        & $statusKeepModule { param($Value) $script:OperationStatusWriteLockTimeoutMilliseconds = $Value } $statusKeepTimeout
+        Remove-Item -LiteralPath $statusKeepRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # #598: helper Maintenance за зайнятого й за власного operation lock.
+    $statusBusyRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_STATUS_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+    try {
+        [void](New-Item -ItemType Directory -Path $statusBusyRoot -Force)
+        $statusBusyScript = Join-Path $statusBusyRoot 'busy.ps1'
+        $statusBusyLines = @(
+            'param([string]$Kit, [string]$Base)',
+            'Set-StrictMode -Version 2.0',
+            'Import-Module -Name (Join-Path $Kit ''modules\BRAVO.ExitCodes\BRAVO.ExitCodes.psd1'') -ErrorAction Stop',
+            'Import-Module -Name (Join-Path $Kit ''modules\BRAVO.Status\BRAVO.Status.psd1'') -ErrorAction Stop',
+            'function Write-Log { param($Message, $Level) $script:Logged += [string]$Message }',
+            '$operationLockSettings = @{ Path = (Join-Path $Base ''BRAVO_OPERATION.lock'') }',
+            (Get-BRAVOStatusTestFunctionText -Path $statusMaintenancePath -Name @('Write-BRAVOMaintenanceEarlyExitStatus')),
+            '$held = [IO.File]::Open($operationLockSettings.Path, ''OpenOrCreate'', ''ReadWrite'', ''Read'')',
+            'foreach ($mode in ''foreign'', ''busyExit'', ''own'', ''busyAfterError'') {',
+            '    $script:Logged = @()',
+            '    $stateRoot = Join-Path $Base $mode',
+            '    $script:maintenanceOperationLock = $(if ($mode -eq ''own'') { $held } else { $null })',
+            '    $previous = $(if ($mode -eq ''busyAfterError'') { 60 } else { 0 })',
+            '    Write-BRAVOOperationStatus -StateRoot $stateRoot -Operation Maintenance -ExitCode $previous -StartedAt (Get-Date).AddHours(-9) -FinishedAt (Get-Date).AddHours(-8)',
+            '    Write-BRAVOMaintenanceEarlyExitStatus -ExitCode 20 -Reason ''SelfTest'' -OperationLockBusy:($mode -like ''busy*'')',
+            '    $state = (Get-BRAVOOperationStatus -Path (Get-BRAVOOperationStatusPath -StateRoot $stateRoot -Operation Maintenance)).State',
+            '    Write-Output (''{0}={1}/{2}/{3}'' -f $mode, $state.status, $state.exitCode, $script:Logged.Count)',
+            '}',
+            '$held.Dispose()'
+        )
+        [IO.File]::WriteAllLines($statusBusyScript, $statusBusyLines, (New-Object Text.UTF8Encoding($true)))
+        $statusBusyOutput = (@(& powershell.exe -NoProfile -File $statusBusyScript -Kit $root -Base $statusBusyRoot 2>&1 | ForEach-Object { [string]$_ })) -join ';'
+        Test-BRAVOCondition `
+            -Condition ($statusBusyOutput -ceq 'foreign=OK/0/1;busyExit=WARNINGS/20/0;own=WARNINGS/20/0;busyAfterError=ERROR/60/1') `
+            -Name 'Status/MaintenanceLockExitsRecordDeferredRun' `
+            -Failure "зайнятий чи власний lock (#598): $statusBusyOutput"
+    } finally {
+        Remove-Item -LiteralPath $statusBusyRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     # Поведінка helper'ів: у дочірньому powershell.exe з реальним текстом
     # функцій. (1) валідний stateRoot -> status ERROR, exit code збережено;

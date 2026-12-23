@@ -130,7 +130,11 @@ function Write-BRAVOMaintenanceEarlyExitStatus {
     # спирається статичний тест #299 Maintenance/ToolIntegrityExitSendsCriticalImmediately).
     param(
         [Parameter(Mandatory = $true)][int]$ExitCode,
-        [Parameter(Mandatory = $true)][string]$Reason
+        [Parameter(Mandatory = $true)][string]$Reason,
+        # Вихід саме через зайнятий operation lock (#598): нічна робота не
+        # виконана, і це має бути видно. Новіший результат власника lock і
+        # попередню помилку захищає -KeepStronger, тож перевірка lock зайва.
+        [switch]$OperationLockBusy
     )
 
     try {
@@ -158,7 +162,11 @@ function Write-BRAVOMaintenanceEarlyExitStatus {
             throw 'шлях operation lock невідомий — статус не записано (захист від перезапису статусу іншого екземпляра)'
         }
         $earlyLockStream = $null
-        try {
+        # Власний lock цього прогону вже захищає запис (recovery guard, вето):
+        # повторне відкриття того самого файла лише дало б хибне «зайнято».
+        $earlyOwnLockVariable = Get-Variable -Name maintenanceOperationLock -Scope Script -ErrorAction SilentlyContinue
+        $earlyLockNeeded = -not $OperationLockBusy -and ($null -eq $earlyOwnLockVariable -or $null -eq $earlyOwnLockVariable.Value)
+        if ($earlyLockNeeded) { try {
             # Як в Enter-BRAVOMaintenanceOperationLock: на свіжій установці каталогу lock ще немає.
             $earlyLockDirectory = Split-Path -Path $earlyLockPath -Parent
             if (-not (Test-Path -LiteralPath $earlyLockDirectory -PathType Container)) {
@@ -167,10 +175,11 @@ function Write-BRAVOMaintenanceEarlyExitStatus {
             $earlyLockStream = [System.IO.File]::Open($earlyLockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
         } catch {
             throw 'operation lock зайнятий іншим екземпляром або недоступний — статус не записано (захист від перезапису статусу іншого екземпляра)'
-        }
+        } }
         try {
             # Без сирих повідомлень, шляхів чи секретів — лише маркери.
-            Write-BRAVOOperationStatus `
+            $earlyWriteResult = Write-BRAVOOperationStatus `
+                -KeepStronger `
                 -StateRoot $earlyStateRoot `
                 -Operation Maintenance `
                 -ExitCode $ExitCode `
@@ -178,7 +187,15 @@ function Write-BRAVOMaintenanceEarlyExitStatus {
                 -StartedAt $earlyStartedAt `
                 -Details @{ earlyTermination = $true; earlyExitReason = $Reason }
         } finally {
-            $earlyLockStream.Dispose()
+            if ($null -ne $earlyLockStream) { $earlyLockStream.Dispose() }
+        }
+        if (-not $earlyWriteResult.Written -and $null -ne (Get-Command -Name Write-Log -CommandType Function -ErrorAction SilentlyContinue)) {
+            $earlyKeepText = switch ([string]$earlyWriteResult.Reason) {
+                'PreviousError' { 'попередній прогін завершився помилкою' }
+                'NewerResult' { 'інший прогін завершився пізніше' }
+                default { 'файл зайнятий іншим процесом' }
+            }
+            Write-Log -Message "Status-файл Maintenance лишено без змін ($Reason, код $ExitCode): $earlyKeepText" -Level 'INFO'
         }
     } catch {
         $earlyStatusFailureMessage = "ПОПЕРЕДЖЕННЯ: не вдалося записати machine-readable status-файл Maintenance ($Reason): $($_.Exception.Message)"
@@ -9150,15 +9167,9 @@ function Send-BRAVOMaintenanceOperationsEvent {
     }
 
     try {
-        $finalStatus = Get-BRAVOMaintenanceFinalStatus -ExitCode $ExitCode
-        $isPureSuccess = $finalStatus.Text -eq 'УСПІШНО'
-        $operationsSeverity = if ($script:criticalErrorOccurred) {
-            'CRITICAL'
-        } elseif ($isPureSuccess) {
-            'SUCCESS'
-        } else {
-            'WARNING'
-        }
+        # Severity — лише з канонічної таблиці, як в Archive (#479): відмова
+        # обслуговування (40/41/43/60) — ERROR, CRITICAL лишається за подіями безпеки.
+        $operationsSeverity = Get-BRAVOExitCodeSeverity -Code $ExitCode
 
         # $script:BRAVOMaintenanceStepLog — той самий журнал, що вже живить
         # фінальне Slack/Discord-повідомлення (New-BRAVOMaintenanceCompletedLines)
@@ -9772,6 +9783,11 @@ if ($RunMissedRestoreOnly -and -not $missedDailyWork -and -not $missedRestoreAct
     Write-BRAVOResultField -Label 'Код завершення' -Value ("{0} — {1}" -f $recoveryNoWorkExitCode, (Get-BRAVOExitCodeName -Code $recoveryNoWorkExitCode))
     Write-BRAVOResultField -Label 'Результат' -Value $(if ($restoreSkippedByRetryBlock) { 'Автоматичну реставрацію заблоковано — потрібна дія оператора (див. журнал)' } else { 'Пропущених операцій не знайдено' })
     Write-BRAVOFinalSummaryFooter -LogFile $LOG_FILE
+    # Код 0 статус не змінює: прогін нічого не робив, і «OK» приховав би
+    # результат останнього справжнього обслуговування (#598).
+    if ($recoveryNoWorkExitCode -ne 0) {
+        Write-BRAVOMaintenanceEarlyExitStatus -ExitCode $recoveryNoWorkExitCode -Reason 'RestoreRetryBlocked'
+    }
     exit $recoveryNoWorkExitCode
 }
 Write-Log -Message "Повідомлення: $NotificationProviderDisplayName; режим $(switch ($script:SlackMode) {'none' {'ВИМКНЕНО'} 'errors_only' {'ЛИШЕ ПОМИЛКИ'} 'all' {'УСІ ПОВІДОМЛЕННЯ'}})" -NoTimestamp
@@ -10134,6 +10150,7 @@ if (-not $maintenanceLockResult.Success) {
     # Код з канонічного контракту BRAVO.ExitCodes (SkippedLockBusy = 20),
     # а не літерал: ця ж гілка тепер завершує й вичерпаний бюджет очікування
     # lock (T025) замість примусового зупинення задачі Планувальником.
+    Write-BRAVOMaintenanceEarlyExitStatus -ExitCode (Resolve-BRAVOExitCode -LockBusy) -Reason 'OperationLockBusy' -OperationLockBusy
     exit (Resolve-BRAVOExitCode -LockBusy)
 }
 $script:maintenanceOperationLock = $maintenanceLockResult.Stream
@@ -10171,6 +10188,7 @@ if ([string]$script:startModeRepairResult.Status -eq 'OwnerAlive') {
         $reWebEnabled -ne [bool]$BravoWebMaintenanceEnabled) {
         Write-Log -Message "Класифікація служб змінилась, поки очікувався lock (інший прогін тимчасово утримував служби Disabled, #297): Bravo $BravoMaintenanceEnabled->$reBravoEnabled, exchangAPI $exchangAPIServiceEnabled->$reExchangeEnabled, Web $BravoWebMaintenanceEnabled->$reWebEnabled. Рішення цього прогону обчислені зі застарілих даних — прогін завершено без дій, наступний запуск повторить" -Level "WARNING"
         Send-BRAVOMaintenanceSkippedRunAlert -Message "Класифікація служб змінилась, поки очікувався lock (#297); наступний запуск повторить." -Reason "класифікація служб змінилась під час очікування lock" -RecoveryTick:$RunMissedRestoreOnly
+        Write-BRAVOMaintenanceEarlyExitStatus -ExitCode (Resolve-BRAVOExitCode -LockBusy) -Reason 'ServiceClassificationChanged'
         Exit-BRAVOMaintenanceOperationLock
         Complete-BRAVOProgress
         exit (Resolve-BRAVOExitCode -LockBusy)
@@ -10224,10 +10242,14 @@ if ($restoreVeto.Veto) {
     # скасування — блокування лімітом чи пошкоджений стан, як у ранньому
     # виході Recovery вище).
     if ($RunMissedRestoreOnly -and -not $missedDailyWork) {
-        Exit-BRAVOMaintenanceOperationLock
-        Complete-BRAVOProgress
         $recoveryVetoBlocked = ($restoreVeto.Reason -ceq 'RetryBlocked' -or $restoreVeto.Reason -ceq 'StateCorrupt')
         $recoveryVetoExitCode = $(if ($recoveryVetoBlocked) { 10 } else { 0 })
+        # Код 0 статус не змінює — як у ранньому виході Recovery вище (#598).
+        if ($recoveryVetoExitCode -ne 0) {
+            Write-BRAVOMaintenanceEarlyExitStatus -ExitCode $recoveryVetoExitCode -Reason 'RestoreVetoedAfterLock'
+        }
+        Exit-BRAVOMaintenanceOperationLock
+        Complete-BRAVOProgress
         $recoveryVetoStatus = Get-BRAVOMaintenanceFinalStatus -ExitCode $recoveryVetoExitCode
         Write-BRAVOFinalSummaryHeader `
             -Title 'BRAVO MAINTENANCE' `
@@ -10462,6 +10484,7 @@ if ($RunMissedRestoreOnly -and $missedDailyWork -and -not $bootRestoreIgnoresWin
         }
         Send-SlackAlert -Message $message -IsCritical
         Send-BRAVOMaintenanceEarlyExitAlerts -Reason "recovery guard: служби вже працюють"
+        Write-BRAVOMaintenanceEarlyExitStatus -ExitCode 20 -Reason 'RecoveryServicesRunning'
         exit 20
     }
 }
