@@ -2,6 +2,22 @@
 
 ## Не випущено (developer)
 
+- **Fix: BazaSync: каталоги BAZA, яких немає на SFTP, вважались переданими** (перенесено з `5.2.7`). Для відсутнього
+  каталогу WinSCP повертає одну різницю без переліку файлів, а Full Audit її пропускав: файли каталогу отримували
+  `Verified` і ніколи не передавались, а Health показував актуальну копію. Тепер вони передаються, крім виключених
+  (#561), а різниця, яку не вдалося зіставити з файлами, завершує Full Audit помилкою. Стан, записаний версіями до
+  `5.2.7`, отримує одну позачергову Full Audit незалежно від `FullAuditEveryDays` і `FullAuditEnabled` (додаткове поле
+  стану `AuditRulesVersion`, `stateSchemaVersion` не змінено). Якщо файл тоді був виключений або відсутній локально,
+  звірка повториться, коли він знову потрапить до синхронізації. Self-test:
+  `BazaSync/FullAuditMissingDirectoryMarksItsFilesPending`, `BazaSync/ExclusionAppliesInsideMissingRemoteDirectory`,
+  `BazaSync/OldAuditRulesStateForcesOneFullAudit`, `BazaSync/UnseenOldVerifiedIsAuditedWhenVisibleAgain`.
+- **Fix: BazaSync, Maintenance: після обриву передачі копія могла стати сумішшю двох версій файла** (перенесено з
+  `5.2.7`). WinSCP продовжував залишок `.filepart`, не звіряючи його з локальним файлом. Тепер залишок видаляється
+  перед передачею, і файл передається з початку; якщо видалити не вдалося, файл не передається. Те саме для добових
+  журнальних архівів Maintenance. Явного `BAZA.Mode = "Legacy"` не стосується. Уже зіпсовані копії автоматично не
+  виправляються — `OPERATIONS.md`. Self-test: `BazaSync/StaleFilepartIsNotMixedIntoNewVersion`,
+  `TraceArchive/SftpStalePartialIsRemovedBeforeTransfer`.
+- **Docs: відновлення з SFTP потребує `-StagingPath`, коли `BackupRoot` лежить у каталозі комплекту** — `README.md`.
 - **Change: сповіщення про задовгі імена файлів BAZA більше не повторюється щоциклу.** Раніше той самий перелік
   надсилався кожні 4 години. Тепер сповіщення йде одразу, коли перелік змінився, а про незмінний нагадує раз на добу:
   у типовому режимі BAZA — алерт Health, якщо задовгі імена є єдиною проблемою; у `BAZA.Mode = "Legacy"` — також

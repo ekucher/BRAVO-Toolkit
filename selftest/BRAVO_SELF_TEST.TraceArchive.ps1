@@ -347,6 +347,21 @@ function Get-BRAVODirectories {
             (@($taMaskSession.State.MoveFileCalls) -contains '/trace/Trace[[]1].mdz.new -> /trace/Trace[1].mdz')
         ) -Name 'TraceArchive/SftpPublishEscapesWinSCPFileMasks' -Failure "ім'я з [ ] має йти у RemoveFiles і джерело MoveFile екранованим, а в PutFiles — буквальним локальним шляхом, сусідній Trace1.mdz недоторканий; факт: error=$($taMaskResult.Error) final=$($taMaskSession.State.RemoteSizes['/trace/Trace[1].mdz']) decoy=$($taMaskSession.State.RemoteSizes['/trace/Trace1.mdz']) put=$(@($taMaskSession.State.PutFilesLocalArgs) -join ',') rm=$(@($taMaskSession.State.RemoveFilesCalls) -join ',') mv=$(@($taMaskSession.State.MoveFileCalls) -join ',')"
 
+        # --- Залишок .new.filepart старої версії добового архіву
+        # не докачується новою; невдале видалення зупиняє передачу. ---
+        $taSendPartialSession = New-BRAVOSelfTestFakeBazaSession
+        $taSendPartialSession.State.RemoteSizes['/trace/Trace_20260815.mdz.new.filepart'] = [int64]50
+        $taSendPartialResult = & $traceArchiveModule { param($s, $a, $sc, $d) Send-BRAVOTraceArchive -Session $s -ArchivePath $a -SidecarPath $sc -RemoteDirectory $d } $taSendPartialSession $taSendArchive $taSendSidecar 'trace'
+        $taSendPartialFailSession = New-BRAVOSelfTestFakeBazaSession -RemoveFilesShouldFail
+        $taSendPartialFailSession.State.RemoteSizes['/trace/Trace_20260815.mdz.new.filepart'] = [int64]50
+        $taSendPartialFailResult = & $traceArchiveModule { param($s, $a, $sc, $d) Send-BRAVOTraceArchive -Session $s -ArchivePath $a -SidecarPath $sc -RemoteDirectory $d } $taSendPartialFailSession $taSendArchive $taSendSidecar 'trace'
+        Test-BRAVOCondition -Condition (
+            $taSendPartialResult.Success -eq $true -and
+            -not $taSendPartialSession.State.RemoteSizes.ContainsKey('/trace/Trace_20260815.mdz.new.filepart') -and
+            $taSendPartialFailResult.Success -eq $false -and
+            $taSendPartialFailSession.State.PutFilesCallCount -eq 0
+        ) -Name 'TraceArchive/SftpStalePartialIsRemovedBeforeTransfer' -Failure "залишок .new.filepart має бути видалений до передачі, а збій видалення — зупинити її; ok=$($taSendPartialResult.Success), fail=$($taSendPartialFailResult.Success)/$($taSendPartialFailSession.State.PutFilesCallCount)"
+
         # --- РЕГРЕСІЯ (реальний HOST-11): remote-каталог /trace/ не існував,
         # session.PutFiles його НЕ створює, і кожен прогін падав із
         # "Cannot create remote file '/trace/....new.filepart'. No such file
