@@ -36247,11 +36247,14 @@ function Write-BRAVOLog {
 
     # Секрет на межі вкорочення не має виходити назовні навіть частково.
     $stageSecret = 'Zq7' + 'StageSelfTestSecretValue' + '91'
-    Register-BRAVOEgressSecretSource -Resolver (& { param($Value) { $Value }.GetNewClosure() } $stageSecret)
+    # Реєстрація — з області BRAVO.Notifications: інші секції перезавантажують
+    # BRAVO.Logging, і глобальний екземпляр може бути не тим, яким він користується.
+    $stageNotificationsModule = (Get-Command -Name Format-BRAVOOperatorStageLines).Module
+    & $stageNotificationsModule { param($Resolver) Register-BRAVOEgressSecretSource -Resolver $Resolver } (& { param($Value) { $Value }.GetNewClosure() } $stageSecret)
     try {
         $stageSecretLine = @(Format-BRAVOOperatorStageLines -Stages @(@{ name = 'Передача'; status = 'ERROR'; details = (('п' * 105) + ' ' + $stageSecret + ' кінець') }))[1]
     } finally {
-        Unregister-BRAVOEgressSecretSource
+        & $stageNotificationsModule { Unregister-BRAVOEgressSecretSource }
     }
     Test-BRAVOCondition `
         -Condition ($stageSecretLine.StartsWith(':x: Передача — ппп') -and -not $stageSecretLine.Contains($stageSecret.Substring(0, 6))) `
