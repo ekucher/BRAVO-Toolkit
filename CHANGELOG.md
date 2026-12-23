@@ -2,6 +2,9 @@
 
 ## Не випущено (developer)
 
+- **Change: Archive: результат і тривалість перевірки розміру — у журналі (#573).** Один рядок `INFO` на компонент:
+  розмір, медіана попередніх архівів, відхилення, тривалість. Раніше без аномалії перевірка нічого не писала.
+  Self-test: `SizeSanity/LogLineShowsResultAndDuration`.
 - **Change: DataRestore: відмова через типовий staging підказує `-StagingPath`.** Коли `BackupRoot` лежить у каталозі
   комплекту, `-Source SFTP` без `-StagingPath` завершується кодом `30`, як і раніше, але тепер повідомлення називає
   параметр і наводить приклад. Self-test: `DataRestore/DefaultStagingRejectionNamesStagingPath`.

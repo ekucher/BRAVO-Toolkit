@@ -10625,6 +10625,7 @@ function Main {
                     # неправильне джерело чи зламані permissions. Не блокує
                     # (лишає ArchiveSuccess/HashSuccess як є), лише сигналізує.
                     if ([bool]$backupMonitoring.SizeSanity.Enabled) {
+                        $sizeCheckStarted = Get-Date
                         try {
                             $sizeAnomalyResult = Test-BRAVOBackupSizeAnomaly `
                                 -NewArchiveBytes $createdArchiveSize `
@@ -10635,6 +10636,10 @@ function Main {
                                 -HistoryCount ([int]$backupMonitoring.SizeSanity.HistoryCount) `
                                 -MinimumBytes ([int64]$backupMonitoring.SizeSanity.MinimumBytes) `
                                 -MaxSizeDropPercent ([int]$backupMonitoring.SizeSanity.MaxSizeDropPercent)
+                            Write-Log (Format-BRAVOBackupSizeCheckLogLine `
+                                -ComponentName ([string]$archive.Type) `
+                                -Result $sizeAnomalyResult `
+                                -Duration ((Get-Date) - $sizeCheckStarted)) -Level "INFO"
                             if ([bool]$sizeAnomalyResult.IsAnomaly) {
                                 Write-Log "Підозрілий розмір архіву $($archive.Type): $($sizeAnomalyResult.Reason)" -Level "WARNING"
                             }
