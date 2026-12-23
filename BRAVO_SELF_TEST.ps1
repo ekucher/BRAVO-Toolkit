@@ -8712,6 +8712,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                 $script:NotificationWebhookUrls = @{ alerts = 'STUB-ALERTS-URL'; general = 'STUB-GENERAL-URL' }
                 $script:ScriptStartTime = Get-Date
                 $script:BRAVOWarningCount = 0
+                $script:BRAVOErrorLogCount = 0
                 $bravoSettings = @{ NotificationRouting = @{} }
                 $LOG_FILE = 'STUB-LOG-PATH'
                 $LOG_DIR = 'STUB-LOG-DIR'
@@ -18564,6 +18565,7 @@ $global:ScriptVersion = 'self-test'
 $script:ScriptVersion = 'self-test'
 $script:ScriptStartTime = Get-Date
 $script:BRAVOWarningCount = 0
+$script:BRAVOErrorLogCount = 0
 $script:criticalErrorOccurred = $false
 $script:CriticalErrors = $false
 $script:SlackMode = 'none'
@@ -20665,6 +20667,7 @@ $sftpCredentialError = $null
 $smbCredentialError = $null
 $script:smbCredential = $null
 $script:BRAVOWarningCount = 0
+$script:BRAVOErrorLogCount = 0
 $script:bravoHealthTemporaryRoot = $null
 $script:BRAVOHealthLogWritable = $true
 $NotificationProvider = 'slack'
@@ -26560,6 +26563,7 @@ $result = [ordered]@{
                 $script:ArchivePassword = $SecretInner
                 $SevenZipIntegrityTestTimeoutSeconds = 60
                 $script:BRAVOWarningCount = 0
+                $script:BRAVOErrorLogCount = 0
                 $script:criticalErrorOccurred = $false
                 $script:restoreArchiveFailed = $false
                 $script:restoreIntegrityFailed = $false
@@ -27690,6 +27694,7 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
         param($Path)
         $script:criticalErrorOccurred = $false
         $script:BRAVOWarningCount = 0
+        $script:BRAVOErrorLogCount = 0
         $script:SlackAlertCriticalCallCount = 0
         function Write-Log {
             param($Message, [string]$Level = 'INFO', [switch]$NoTimestamp, [switch]$NoConsole)
@@ -29123,6 +29128,7 @@ function Get-BRAVOMaintenanceSummaryResult {
                 . ([scriptblock]::Create($StubScriptText))
                 $script:retentionFollowupLogLines = New-Object System.Collections.ArrayList
                 $script:BRAVOWarningCount = 0
+                $script:BRAVOErrorLogCount = 0
                 $script:BRAVOMaintenanceStepOkCount = 0
                 $script:BRAVOMaintenanceStepWarnCount = 0
                 $script:BRAVOMaintenanceStepSkippedCount = 0
@@ -30029,6 +30035,7 @@ $FAILED_ARCHIVE_RETENTION_DAYS = 30
                 . ([scriptblock]::Create($StubScriptText))
                 $script:retentionFollowupLogLines = New-Object System.Collections.ArrayList
                 $script:BRAVOWarningCount = 0
+                $script:BRAVOErrorLogCount = 0
                 $script:criticalErrorOccurred = $false
                 $script:restoreIntegrityFailed = $false
                 if ($AfterEnumerationFails) {
@@ -30966,6 +30973,7 @@ $FAILED_ARCHIVE_RETENTION_DAYS = 30
         $LOG_FILE = $LogFilePath
         $script:LogLevel = 'INFO'
         $script:BRAVOWarningCount = 0
+        $script:BRAVOErrorLogCount = 0
         $script:criticalErrorOccurred = $false
         $script:restoreArchiveFailed = $false
         $script:restoreIntegrityFailed = $false
@@ -36239,7 +36247,7 @@ function Write-BRAVOLog {
 
     # Секрет на межі вкорочення не має виходити назовні навіть частково.
     $stageSecret = 'Zq7' + 'StageSelfTestSecretValue' + '91'
-    Register-BRAVOEgressSecretSource -Resolver { $stageSecret }.GetNewClosure()
+    Register-BRAVOEgressSecretSource -Resolver (& { param($Value) { $Value }.GetNewClosure() } $stageSecret)
     try {
         $stageSecretLine = @(Format-BRAVOOperatorStageLines -Stages @(@{ name = 'Передача'; status = 'ERROR'; details = (('п' * 105) + ' ' + $stageSecret + ' кінець') }))[1]
     } finally {
@@ -36709,6 +36717,7 @@ function Write-BRAVOLog {
                 $LOG_DIR = [IO.Path]::GetDirectoryName($LogFilePath)
                 $LOG_FILE = $LogFilePath
                 $script:BRAVOWarningCount = 0
+                $script:BRAVOErrorLogCount = 0
                 $script:LogLevel = 'INFO'
                 Write-Log -Message "==="
                 Write-Log -Message "=== ДЖЕРЕЛА ЖУРНАЛІВ ==="

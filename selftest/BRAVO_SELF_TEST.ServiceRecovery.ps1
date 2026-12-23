@@ -1383,6 +1383,7 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             $script:ProbeEvents = New-Object System.Collections.Generic.List[string]
             $script:ScriptStartTime = Get-Date
             $script:BRAVOWarningCount = 0
+            $script:BRAVOErrorLogCount = 0
             $script:criticalErrorOccurred = $false
             $script:CriticalErrors = $false
             $script:CriticalErrorsList = New-Object 'System.Collections.Generic.List[string]'
