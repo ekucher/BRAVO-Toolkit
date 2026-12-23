@@ -849,7 +849,7 @@ function New-BRAVOTaskDefinition {
         $trigger.Enabled = $true
     } elseif ($TaskType -eq "ServiceRecovery") {
         # #314 FR-4: BRAVO_SERVICE_RECOVERY — три тригери (подія Service
-        # Control Manager із затримкою 1 хв, старт ОС із затримкою 10 хв,
+        # Control Manager із затримкою 1 хв, старт ОС із затримкою 5 хв,
         # кожні 15 хв протягом доби) і фіксовані MultipleInstances=IgnoreNew,
         # StartWhenAvailable=false, ExecutionTimeLimit=PT1H. Канонічна
         # реалізація — BRAVO.System; Diagnose перевіряє зареєстровану задачу
@@ -1560,7 +1560,7 @@ try {
             } elseif ($taskPlan.Type -eq "BackupCatchUp") {
                 "після старту сервера (затримка $($taskSettings.StartupDelayMinutes) хв.), лише якщо нічну копію пропущено"
             } elseif ($taskPlan.Type -eq "ServiceRecovery") {
-                "за подією падіння служби (затримка 1 хв.), після старту сервера (затримка 10 хв.) і кожні 15 хв."
+                "за подією падіння служби (затримка 1 хв.), після старту сервера (затримка 5 хв.) і кожні 15 хв."
             } elseif ($taskPlan.Type -eq "BAZASync") {
                 "кожні $($taskSettings.RepeatEveryHours) год., починаючи з $($taskSettings.StartAt)"
             } elseif ($taskPlan.Type -eq "RestoreVerify") {

@@ -1854,7 +1854,7 @@ function Get-BRAVOServiceRecoveryTaskTriggerSpec {
         StopEventDisplayNames = @($displayNames)
         EventSubscription = $subscription
         EventDelay = 'PT1M'
-        BootDelay = 'PT10M'
+        BootDelay = 'PT5M'
         RepetitionInterval = 'PT15M'
         RepetitionDuration = 'P1D'
         MultipleInstances = 2

@@ -1316,7 +1316,9 @@ $probeScenarios = [ordered]@{
         $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeLockBusy = $true; $script:ProbeLockHolderAlive = $false
         $script:ProbeLockHolder = [pscustomobject]@{ Operation = 'Archive'; Pid = 4242; ProcessStartTime = 'self-test-start'; HostName = [Environment]::MachineName; StartedAt = ''; GenerationId = ''; Description = 'operation=Archive; pid=4242' }
     }
-    'RSBootGrace' = { $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 5 }
+    'RSBootGrace' = { $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 3 }
+    'RSBootAfterGrace' = { $script:ProbeServices['BRAVO'] = 'Stopped'; $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 5 }
+    'RSBootDisabled' = { $script:ProbeServices['BRAVO'] = 'Stopped'; $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeStartModes['BRAVO'] = 'Disabled'; $script:ProbeSeedBravoDisabled = $true; $script:ProbeUptimeMinutes = 5 }
     'RSBootHoldDelay' = { $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 25; $script:ProbeBootRestoreMode = 'HoldServices'; $script:ProbeStartupDelay = 30; $script:ProbeRestorePending = $false }
     'RSBootHoldPendingRestore' = { $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 600; $script:ProbeBootRestoreMode = 'HoldServices'; $script:ProbeStartupDelay = 7; $script:ProbeRestorePending = $true }
     'RSBootHoldRestoreStateUnknown' = { $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeUptimeMinutes = 600; $script:ProbeBootRestoreMode = 'HoldServices'; $script:ProbeStartupDelay = 7 }
@@ -1716,12 +1718,24 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
         & $recoverCheck 'RSLockBusyArchiveDead' 20 @('LOCK-BUSY') $recoverPauseLogName $recoverOk `
             'ServiceRecovery/RecoverServicesArchiveLockDeadHolderFailClosed' `
             "Рев'ю PR #432 (B-P2-2): lock із записом Archive, але процес власника не живий — fail-closed, код 20 без змін"
-        # Рев'ю PR #432 (A-P3-4 / B-P3-3): перші 9 хв після старту ОС служби
+        # Рев'ю PR #432 (A-P3-4 / B-P3-3): перші 4 хв після старту ОС служби
         # піднімає boot-тригер — профіль нічого не змінює, код 0.
         & $recoverCheck 'RSBootGrace' 0 @() $recoverPauseLogName {
-            param($Result) ([string]$Result.LogText).Contains('[INFO] Відновлення служб відкладено: ОС працює менше 9 хв')
+            param($Result) ([string]$Result.LogText).Contains('[INFO] Відновлення служб відкладено: ОС працює менше 4 хв')
         } 'ServiceRecovery/RecoverServicesBootGrace' `
-            "Рев'ю PR #432 (A-P3-4): ОС працює 5 хв — профіль без lock-а і без змін виходить з кодом 0, рядок INFO у RECOVER_PAUSE.log"
+            "Рев'ю PR #432 (A-P3-4): ОС працює 3 хв — профіль без lock-а і без змін виходить з кодом 0, рядок INFO у RECOVER_PAUSE.log"
+        # Перевірка через 5 хв після старту ОС: служби, які не запустилися разом
+        # із Windows, піднімаються з урахуванням залежностей; Disabled — ні.
+        & $recoverCheck 'RSBootAfterGrace' 0 @(
+            $recoverLock; 'SCM-READ'; (& $recoverMarker @('BRAVO', 'exchangAPI', 'BravoWeb'))
+            'STOP BravoWeb'
+            'TRACE-ROTATION'; 'EXCHANGE-ROTATION'; 'APACHE-ROTATION'; 'WEBAPP-ROTATION'
+            'START BRAVO'; 'START exchangAPI'; 'START BravoWeb'
+            'RECOVERY-STATE-WRITE'; 'MARKER-CLEAR'; $recoverRecovered; $recoverRecovered; 'LOCK-EXIT'
+        ) $recoverLogName $recoverOk 'ServiceRecovery/RecoverServicesAfterBootStartsInOrder' `
+            "#314: ОС працює 5 хв, BRAVO й exchangAPI не запустилися — підйом у порядку BRAVO, exchangAPI, BRAVO Web і сповіщення"
+        & $recoverCheck 'RSBootDisabled' 0 @() '' $recoverOk 'ServiceRecovery/RecoverServicesAfterBootDisabledUntouched' `
+            "#314: BRAVO Disabled (оновлення LIMS) — після старту ОС ні її, ні залежну exchangAPI не запускають і не сповіщають"
         # Рев'ю PR #432 (P1): на профілі HoldServices вікно виводиться із
         # затримки boot-тригера Recovery (Restore.StartupDelayMinutes) і стану
         # пропущеної реставрації; час старту ОС не прочитано — fail-closed.
@@ -1946,7 +1960,7 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             'EventMissingId' { $eventTriggerToEdit = @($triggerList | Where-Object { $_.Type -eq 0 })[0]; $eventTriggerToEdit.Subscription = $eventTriggerToEdit.Subscription.Replace(' or EventID=7034', '') }
             'Parallel' { $Definition.Settings.MultipleInstances = 0 }
             'ForeignLog' { $eventTriggerToEdit = @($triggerList | Where-Object { $_.Type -eq 0 })[0]; $eventTriggerToEdit.Subscription = $eventTriggerToEdit.Subscription.Replace('<Select Path="System">', '<Select Path="Application">') }
-            'DuplicateBoot' { $duplicateBoot = $Definition.Triggers.Create(8); $duplicateBoot.Delay = 'PT10M'; $duplicateBoot.Enabled = $true }
+            'DuplicateBoot' { $duplicateBoot = $Definition.Triggers.Create(8); $duplicateBoot.Delay = 'PT5M'; $duplicateBoot.Enabled = $true }
             'ExtraTrigger' { [void]$Definition.Triggers.Create(1) }
             'StopAtDurationEnd' { @($triggerList | Where-Object { $_.Type -eq 2 })[0].Repetition.StopAtDurationEnd = $true }
         }
@@ -1986,7 +2000,7 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             ([string]$eventBuilt[0].Subscription).Contains("Provider[@Name='Service Control Manager']") -and
             ([string]$eventBuilt[0].Subscription).Contains('<Select Path="System">') -and $eventIdsCovered -and
             $taskBuilt.SubscriptionIsXml -and
-            $bootBuilt.Count -eq 1 -and [bool]$bootBuilt[0].Enabled -and $bootBuilt[0].Delay -eq 'PT10M' -and
+            $bootBuilt.Count -eq 1 -and [bool]$bootBuilt[0].Enabled -and $bootBuilt[0].Delay -eq 'PT5M' -and
             $dailyBuilt.Count -eq 1 -and [bool]$dailyBuilt[0].Enabled -and $dailyBuilt[0].DaysInterval -eq 1 -and
             $dailyBuilt[0].StartBoundary -eq '2026-10-07T00:00:00' -and
             $dailyBuilt[0].Interval -eq 'PT15M' -and $dailyBuilt[0].Duration -eq 'P1D' -and -not [bool]$dailyBuilt[0].StopAtDurationEnd -and
@@ -2001,7 +2015,7 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
     Test-BRAVOCondition `
         -Condition $taskBuiltOk `
         -Name 'ServiceRecovery/TaskDefinitionHasThreeTriggers' `
-        -Failure "#314 FR-4: визначення задачі BRAVO_SERVICE_RECOVERY — рівно три тригери: event (System / Service Control Manager, Id 7000, 7009, 7011, 7022, 7023, 7024, 7031, 7034; Delay PT1M), boot (Delay PT10M), daily з Repetition PT15M / P1D; MultipleInstances=IgnoreNew, StartWhenAvailable=false, ExecutionTimeLimit=PT1H; перевірка того самого визначення — без проблем. Отримано: $taskBuiltDetail"
+        -Failure "#314 FR-4: визначення задачі BRAVO_SERVICE_RECOVERY — рівно три тригери: event (System / Service Control Manager, Id 7000, 7009, 7011, 7022, 7023, 7024, 7031, 7034; Delay PT1M), boot (Delay PT5M), daily з Repetition PT15M / P1D; MultipleInstances=IgnoreNew, StartWhenAvailable=false, ExecutionTimeLimit=PT1H; перевірка того самого визначення — без проблем. Отримано: $taskBuiltDetail"
 
     $taskMutations = [ordered]@{
         NoEvent = 'немає event-тригера'
