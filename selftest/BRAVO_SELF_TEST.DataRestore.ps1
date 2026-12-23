@@ -156,6 +156,7 @@ function Stop-Process {
             'Get-BRAVODataRestoreComponentSelection',
             'Get-BRAVODataRestoreLiveSourceMap',
             'Test-BRAVODataRestoreStagingSafe',
+            'Get-BRAVODataRestoreStagingAdvice',
             'Get-BRAVODataRestorePlan',
             'Get-BRAVODataRestoreGenerationCandidates',
             'Test-BRAVODataRestoreFreeSpace',
@@ -2670,6 +2671,22 @@ function Invoke-BRAVODataRestoreWinSCPScript {
             ) `
             -Name "DataRestore/StagingSafetyRejectsIntersectionWithLiveSources" `
             -Failure "Test-BRAVODataRestoreStagingSafe має відхиляти -StagingPath, що дорівнює, вкладений у, чи є батьківським до будь-якого live MODEL/BLOG/BRAVOEXCH; типовий staging усередині BackupRoot\RESTORE_STAGING має прийматись"
+
+        # Типове розгортання: BackupRoot усередині каталогу комплекту. Відмова
+        # лишається, але повідомлення називає -StagingPath.
+        $stagingInsideRuntime = & $stagingSafetyInvoke $dataRestoreModule (Join-Path $stagingSafetyRuntimeRoot 'BACKUP\RESTORE_STAGING') $stagingSafetyRuntimeRoot $stagingSafetyLiveSources
+        $stagingAdviceDefault = & $dataRestoreModule { Get-BRAVODataRestoreStagingAdvice -RequestedStagingPath '' }
+        $stagingAdviceExplicit = & $dataRestoreModule { Get-BRAVODataRestoreStagingAdvice -RequestedStagingPath 'D:\X' }
+        $stagingAdviceCalls = [regex]::Matches($dataRestoreRuntimeTextForTests, 'Get-BRAVODataRestoreStagingAdvice -RequestedStagingPath \$StagingPath').Count
+        Test-BRAVOCondition `
+            -Condition (
+                -not $stagingInsideRuntime.Success -and
+                $stagingAdviceDefault -like '*-StagingPath*' -and
+                $stagingAdviceExplicit -eq '' -and
+                $stagingAdviceCalls -eq 2
+            ) `
+            -Name "DataRestore/DefaultStagingRejectionNamesStagingPath" `
+            -Failure "відмова через типовий staging усередині комплекту має підказувати -StagingPath (відновлення і -ListGenerations), а за явного -StagingPath підказки немає; викликів=$stagingAdviceCalls"
     } finally {
         if (Test-Path -LiteralPath $stagingSafetyTestRoot) {
             Remove-Item -LiteralPath $stagingSafetyTestRoot -Recurse -Force -ErrorAction SilentlyContinue

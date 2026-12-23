@@ -1133,6 +1133,16 @@ function Get-BRAVODataRestoreLiveSourceMap {
     return $liveSources
 }
 
+function Get-BRAVODataRestoreStagingAdvice {
+    # Типовий staging лежить у BackupRoot. Коли BackupRoot — усередині каталогу
+    # комплекту (типове розгортання), preflight його відхиляє, і оператор
+    # посеред аварійного відновлення має одразу бачити, що вказати.
+    param([AllowEmptyString()][string]$RequestedStagingPath)
+
+    if (-not [string]::IsNullOrWhiteSpace($RequestedStagingPath)) { return '' }
+    return 'Повторіть команду з параметром -StagingPath: новий каталог поза комплектом BRAVO і робочими даними, на диску з вільним місцем під архіви. Наприклад: -StagingPath "D:\RESTORE_STAGING"'
+}
+
 function Test-BRAVODataRestoreStagingSafe {
     # Preflight, що МУСИТЬ пройти ДО будь-якого SFTP filesystem-запису
     # (створення _manifests, завантаження generation-архівів). Без цієї
@@ -3374,6 +3384,8 @@ if ($ListGenerations) {
         -LiveSources $dataRestoreStagingLiveSources
     if (-not $listStagingSafety.Success) {
         Write-Host "ПОМИЛКА: $($listStagingSafety.Error)" -ForegroundColor Red
+        $stagingAdvice = Get-BRAVODataRestoreStagingAdvice -RequestedStagingPath $StagingPath
+        if ($stagingAdvice) { Write-Host $stagingAdvice -ForegroundColor Yellow }
         Write-DataRestoreLog -Message "Staging preflight (ListGenerations): $($listStagingSafety.Error)" -Level 'ERROR'
         exit 30
     }
@@ -3510,6 +3522,8 @@ if ($Source -eq 'SFTP') {
         -LiveSources $dataRestoreStagingLiveSources
     if (-not $stagingSafety.Success) {
         Write-Host "ПОМИЛКА: $($stagingSafety.Error)" -ForegroundColor Red
+        $stagingAdvice = Get-BRAVODataRestoreStagingAdvice -RequestedStagingPath $StagingPath
+        if ($stagingAdvice) { Write-Host $stagingAdvice -ForegroundColor Yellow }
         Write-DataRestoreLog -Message "Staging preflight: $($stagingSafety.Error)" -Level 'ERROR'
         exit 30
     }
