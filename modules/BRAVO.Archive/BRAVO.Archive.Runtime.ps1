@@ -6516,7 +6516,9 @@ function Write-BAZAExclusionsApplied {
         [string]$LocalDirectory,
         [string[]]$Exclusions = @()
     )
-    if (@($Exclusions).Count -eq 0) { return }
+    # Не @($Exclusions).Count: для типізованого параметра зі значенням $null
+    # PowerShell 5.1 лишає $null, і .Count падає під StrictMode.
+    if ($null -eq $Exclusions -or $Exclusions.Count -eq 0) { return }
     $filesText = 'невідомо'
     $directoriesText = 'невідомо'
     try {
@@ -6544,7 +6546,7 @@ function Test-BAZAPathExcludedByPatterns {
         [string]$RelativePath,
         [string[]]$Patterns = @()
     )
-    if (@($Patterns).Count -eq 0) { return $false }
+    if ($null -eq $Patterns -or $Patterns.Count -eq 0) { return $false }
     $segments = @(($RelativePath.Replace('/', '\').Trim('\')) -split '\\')
     $prefix = ''
     foreach ($segment in $segments) {
@@ -6572,7 +6574,7 @@ function Get-BAZARemoteNameCompatibilityIssues {
                 -Force `
                 -ErrorAction Stop
         )
-        if (@($Exclusions).Count -gt 0) {
+        if ($null -ne $Exclusions -and $Exclusions.Count -gt 0) {
             $exclusionRoot = ([string]$LocalPath).TrimEnd('\')
             $localItems = @($localItems | Where-Object {
                     -not (Test-BAZAPathExcludedByPatterns `
@@ -7376,7 +7378,7 @@ function Sync-FolderToSFTP {
             -Force `
             |
             Where-Object {
-                $Exclusions.Count -eq 0 -or
+                $null -eq $Exclusions -or $Exclusions.Count -eq 0 -or
                 -not (Test-BAZAPathExcludedByPatterns `
                         -RelativePath $_.FullName.Substring($sourceRootForExclusions.Length) `
                         -Patterns $Exclusions)
@@ -7816,7 +7818,8 @@ function Invoke-BRAVOBazaIncrementalSync {
     # #561: виключення цього компонента з тієї самої точки (читання стійке до
     # відсутнього вузла). Вони доходять і до повного аудиту (провайдер), і до
     # сесії синхронізації (знімок/план), тож розходження між ними неможливе.
-    $componentExclusions = Get-BAZAComponentExclusionsFromSettings -Settings $bazaSettingsEffective -Component $Component
+    # @(): порожній результат функції — це $null, а не порожній масив.
+    $componentExclusions = @(Get-BAZAComponentExclusionsFromSettings -Settings $bazaSettingsEffective -Component $Component)
     Write-BAZAExclusionsApplied -Component $Component -LocalDirectory $LocalDirectory -Exclusions $componentExclusions
 
     $fullAuditProvider = New-BRAVOBazaArchiveFullAuditProvider `

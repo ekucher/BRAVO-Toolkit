@@ -2833,7 +2833,7 @@ function Get-BRAVOExclusionMatchCount {
     )
     $rootPath = $Path.TrimEnd('*').TrimEnd('\')
     $result = [pscustomobject]@{ Files = 0; Directories = 0; Inaccessible = 0 }
-    if (@($Patterns).Count -eq 0 -or -not [System.IO.Directory]::Exists($rootPath)) { return $result }
+    if ($null -eq $Patterns -or $Patterns.Count -eq 0 -or -not [System.IO.Directory]::Exists($rootPath)) { return $result }
     $pending = New-Object System.Collections.Generic.Stack[System.IO.DirectoryInfo]
     $pending.Push((New-Object System.IO.DirectoryInfo($rootPath)))
     while ($pending.Count -gt 0) {
