@@ -12345,6 +12345,7 @@ if (-not $BravoMaintenanceEnabled) {
                 -Logger $bravoLogRotationLogger
             if ([int]$traceMigrationResult.Errors -gt 0) {
                 $script:criticalErrorOccurred = $true
+                $traceArchiveErrorCount += [int]$traceMigrationResult.Errors
             }
 
             # Одноразова (idempotent) міграція legacy-архівів MODEL на SFTP:
@@ -12362,6 +12363,8 @@ if (-not $BravoMaintenanceEnabled) {
                 -TargetDirectory ([string]$sftpDirectories.MODEL) `
                 -Logger $bravoLogRotationLogger `
                 -ConflictLevel 'WARNING')
+            # Її помилки (best-effort) не роблять збійним етап trace.
+            $traceArchiveErrorsBefore = $script:BRAVOErrorLogCount
         }
 
         # R3-2 (PR #136, третє коло review): "призначення" для grace-
@@ -12454,7 +12457,7 @@ if (-not $BravoMaintenanceEnabled) {
             }
             $traceDetailParts -join '; '
         }
-        $traceArchiveErrorCount = [int]$traceMaintenanceResult.Errors
+        $traceArchiveErrorCount += [int]$traceMaintenanceResult.Errors
         if ($null -ne $exchangeArchiveMaintenanceResult) { $traceArchiveErrorCount += [int]$exchangeArchiveMaintenanceResult.Errors }
         if ($traceArchiveErrorCount -gt 0) {
             $traceArchiveOperationDetail = "помилок: $traceArchiveErrorCount, перевірте журнал; $traceArchiveOperationDetail"

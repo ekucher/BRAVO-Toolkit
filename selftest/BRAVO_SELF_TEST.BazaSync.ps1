@@ -1765,10 +1765,14 @@
         $namesOnlyResult.Status = 'INCOMPATIBLE_NAME'
         $namesOnlyResult.IncompatibleFiles = @('b.txt', 'a.txt', 'c.txt' | ForEach-Object { [pscustomobject]@{ RelativePath = $_; Reason = 'задовге' } })
         $namesOnlyHealth = Get-BRAVOBazaFastHealthResult -SyncResult $namesOnlyResult
+        $namesOnlyResult.StateSaveError = 'стан не збережено'
+        $namesAndStateHealth = Get-BRAVOBazaFastHealthResult -SyncResult $namesOnlyResult
+        $namesOnlyResult.StateSaveError = $null
         $namesOnlyResult.Failed = 1
         $namesAndFailureHealth = Get-BRAVOBazaFastHealthResult -SyncResult $namesOnlyResult
         Test-BRAVOCondition `
-            -Condition (-not $namesOnlyHealth.Healthy -and $namesOnlyHealth.IncompatibleNamesOnly -ceq "a.txt`nb.txt`nc.txt" -and $null -eq $namesAndFailureHealth.PSObject.Properties['IncompatibleNamesOnly']) `
+            -Condition (-not $namesOnlyHealth.Healthy -and $namesOnlyHealth.IncompatibleNamesOnly -ceq "a.txt`nb.txt`nc.txt" -and $null -eq $namesAndFailureHealth.PSObject.Properties['IncompatibleNamesOnly'] -and
+                $null -eq $namesAndStateHealth.IncompatibleNamesOnly -and $namesAndStateHealth.Message.Contains('стан не збережено')) `
             -Name 'BazaSync/IncompatibleNamesOnlyListIsSortedAndExclusive' `
             -Failure 'повний відсортований перелік імен має бути лише тоді, коли інших проблем немає'
         $hr3DualResult.IncompatibleFiles = @([pscustomobject]@{ RelativePath = 'badname.txt'; Reason = 'задовге' })

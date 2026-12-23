@@ -953,6 +953,8 @@ function New-BRAVOBazaSyncResult {
         # (це не транзієнтна помилка передачі, перезапуск сам по собі
         # нічого не виправить, доки оператор не скоротить ім'я).
         IncompatibleFiles = @()
+        # Текст збою збереження стану циклу; $null — стан збережено.
+        StateSaveError = $null
         # Приховані/системні файли, яких двигун не передає (лише видимість:
         # на Status не впливають).
         HiddenSystemSkipped = 0
@@ -1815,6 +1817,7 @@ function Invoke-BRAVOBazaSynchronization {
         }
         # Текст REMOTE_CONFLICT/AUDIT_DRIFT/INCOMPATIBLE_NAME (шляхи й розміри) не губиться.
         $stateSaveError = "передачу завершено, але не вдалося зберегти стан: $($_.Exception.Message)"
+        $result.StateSaveError = $stateSaveError
         $result.Error = if ([string]::IsNullOrWhiteSpace([string]$result.Error)) { $stateSaveError } else { "$($result.Error); $stateSaveError" }
     }
 
@@ -2433,17 +2436,20 @@ function Get-BRAVOBazaFastHealthResult {
         $sortedIncompatiblePaths = [string[]]@($SyncResult.IncompatibleFiles | ForEach-Object { [string]$_.RelativePath })
         [Array]::Sort($sortedIncompatiblePaths, [StringComparer]::Ordinal)
         $incompatibleNames = ($SyncResult.IncompatibleFiles | Select-Object -First 5 | ForEach-Object { "$($_.RelativePath) ($($_.Reason))" }) -join '; '
+        $incompatibleStateSaveError = if ($null -ne $SyncResult.PSObject.Properties['StateSaveError']) { [string]$SyncResult.StateSaveError } else { '' }
+        $namesAreOnlyProblem = -not $incompatibleStateSaveError -and @($SyncResult.MutationViolations).Count -eq 0
         return [pscustomobject]@{
             Level = 'CRITICAL'; Healthy = $false
             Message = (
                 "$($SyncResult.Component) — $(@($SyncResult.IncompatibleFiles).Count) файл(ів) не передано через несумісність імені з SFTP " +
-                "(потребує ручного скорочення локального імені): $incompatibleNames"
+                "(потребує ручного скорочення локального імені): $incompatibleNames" +
+                $(if ($incompatibleStateSaveError) { "; $incompatibleStateSaveError" })
             )
             Info = @(@($mutationSummary, $auditDriftSummary, $conflictSummary) | Where-Object { $null -ne $_ })
-            # Лише в цій гілці: єдина проблема — імена. Повний відсортований
+            # Непорожньо, лише коли імена — єдина проблема. Повний відсортований
             # перелік (не перші п'ять) потрібен Health, щоб нагадувати про
             # незмінний раз на добу.
-            IncompatibleNamesOnly = $sortedIncompatiblePaths -join "`n"
+            IncompatibleNamesOnly = $(if ($namesAreOnlyProblem) { $sortedIncompatiblePaths -join "`n" } else { $null })
         }
     }
 

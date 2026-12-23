@@ -6137,7 +6137,7 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
     $bazaLines = @(
         "Причина:",
         "Назви 50 файлів перевищують допустиму довжину для передачі через SFTP.",
-        "Проблемні файли пропущено; інші файли синхронізуються штатно.",
+        "Проблемні файли пропущено; результат для решти — у стані етапів.",
         "Ліміт: 246 UTF-8 байт",
         "Проблемних файлів: 50",
         "Приклади:",
@@ -6165,7 +6165,7 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
     Test-BRAVOCondition -Condition (([regex]::Matches($bazaSample, "перевищення \+")).Count -eq 3) -Name "Notifications/BazaLongNamesShowsAtMostThreeExamples" -Failure "BAZA notification має показувати максимум 3 приклади"
     Test-BRAVOCondition -Condition ($bazaSample.Contains("Ліміт: 246 UTF-8 байт")) -Name "Notifications/BazaLongNamesShowsUtf8Limit" -Failure "BAZA notification має показувати UTF-8 limit"
     Test-BRAVOCondition -Condition ($bazaSample.Contains("297/246 байт") -and $bazaSample.Contains("перевищення +51 байт")) -Name "Notifications/BazaLongNamesShowsByteOverflow" -Failure "BAZA notification має показувати byte overflow"
-    Test-BRAVOCondition -Condition ($bazaSample.Contains("Проблемні файли пропущено; інші файли синхронізуються штатно.")) -Name "Notifications/BazaLongNamesExplainsPartialSkip" -Failure "BAZA notification має пояснювати partial skip"
+    Test-BRAVOCondition -Condition ($bazaSample.Contains("Проблемні файли пропущено; результат для решти — у стані етапів.")) -Name "Notifications/BazaLongNamesExplainsPartialSkip" -Failure "BAZA notification має пояснювати partial skip"
     $pluralOk = ((Format-BRAVOUkrainianCount 1 "файл" "файли" "файлів") -eq "1 файл" -and (Format-BRAVOUkrainianCount 2 "файл" "файли" "файлів") -eq "2 файли" -and (Format-BRAVOUkrainianCount 5 "файл" "файли" "файлів") -eq "5 файлів" -and (Format-BRAVOUkrainianCount 21 "файл" "файли" "файлів") -eq "21 файл" -and (Format-BRAVOUkrainianCount 22 "файл" "файли" "файлів") -eq "22 файли" -and (Format-BRAVOUkrainianCount 25 "файл" "файли" "файлів") -eq "25 файлів")
     Test-BRAVOCondition -Condition $pluralOk -Name "Notifications/UkrainianFilePluralization" -Failure "pluralization helper має підтримувати 1/2/5/21/22/25"
     $maintSuccess = New-BRAVOOperatorNotificationMessage `
@@ -12549,7 +12549,7 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     Test-BRAVOCondition `
         -Condition (
             $archiveScriptText.Contains("Send-BAZAIncompatibleNameAlert") -and
-            $archiveScriptText.Contains("Проблемні файли пропущено; інші файли синхронізуються штатно.") -and
+            $archiveScriptText.Contains("Проблемні файли пропущено; результат для решти — у стані етапів.") -and
             $archiveScriptText.Contains("Select-Object -First 3") -and
             $archiveScriptText.Contains("ConvertTo-BRAVONotificationPayloadText -Provider `$script:notificationProvider -Message `$message") -and
             $archiveScriptText.Contains('Resolve-BRAVONotificationEndpoint') -and
