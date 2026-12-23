@@ -902,7 +902,7 @@ function Invoke-BRAVOMaintenanceServiceRecoveryUnderLock {
         if ($null -ne $registration) { $attemptNumber = [int]$registration.AttemptNumber }
         $lastEvent = @(@($scmEvents.Events) | Where-Object { @($serviceEventNames[$failedKey]) -contains [string]$_.ServiceName }) | Select-Object -Last 1
         $eventText = $null
-        if ($null -ne $lastEvent) { $eventText = "подія $($lastEvent.Id) о $(([datetime]$lastEvent.TimeCreated).ToString('HH:mm'))" }
+        if ($null -ne $lastEvent) { $eventText = "остання подія $($lastEvent.Id) о $(([datetime]$lastEvent.TimeCreated).ToString('HH:mm'))" }
         if ($startOutcome.Started[$failedKey]) {
             $kind = 'Recovered'
             $reason = $null
