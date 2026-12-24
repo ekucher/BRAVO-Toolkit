@@ -140,7 +140,9 @@ jobs:
       # GITHUB_ACTIONS is removed for this process only: the three
       # "...RunOnCi" guards that need .git have already been enforced by
       # the checkout run, and here the kit must behave as on a server.
-      - name: Full self-test of the unpacked kit (operator layout, no .git)
+      # git itself is hidden from PATH for the same reason: servers do not have
+      # it, and an unguarded git call aborts a whole self-test section there.
+      - name: Full self-test of the unpacked kit (operator layout, no .git, no git)
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -151,6 +153,13 @@ jobs:
                   exit 1
               }
               Remove-Item -Path Env:GITHUB_ACTIONS -ErrorAction SilentlyContinue
+              $env:PATH = (@($env:PATH -split ';' | Where-Object {
+                  $_ -ne '' -and -not (Test-Path -Path (Join-Path $_.Trim('"') 'git.*') -PathType Leaf)
+              }) -join ';')
+              if (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0) {
+                  Write-Host "::error::git is still reachable; the kit must be tested without it"
+                  exit 1
+              }
               .\BRAVO_SELF_TEST.ps1 -NoPause
               if ($LASTEXITCODE -ne 0) {
                   Write-Host "::error::BRAVO_SELF_TEST.ps1 (unpacked kit) exited with code $LASTEXITCODE"

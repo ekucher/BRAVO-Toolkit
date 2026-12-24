@@ -736,6 +736,9 @@
     # найсуворіші (git не спрацював).
     $gitInitOk = $false
     $probeBaseCommit = ''
+    # Встановлений комплект працює й без git: виклик неіснуючої команди дав би
+    # виняток і обірвав би всю секцію разом із перевірками після цієї.
+    $probeGitAvailable = (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -gt 0)
     try {
         [void][IO.Directory]::CreateDirectory((Join-Path $provenanceProbeRoot 'modules\BRAVO.Fake'))
         $utf8NoBomProbe = New-Object Text.UTF8Encoding($false)
@@ -771,8 +774,10 @@
             # 'development' проти 'stable' у VERSION.json, і скрипт вийшов
             # би ненульовим ЧЕРЕЗ КАНАЛ — тобто тест лишався б зеленим
             # навіть із повністю зламаною перевіркою провенансу.
-            $null = & git -C $provenanceProbeRoot -c init.defaultBranch=master init --quiet 2>&1
-            $gitInitOk = ($LASTEXITCODE -eq 0)
+            if ($probeGitAvailable) {
+                $null = & git -C $provenanceProbeRoot -c init.defaultBranch=master init --quiet 2>&1
+                $gitInitOk = ($LASTEXITCODE -eq 0)
+            }
             if ($gitInitOk) {
                 $null = & git -C $provenanceProbeRoot add -A 2>&1
                 $null = & git -C $provenanceProbeRoot -c user.email='selftest@bravo.local' -c user.name='BRAVO self-test' commit -m 'probe base' --quiet 2>&1
@@ -1051,8 +1056,12 @@
         $previousErrorActionArtifact = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
-            $null = & git -C $artifactProbeRoot -c init.defaultBranch=master init --quiet 2>&1
-            if ($LASTEXITCODE -eq 0) {
+            $artifactGitInitOk = $false
+            if ($probeGitAvailable) {
+                $null = & git -C $artifactProbeRoot -c init.defaultBranch=master init --quiet 2>&1
+                $artifactGitInitOk = ($LASTEXITCODE -eq 0)
+            }
+            if ($artifactGitInitOk) {
                 [IO.File]::WriteAllText((Join-Path $artifactProbeRoot 'code.txt'), "v1`r`n", $utf8NoBomArtifact)
                 [IO.File]::WriteAllText((Join-Path $artifactProbeRoot 'RUNTIME_MANIFEST.json'), "{}`r`n", $utf8NoBomArtifact)
                 & $writeProbeVersion '0000000000000000000000000000000000000000'
