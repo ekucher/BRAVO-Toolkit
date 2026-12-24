@@ -53,6 +53,28 @@ $script:BRAVOSiteDeltaBackupScopePath = @(
     'backupMonitoring.SFTP.BAZA.StateRoot', 'schedulerSettings.BAZASync.Enabled'
 )
 
+# Ключі, які комплект 5.2.x брав із BRAVO.local.config, а 5.3 обчислює сам і
+# значення з файлу замінює: похідний -> первинний ('' — первинного немає).
+$script:BRAVOSiteDeltaDerivedLocalKey = @{
+    'backupMonitoring.InstitutionName' = 'bravoSettings.InstitutionName'
+    'backupMonitoring.InstitutionCode' = 'bravoSettings.InstitutionCode'
+    'backupMonitoring.NotificationProvider' = 'bravoSettings.NotificationProvider'
+    'backupMonitoring.NotificationMode' = 'bravoSettings.NotificationMode'
+    'backupMonitoring.NotificationCredentialTargets' = 'credentialSettings.Targets'
+    'backupMonitoring.NotificationRequestTimeoutSeconds' = 'bravoSettings.NotificationRequestTimeoutSeconds'
+    'backupMonitoring.NotificationRouting' = 'bravoSettings.NotificationRouting'
+    'maintenanceSettings.General.ObjectName' = 'bravoSettings.InstitutionName'
+    'maintenanceSettings.General.ArchivePrefix' = 'bravoSettings.ArchivePrefix'
+    'schedulerSettings.Recovery.Enabled' = 'maintenanceSettings.Restore.BootRestoreMode'
+    'schedulerSettings.Recovery.StartupDelayMinutes' = 'maintenanceSettings.Restore.StartupDelayMinutes'
+    'schedulerSettings.Recovery.ScriptPath' = ''
+    'schedulerSettings.Backup.ScriptPath' = ''
+    'schedulerSettings.Maintenance.ScriptPath' = ''
+    'schedulerSettings.Health.ScriptPath' = ''
+    'schedulerSettings.PowerShellExecutable' = ''
+    'schedulerSettings.BAZASync.Enabled' = 'componentSettings.Synchronization'
+}
+
 # У цих об'єктах комплекти різних версій мають різні пояснювальні поля, тому
 # звіряються лише ті, які 5.2.6 справді читає.
 $script:BRAVOSiteDeltaComparedMember = @{
@@ -179,6 +201,31 @@ function Test-BRAVOSiteDeltaDerivedValue {
         -CandidateConfiguration @{ v = $declared } -IncludeMissingInCandidate).Count -eq 0
 }
 
+function Get-BRAVOInertLocalKey {
+    # Ключ, який новий комплект прийме, але не застосує. $null — застосує;
+    # інакше первинний ключ ('' — невідомий). discoverySettings.Sources.* є в
+    # канонічних дефолтах і сюди не потрапляє.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][hashtable]$Defaults
+    )
+    foreach ($derived in @($script:BRAVOSiteDeltaDerivedLocalKey.Keys)) {
+        if ($Path -eq $derived -or $Path -like "$derived.*") {
+            return $script:BRAVOSiteDeltaDerivedLocalKey[$derived]
+        }
+    }
+    $segments = @($Path -split '\.')
+    if ($segments.Count -lt 2) { return $null }
+    $node = $Defaults
+    for ($i = 0; $i -lt ($segments.Count - 1); $i++) {
+        # Невідомий батьківський вузол завантажувач відхиляє сам (UnknownKey).
+        if (-not $node.Contains($segments[$i]) -or $node[$segments[$i]] -isnot [hashtable]) { return $null }
+        $node = $node[$segments[$i]]
+    }
+    if ($node.Contains($segments[$segments.Count - 1])) { return $null }
+    return ''
+}
+
 function Get-BRAVOLocalConfigProblem {
     # Чи прийме цей комплект BRAVO.local.config сервера. Усі правила —
     # канонічні функції завантажувача й схеми; тут лише збір результату як
@@ -214,6 +261,13 @@ function Get-BRAVOLocalConfigProblem {
 
     $defaults = Get-BRAVODefaultConfiguration
     $schema = Get-BRAVOConfigurationSchema -ReferenceConfiguration $defaults
+    # Не порушення: лише попередження (формат старий оновлювач пропускає).
+    foreach ($leafPath in @($leaves.Keys)) {
+        $primary = Get-BRAVOInertLocalKey -Path ([string]$leafPath) -Defaults $defaults
+        if ($null -ne $primary) {
+            "BRAVO_LOCAL_CONFIG_INERT=$(([string]$leafPath) -replace '[\r\n|]', '')|$primary"
+        }
+    }
     foreach ($violation in @((Test-BRAVOConfigurationOverrideSchema -DotPathOverrides $state.Overrides -Schema $schema).Violations)) {
         "Type|$($violation.Path)"
     }
@@ -514,6 +568,25 @@ try {
 
         [void]$lines.Add("    '$path' = $literal$marker")
         $emitted++
+    }
+
+    # #158: комплект 5.2.x не застосовував discoverySettings із
+    # BRAVO.local.config (автовизначення вже відбулося), а 5.3 застосовує.
+    # Різні значення означають інший каталог джерел після оновлення.
+    $primaryDiscovery = @{}
+    if ($primaryRawOverrides.Contains('discoverySettings')) {
+        Add-BRAVOSiteDeltaLeafValue -Path 'discoverySettings' -Value $primaryRawOverrides['discoverySettings'] -Target $primaryDiscovery
+    }
+    foreach ($discoveryPath in @($localLeafValues.Keys | Sort-Object)) {
+        if ($discoveryPath -notlike 'discoverySettings.*' -or -not $canonicalSchema.Contains($discoveryPath)) { continue }
+        $localValue = ([string]$localLeafValues[$discoveryPath]).Trim()
+        $primaryValue = ''
+        if ($primaryDiscovery.ContainsKey($discoveryPath)) { $primaryValue = ([string]$primaryDiscovery[$discoveryPath]).Trim() }
+        if ($localValue.TrimEnd('\') -ieq $primaryValue.TrimEnd('\')) { continue }
+        $shown = @(foreach ($value in @($primaryValue, $localValue)) {
+            if ($value -eq '') { '(auto)' } else { "'" + ($value -replace '[\r\n]', ' ') + "'" }
+        })
+        [void]$lines.Add("    # [РОЗБІЖНІСТЬ DISCOVERY] '$discoveryPath': BRAVO.config = $($shown[0]), BRAVO.local.config = $($shown[1])")
     }
 
     [void]$lines.Add('}')

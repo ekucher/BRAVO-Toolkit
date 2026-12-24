@@ -45,8 +45,10 @@ function Get-BRAVOConfiguratorPreview {
 
         $rawBeforePresent = [bool]$before.OverridePresent
         $rawAfterPresent = [bool]$afterSetting.OverridePresent
-        $rawBeforeValue = if ($rawBeforePresent) { $before.OverrideValue } else { $null }
-        $rawAfterValue = if ($rawAfterPresent) { $afterSetting.OverrideValue } else { $null }
+        $rawBeforeValue = $null
+        if ($rawBeforePresent) { $rawBeforeValue = $before.OverrideValue }
+        $rawAfterValue = $null
+        if ($rawAfterPresent) { $rawAfterValue = $afterSetting.OverrideValue }
 
         $rawChanged = ($rawBeforePresent -ne $rawAfterPresent) -or
             (-not (Test-BRAVOConfiguratorValueEquality -Left $rawBeforeValue -Right $rawAfterValue))

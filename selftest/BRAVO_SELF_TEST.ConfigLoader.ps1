@@ -4191,6 +4191,84 @@ if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/ConfigV2RegressionMatrix' -De
     }
 }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/ConfigV2RegressionMatrix' } }
+if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/UpdateGateLocalKeys') { try {
+# Гейт оновлювача: discoverySettings з різними значеннями в BRAVO.config і
+# BRAVO.local.config; ключі BRAVO.local.config, які новий комплект не застосовує.
+& {
+    . (Join-Path $root 'deploy\BRAVO.Deploy.ReleaseGate.ps1')
+    $gateRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_GATE_KEYS_{0}" -f [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($gateRoot)
+    $gateUtf8 = New-Object System.Text.UTF8Encoding($true)
+
+    function Invoke-BRAVOGateTool {
+        param([string]$ConfigDirectory, [string[]]$ToolArguments)
+        $ErrorActionPreference = 'Continue'
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $root 'deploy\Get-BRAVOConfigSiteDelta.ps1') `
+            -RuntimeRoot $root -ConfigRoot $ConfigDirectory @ToolArguments 2>$null
+    }
+    function Get-BRAVOGateDiscoveryDecision {
+        param([string]$Name, [string]$PrimaryLiteral, [string]$LocalLiteral, [switch]$Accept)
+        $directory = Join-Path $gateRoot $Name
+        [void][IO.Directory]::CreateDirectory($directory)
+        $backup = (Join-Path $directory 'BACKUP').Replace("'", "''")
+        [IO.File]::WriteAllText((Join-Path $directory 'BRAVO.config'),
+            "`$global:pathSettings = @{ LIMSRoot = ''; BackupRoot = '$backup'; SystemLogRoot = '' }`r`n" +
+            "`$global:discoverySettings = @{ BravoIniPath = `$null; BravoRoot = `$null; WebRoot = `$null; Sources = @{ MODEL = $PrimaryLiteral } }`r`n", $gateUtf8)
+        [IO.File]::WriteAllText((Join-Path $directory 'BRAVO.local.config'),
+            "@{`r`n    'pathSettings.BackupRoot' = '$backup'`r`n    'discoverySettings.Sources.MODEL' = $LocalLiteral`r`n}`r`n", $gateUtf8)
+        $deltaPath = Join-Path $directory 'delta.txt'
+        Invoke-BRAVOGateTool -ConfigDirectory $directory -ToolArguments @('-OutputPath', $deltaPath) | Out-Null
+        $failure = $(if ($LASTEXITCODE -ne 0) { "код $LASTEXITCODE" } else { '' })
+        $text = $(if (Test-Path -LiteralPath $deltaPath) { [IO.File]::ReadAllText($deltaPath, [Text.Encoding]::UTF8) } else { '' })
+        return Get-BRAVODeployLegacyConfigDecision -DeltaText $text -DeltaError $failure -AcceptConfigDefaults:$Accept
+    }
+
+    try {
+        $gateDifferent = Get-BRAVOGateDiscoveryDecision -Name 'different' -PrimaryLiteral "'D:\OLD\MODEL'" -LocalLiteral "'E:\NEW\MODEL'"
+        $gateAccepted = Get-BRAVOGateDiscoveryDecision -Name 'accepted' -PrimaryLiteral "'D:\OLD\MODEL'" -LocalLiteral "'E:\NEW\MODEL'" -Accept
+        foreach ($gateCase in @(@{ Name = 'Different'; Decision = $gateDifferent }, @{ Name = 'DifferentWithAcceptConfigDefaults'; Decision = $gateAccepted })) {
+            $gateMessage = [string]$gateCase.Decision.Message
+            Test-BRAVOCondition (-not $gateCase.Decision.Allowed -and $gateMessage.Contains('discoverySettings.Sources.MODEL') -and
+                $gateMessage.Contains('D:\OLD\MODEL') -and $gateMessage.Contains('E:\NEW\MODEL')) `
+                "ConfigLoader/UpdateGateDiscovery$($gateCase.Name)Stops" "Allowed=$($gateCase.Decision.Allowed) Message=$gateMessage"
+        }
+        $gateAuto = Get-BRAVOGateDiscoveryDecision -Name 'auto' -PrimaryLiteral '$null' -LocalLiteral "'E:\NEW\MODEL'"
+        Test-BRAVOCondition (-not $gateAuto.Allowed -and ([string]$gateAuto.Message).Contains('(auto)')) `
+            'ConfigLoader/UpdateGateDiscoveryAutoVersusExplicitStops' "Allowed=$($gateAuto.Allowed) Message=$($gateAuto.Message)"
+        $gateSame = Get-BRAVOGateDiscoveryDecision -Name 'same' -PrimaryLiteral "'D:\Data\Model\'" -LocalLiteral "'d:\data\model'"
+        Test-BRAVOCondition ($gateSame.Allowed) 'ConfigLoader/UpdateGateDiscoverySamePathPasses' "Message=$($gateSame.Message)"
+
+        $inertDirectory = Join-Path $gateRoot 'inert'
+        [void][IO.Directory]::CreateDirectory($inertDirectory)
+        [IO.File]::WriteAllText((Join-Path $inertDirectory 'BRAVO.local.config'),
+            "@{`r`n    'backupMonitoring.NotificationMode' = 'all'`r`n    'schedulerSettings.Recovery.Enabled' = `$true`r`n" +
+            "    'maintenanceSettings.General.ArchivePrefix' = 'x'`r`n    'consoleSettings.ConsoleLevle' = 'ERROR'`r`n" +
+            "    'bravoSettings.ArchivePrefix' = 'x'`r`n    'discoverySettings.Sources.MODEL' = 'E:\MODEL'`r`n}`r`n", $gateUtf8)
+        $inertReport = (Invoke-BRAVOGateTool -ConfigDirectory $inertDirectory -ToolArguments @('-ValidateLocalConfigOnly')) -join "`n"
+        $inertDecision = Get-BRAVODeployLocalConfigDecision -ReportText $inertReport -ReportError ''
+        $inertMessage = [string]$inertDecision.Message
+        $inertMissing = @(@('backupMonitoring.NotificationMode', 'bravoSettings.NotificationMode',
+                'schedulerSettings.Recovery.Enabled', 'maintenanceSettings.Restore.BootRestoreMode',
+                'maintenanceSettings.General.ArchivePrefix', 'bravoSettings.ArchivePrefix', 'consoleSettings.ConsoleLevle') |
+            Where-Object { -not $inertMessage.Contains($_) })
+        Test-BRAVOCondition ($inertDecision.Allowed -and $inertDecision.Severity -eq 'Warning' -and $inertMissing.Count -eq 0 -and
+            -not $inertMessage.Contains('discoverySettings.Sources.MODEL')) `
+            'ConfigLoader/UpdateGateNamesInertLocalKeys' "Severity=$($inertDecision.Severity) Missing=$($inertMissing -join ',') Message=$inertMessage"
+
+        # Усі ключі прикладу BRAVO.local.config, крім похідних, не позначаються.
+        $exampleDirectory = Join-Path $gateRoot 'example'
+        [void][IO.Directory]::CreateDirectory($exampleDirectory)
+        [IO.File]::WriteAllText((Join-Path $exampleDirectory 'BRAVO.local.config'),
+            "@{`r`n    'bravoSettings.NotificationRouting.SUCCESS' = 'general'`r`n    'pathSettings.LIMSRoot' = ''`r`n}`r`n", $gateUtf8)
+        $exampleReport = (Invoke-BRAVOGateTool -ConfigDirectory $exampleDirectory -ToolArguments @('-ValidateLocalConfigOnly')) -join "`n"
+        $exampleDecision = Get-BRAVODeployLocalConfigDecision -ReportText $exampleReport -ReportError ''
+        Test-BRAVOCondition ($exampleDecision.Allowed -and $exampleDecision.Severity -eq 'Ok') `
+            'ConfigLoader/UpdateGateKnownLocalKeysStayQuiet' "Message=$($exampleDecision.Message)"
+    } finally {
+        Remove-Item -LiteralPath $gateRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/UpdateGateLocalKeys' } }
 # Раннер проб зупиняється в ConfigLoader/Authorization; тут — на випадок,
 # коли ту секцію пропущено або вона впала раніше.
 Stop-BRAVOConfigLoaderProbeWorker

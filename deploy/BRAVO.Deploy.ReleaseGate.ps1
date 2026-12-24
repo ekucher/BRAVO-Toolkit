@@ -647,9 +647,16 @@ function Get-BRAVODeployLocalConfigDecision {
     $found = @{}
     $completed = $false
     $localTaskPath = ''
+    $inert = New-Object System.Collections.Generic.List[string]
     foreach ($line in ([string]$ReportText -split "`r?`n")) {
         if ($line.Trim() -eq 'BRAVO_LOCAL_CONFIG_CHECK=END') { $completed = $true; continue }
         if ($line.StartsWith('BRAVO_LOCAL_CONFIG_TASKPATH=')) { $localTaskPath = $line.Substring(28).Trim(); continue }
+        $inertMatch = [regex]::Match($line.Trim(), '^BRAVO_LOCAL_CONFIG_INERT=([^|]+)\|(.*)$')
+        if ($inertMatch.Success) {
+            $primary = $inertMatch.Groups[2].Value
+            $inert.Add($inertMatch.Groups[1].Value + $(if ($primary) { " (задавайте $primary)" } else { '' }))
+            continue
+        }
         $match = [regex]::Match($line.Trim(), '^([A-Za-z]+)\|(.*)$')
         if (-not $match.Success) { continue }
         $category = $match.Groups[1].Value
@@ -675,17 +682,22 @@ function Get-BRAVODeployLocalConfigDecision {
     }
 
     $allowed = $reasons.Count -eq 0
+    $message = $(if ($allowed) {
+        'BRAVO.local.config: синтаксис, ключі, типи значень і правила захисту нового комплекту дотримано; ' +
+        'повне завантаження конфігурації перевіряється лише після заміни файлів'
+    } else {
+        'новий комплект не прийме BRAVO.local.config: ' + ($reasons -join '; ') +
+        '. Runtime не змінено. Виправте файл і повторіть запуск; -AcceptConfigDefaults цієї перевірки не вимикає.'
+    })
+    if ($inert.Count -gt 0) {
+        $message += $(if ($message.EndsWith('.')) { ' ' } else { '. ' }) +
+            'Ключі BRAVO.local.config, які новий комплект не застосовує: ' + ($inert.ToArray() -join ', ') + '.'
+    }
     return [pscustomobject]@{
         Allowed  = $allowed
-        Severity = $(if ($allowed) { 'Ok' } else { 'Error' })
+        Severity = $(if (-not $allowed) { 'Error' } elseif ($inert.Count -gt 0) { 'Warning' } else { 'Ok' })
         TaskPath = $localTaskPath
-        Message  = $(if ($allowed) { 
-            'BRAVO.local.config: синтаксис, ключі, типи значень і правила захисту нового комплекту дотримано; ' +
-            'повне завантаження конфігурації перевіряється лише після заміни файлів'
-         } else {
-            'новий комплект не прийме BRAVO.local.config: ' + ($reasons -join '; ') +
-            '. Runtime не змінено. Виправте файл і повторіть запуск; -AcceptConfigDefaults цієї перевірки не вимикає.'
-        })
+        Message  = $message
     }
 }
 
@@ -733,12 +745,15 @@ function Get-BRAVODeployLegacyConfigDecision {
     $denied = New-Object System.Collections.Generic.List[string]
     $rejected = New-Object System.Collections.Generic.List[string]
     $computed = New-Object System.Collections.Generic.List[string]
+    $discovery = New-Object System.Collections.Generic.List[string]
     $isReadable = [string]::IsNullOrWhiteSpace($DeltaError) -and
         -not [string]::IsNullOrWhiteSpace($DeltaText) -and
         [regex]::IsMatch($DeltaText, '(?m)^@\{\s*$') -and [regex]::IsMatch($DeltaText, '(?m)^\}\s*$')
 
     if ($isReadable) {
         foreach ($line in ($DeltaText -split "`r?`n")) {
+            $conflict = [regex]::Match($line, "^    # \[РОЗБІЖНІСТЬ DISCOVERY\] '([^']+)': (.*)$")
+            if ($conflict.Success) { [void]$discovery.Add($conflict.Groups[1].Value + ': ' + $conflict.Groups[2].Value.Trim()); continue }
             $manual = [regex]::Match($line, "^    # \[УВАГА: .*\] '([^']+)'")
             if ($manual.Success) { [void]$pending.Add($manual.Groups[1].Value); continue }
             $refused = [regex]::Match($line, "^    # \[НЕ (ПЕРЕНОСИТИ|ПРИЙМАЄТЬСЯ): [^\]]*\] '([^']+)'")
@@ -767,8 +782,10 @@ function Get-BRAVODeployLegacyConfigDecision {
     }
 
     $lost = @($pending.ToArray()) + @($denied.ToArray()) + @($rejected.ToArray()) + @($computed.ToArray())
-    $allowed = $isReadable -and $lost.Count -eq 0
-    $overrideUsed = (-not $allowed) -and [bool]$AcceptConfigDefaults
+    # Розбіжність discoverySettings -AcceptConfigDefaults не обходить: це не
+    # перехід на дефолт, а інший каталог джерел.
+    $allowed = $isReadable -and $lost.Count -eq 0 -and $discovery.Count -eq 0
+    $overrideUsed = (-not $allowed) -and [bool]$AcceptConfigDefaults -and $discovery.Count -eq 0
     if ($allowed) {
         $severity = 'Ok'
         $message = 'налаштування BRAVO.config перенесено в BRAVO.local.config'
@@ -784,6 +801,9 @@ function Get-BRAVODeployLegacyConfigDecision {
         $message = 'BRAVO.config НЕ ПЕРЕНЕСЕНО, цю перевірку пропущено ЗА ЯВНИМ РІШЕННЯМ ОПЕРАТОРА (-AcceptConfigDefaults). ' +
             $(if ($isReadable) { 'На дефолти перейдуть: ' + ($lost -join ', ') + '.' }
               else { 'Порівняти конфігурацію не вдалося, перелік змін невідомий.' })
+    } elseif ($isReadable -and $lost.Count -eq 0) {
+        $severity = 'Error'
+        $message = ''
     } elseif ($isReadable) {
         $severity = 'Error'
         $message = 'налаштування BRAVO.config після оновлення не діятимуть: файл більше не читається. Runtime не змінено.'
@@ -819,6 +839,14 @@ function Get-BRAVODeployLegacyConfigDecision {
             'У BRAVO.config є змінені або власні значення, яких 5.3 звідти не бере: ' + ($unknown.ToArray() -join ', ') +
             '. Переносити їх марно; перевірте, чи не потрібне інше налаштування.'
     }
+    if ($discovery.Count -gt 0) {
+        $message = ($message + ' Значення discoverySettings у BRAVO.config і BRAVO.local.config різні: ' +
+            ($discovery.ToArray() -join '; ') +
+            '. Досі діяло значення BRAVO.config, після оновлення діятиме BRAVO.local.config, тобто архівуватиметься інший каталог. ' +
+            'Runtime не змінено. Щоб лишити поточний каталог, впишіть у BRAVO.local.config значення з BRAVO.config ' +
+            '(якщо там (auto) — приберіть ключ); щоб свідомо перейти на новий, впишіть те саме значення в BRAVO.config. ' +
+            'Повторіть запуск; -AcceptConfigDefaults цієї перевірки не вимикає.').TrimStart()
+    }
 
     return [pscustomobject]@{
         Allowed          = ($allowed -or $overrideUsed)
@@ -829,6 +857,7 @@ function Get-BRAVODeployLegacyConfigDecision {
         DeniedPaths      = $denied.ToArray()
         RejectedPaths    = $rejected.ToArray()
         ComputedPaths    = $computed.ToArray()
+        DiscoveryConflicts = $discovery.ToArray()
         UnknownPaths     = $unknown.ToArray()
         UnknownPathCount = $unknown.Count
         Message          = $message

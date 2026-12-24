@@ -408,15 +408,19 @@ function ConvertTo-BRAVOConfiguratorUITypedValue {
             return [int]::Parse($RawText.Trim(), [System.Globalization.CultureInfo]::InvariantCulture)
         }
         'Number' {
-            return [double]::Parse($RawText.Trim(), [System.Globalization.CultureInfo]::InvariantCulture)
+            # Без роздільників тисяч: інакше "1,5" читалося б як 15.
+            if ($RawText.Contains(',')) {
+                throw "Для десяткового дробу використовуйте крапку, а не кому (отримано: '$($RawText.Trim())')."
+            }
+            return [double]::Parse($RawText.Trim(), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture)
         }
         'StringArray' {
-            if ([string]::IsNullOrWhiteSpace($RawText)) { return @() }
-            return @($RawText -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+            if ([string]::IsNullOrWhiteSpace($RawText)) { return , @() }
+            return , @($RawText -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
         }
         'NumberArray' {
-            if ([string]::IsNullOrWhiteSpace($RawText)) { return @() }
-            return @($RawText -split ',' | ForEach-Object { [double]::Parse($_.Trim(), [System.Globalization.CultureInfo]::InvariantCulture) })
+            if ([string]::IsNullOrWhiteSpace($RawText)) { return , @() }
+            return , @($RawText -split ',' | ForEach-Object { [double]::Parse($_.Trim(), [System.Globalization.CultureInfo]::InvariantCulture) })
         }
         'Path' {
             # P2-B bugfix (manual acceptance: FAIL #11 follow-up): раніше
@@ -859,7 +863,8 @@ function New-BRAVOConfiguratorUISettingRow {
         } elseif ($descriptorType -eq 'Enum') {
             return [string]$valueControl.Text
         } else {
-            return ConvertTo-BRAVOConfiguratorUITypedValue -Type $descriptorType -RawText $valueControl.Text
+            # Кома: виклик scriptblock-а інакше розгорнув би масив з 0/1 елементом.
+            return , (ConvertTo-BRAVOConfiguratorUITypedValue -Type $descriptorType -RawText $valueControl.Text)
         }
     }.GetNewClosure()
 
@@ -1247,7 +1252,7 @@ function Show-BRAVOConfiguratorMainForm {
     # зі свіжим LocalOverrides (рядок природно зникає, коли значення
     # прибрано з диска).
     $schemaCatalog = Get-BRAVOConfiguratorSessionSchemaCatalog -StaticCatalog $staticSchemaCatalog -LocalOverrides $productionBaseline.Overrides
-    $defaultConfig = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $RuntimeRoot -CandidateOverrides @{}
+    $defaultConfig = Get-BRAVOConfiguratorDefaultConfig -RuntimeRoot $RuntimeRoot -LocalOverrides $productionBaseline.Overrides
     $initialModel = Get-BRAVOConfiguratorModel -SchemaCatalog $schemaCatalog -DefaultConfig $defaultConfig -LocalOverrides $productionBaseline.Overrides
     $initialModel = Update-BRAVOConfiguratorEffective -Model $initialModel -RuntimeRoot $RuntimeRoot
     $initialValidation = Invoke-BRAVOConfiguratorValidation -Model $initialModel

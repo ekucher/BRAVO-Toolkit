@@ -268,6 +268,31 @@ Test-BRAVOCondition (
     'ConfiguratorUI ConvertTo-...TypedValue: StringArray-текст парситься коректно (trim, без порожніх елементів)' `
     "Parsed=$($configuratorUITypedArray -join '|')"
 
+$configuratorUIEmptyArray = ConvertTo-BRAVOConfiguratorUITypedValue -Type 'StringArray' -RawText ''
+$configuratorUISingleArray = ConvertTo-BRAVOConfiguratorUITypedValue -Type 'StringArray' -RawText 'F:\'
+$configuratorUIEmptyNumberArray = ConvertTo-BRAVOConfiguratorUITypedValue -Type 'NumberArray' -RawText ''
+$configuratorUISingleNumberArray = ConvertTo-BRAVOConfiguratorUITypedValue -Type 'NumberArray' -RawText '5'
+Test-BRAVOCondition (
+    $configuratorUIEmptyArray -is [array] -and $configuratorUIEmptyArray.Count -eq 0 -and
+    $configuratorUISingleArray -is [array] -and $configuratorUISingleArray.Count -eq 1 -and
+    $configuratorUIEmptyNumberArray -is [array] -and $configuratorUIEmptyNumberArray.Count -eq 0 -and
+    $configuratorUISingleNumberArray -is [array] -and $configuratorUISingleNumberArray.Count -eq 1
+) `
+    'ConfiguratorUI ConvertTo-...TypedValue: порожній і одноелементний масив лишаються масивом' `
+    'StringArray/NumberArray з 0/1 елементом не мають згортатися в $null чи скаляр'
+
+foreach ($configuratorUICommaCase in @('1,5', '1,000')) {
+    $configuratorUICommaValue = $null
+    $configuratorUICommaMessage = ''
+    try { $configuratorUICommaValue = ConvertTo-BRAVOConfiguratorUITypedValue -Type 'Number' -RawText $configuratorUICommaCase }
+    catch { $configuratorUICommaMessage = $_.Exception.Message }
+    Test-BRAVOCondition ($null -eq $configuratorUICommaValue -and $configuratorUICommaMessage.Contains('крапку')) `
+        "ConfiguratorUI Number: кома в '$configuratorUICommaCase' відхиляється з поясненням" `
+        "Value='$configuratorUICommaValue' Message='$configuratorUICommaMessage'"
+}
+Test-BRAVOCondition ((ConvertTo-BRAVOConfiguratorUITypedValue -Type 'Number' -RawText ' 1.5 ') -eq 1.5) `
+    'ConfiguratorUI Number: десяткова крапка приймається' '1.5 мусить читатися як 1.5'
+
 $configuratorUIDisplayArrayText = ConvertTo-BRAVOConfiguratorUIDisplayText -Type 'StringArray' -Value @('D:', 'E:', 'F:')
 Test-BRAVOCondition ($configuratorUIDisplayArrayText -eq 'D:, E:, F:') `
     'ConfiguratorUI ConvertTo-...DisplayText: StringArray форматується через кому' `
