@@ -1436,10 +1436,11 @@ try {
     # delayed-auto. Канонічна реалізація — BRAVO.System
     # (Set-BRAVOBootRestoreServiceStartType); Manual/Disabled не чіпаються.
     $bootRestoreHoldServices = ([string]$maintenanceSettings.Restore.BootRestoreMode -eq 'HoldServices')
-    $bootRestoreServiceNames = @(
-        [string]$maintenanceSettings.Services.BravoName
-        [string]$maintenanceSettings.Services.ExchangeApiName
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $discoveryVariableForLog = Get-Variable -Name bravoDiscoveryResult -Scope Global -ErrorAction SilentlyContinue
+    $bootRestoreServiceNames = @(Get-BRAVOBootRestoreServiceNames `
+        -ServicesSettings $maintenanceSettings.Services `
+        -DiscoveryResult $(if ($null -ne $discoveryVariableForLog) { $discoveryVariableForLog.Value }) `
+        -HoldServices $bootRestoreHoldServices)
     $startTypeResults = Set-BRAVOBootRestoreServiceStartType `
         -ServiceNames $bootRestoreServiceNames `
         -HoldServices $bootRestoreHoldServices `
@@ -1464,7 +1465,6 @@ try {
     # #314 FR-4: тип запуску ВСІХ трьох керованих служб (і BRAVO Web) — у
     # журнал інсталятора: задача BRAVO_SERVICE_RECOVERY відновлює кожну з них,
     # крім Disabled, тож саме цей рядок показує, що буде підніматися.
-    $discoveryVariableForLog = Get-Variable -Name bravoDiscoveryResult -Scope Global -ErrorAction SilentlyContinue
     $managedServiceNamesForLog = @(Get-BRAVOServiceRecoveryManagedServiceNames `
         -ServicesSettings $maintenanceSettings.Services `
         -DiscoveryResult $(if ($null -ne $discoveryVariableForLog) { $discoveryVariableForLog.Value }))

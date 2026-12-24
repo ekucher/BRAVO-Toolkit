@@ -13,6 +13,10 @@
   звіт чи алерт Health містить це попередження (Health завершується кодом 10, якщо немає тяжчого). Код завершення
   Archive й Maintenance не змінюється. Self-test: `ConfigLoader/IgnoredLegacyConfigWarningOnlyWithoutLocalConfig`,
   `Health/IgnoredLegacyConfigIsReported`.
+- **Fix: Scheduler: на сервері робочого часу (`HoldServices`) BRAVO Web теж стартує із затримкою.** Вона залежить від
+  BRAVO, тому Windows піднімала BRAVO одразу після старту, раніше за `BRAVO_RESTORE_RECOVERY`, і користувачі могли
+  зайти в програму до реставрації. `Disabled` і `Manual` не змінюються; на серверах 24/7 тип запуску BRAVO Web не
+  чіпається. Після оновлення виконайте `BRAVO_TASKS_INSTALL.ps1`. Self-test: `BootRestore/HoldServicesIncludesBravoWeb`.
 - **Fix: операція BRAVO, запущена під час старту служби BRAVO, більше не завершується помилкою конфігурації.** Поки
   служба запускається, Windows повертає її коротке ім'я замість повної назви, і корінь LIMS не визначався. Через це
   `BRAVO_RESTORE_RECOVERY` після старту сервера міг не виконати пропущену реставрацію й не лишити журналу. Назва тепер

@@ -1427,8 +1427,10 @@ discovery baseline або в останньому COMPLETE manifest, а тепе
 
 **`"HoldServices"` — сервер робочого часу** (вимикається ввечері й
 нічного вікна ніколи не бачить). Інсталятор Планувальника:
-1. переводить служби BRAVO/exchangAPI на **Automatic (Delayed
-   Start)** (канонічна функція `Set-BRAVOBootRestoreServiceStartType`,
+1. переводить служби BRAVO, exchangAPI і BRAVO Web на **Automatic
+   (Delayed Start)** (BRAVO Web залежить від BRAVO, і без затримки Windows
+   підняла б обидві до реставрації; при поверненні на `"None"` її тип запуску
+   не змінюється; канонічна функція `Set-BRAVOBootRestoreServiceStartType`,
    модуль BRAVO.System; Manual/Disabled не чіпаються);
 2. реєструє `BRAVO_RESTORE_RECOVERY` з одним boot-тригером
    (затримка 0, без repetition).
