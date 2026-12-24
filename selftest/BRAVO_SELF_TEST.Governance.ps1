@@ -7330,6 +7330,17 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         $orchFn = $orchAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-BRAVODeployUpdaterRollback' }, $true)
         . ([scriptblock]::Create($orchFn.Extent.Text))
         function Write-Note { param([string]$T) }
+        # Паузу завдань перевіряє блок Deploy/Quiesce* нижче.
+        $script:OrchRunning = @()
+        $script:OrchNewer = $null
+        function Suspend-BRAVODeployUpdaterTask { param([switch]$AfterSetup)
+            if ($AfterSetup) { [IO.File]::AppendAllText($env:BRAVO_RB_LOG, ('suspend-after-setup' + [Environment]::NewLine)) } }
+        function Wait-BRAVODeployUpdaterTask { $script:OrchRunning }
+        $script:OrchRemoveFailed = @()
+        function Remove-BRAVODeployUpdaterNewTask { $script:OrchRemoveFailed }
+        function Get-BRAVODeployUpdaterNewerVersion { param([string]$Version) $script:OrchNewer }
+        # Скрипти комплекту справді запускаються дочірнім powershell.exe.
+        . (Join-Path (Join-Path $root 'deploy') 'BRAVO.Deploy.Version.ps1')
         $orchLog = Join-Path $sb3 'calls.log'
         $orchCtl = Join-Path $sb3 'codes.json'
         # Шляхи передаються у фейкові скрипти через змінні середовища, а не
@@ -7379,15 +7390,16 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         Test-BRAVOCondition `
             -Condition (
                 @($okRun.Problems).Count -eq 0 -and $okRun.A -eq 'A-old' -and $null -eq $okRun.C -and
-                @($okRun.Calls).Count -eq 3 -and $okRun.Calls[0] -like 'guard:*' -and
-                $okRun.Calls[1] -eq 'setup:Scheduler:5.2.0' -and $okRun.Calls[2] -eq 'setup:ValidateOnly:5.2.0'
+                @($okRun.Calls).Count -eq 4 -and $okRun.Calls[0] -like 'guard:*' -and
+                $okRun.Calls[1] -eq 'setup:Scheduler:5.2.0' -and $okRun.Calls[2] -eq 'suspend-after-setup' -and
+                $okRun.Calls[3] -eq 'setup:ValidateOnly:5.2.0'
             ) `
             -Name "Rollback/UpdaterOrchestrationReRegistersSchedulerFromRestoredKit" `
             -Failure "успішний відкат: без проблем, A старий, C видалено, guard -> Scheduler -> ValidateOnly зі старого комплекту (5.2.0); Problems=$(@($okRun.Problems) -join ' | ') Calls=$(@($okRun.Calls) -join ' | ')"
 
         $warnRun = & $orchRun 0 10 10 ''
         Test-BRAVOCondition `
-            -Condition (@($warnRun.Problems).Count -eq 0 -and @($warnRun.Calls).Count -eq 3) `
+            -Condition (@($warnRun.Problems).Count -eq 0 -and @($warnRun.Calls).Count -eq 4) `
             -Name "Rollback/UpdaterOrchestrationAcceptsSetupWarningExit10" `
             -Failure "BRAVO_SETUP exit 10 (PASS WITH WARNING) після відкату не є збоєм відкату; Problems=$(@($warnRun.Problems) -join ' | ')"
 
@@ -7405,6 +7417,46 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Name "Rollback/UpdaterOrchestrationReportsEveryFailedStep" `
             -Failure "кожен збій після відновлення (guard, Scheduler, ValidateOnly, VERSION.json) мусить ставати проблемою відкату (=> exit 2); guard=$(@($guardRun.Problems) -join ' | ') sched=$(@($schedRun.Problems) -join ' | ') valid=$(@($validRun.Problems) -join ' | ') ver=$(@($verRun.Problems) -join ' | ')"
 
+        $restoredFlags = @(
+            foreach ($case in @(@(0, 1, 0), @(0, 0, 1), @(33, 0, 0), @(0, 0, 0))) {
+                [void](& $orchRun $case[0] $case[1] $case[2] '')
+                [int]$script:RollbackKitRestored
+            }) -join ''
+        Test-BRAVOCondition `
+            -Condition ($restoredFlags -eq '1100' -and
+                $updaterText.Contains("if (`$script:RollbackKitRestored -and -not `$script:NewTaskRemovalFailed) { return 'Untouched' }") -and
+                [regex]::Matches($updaterText, 'ФАЙЛИ ВІДНОВЛЕНО').Count -eq 2) `
+            -Name "Rollback/RestoredFilesWithFailedSetupCheckAreNotReportedAsUnknown" `
+            -Failure "файли == попередній комплект і не пройшов лише BRAVO_SETUP: повідомлення каже «файли відновлено», а не «невизначений стан»; збій guard - ні (flags=$restoredFlags)"
+
+        $script:OrchRemoveFailed = @('не прибрано нове завдання X')
+        $removeRun = & $orchRun 0 0 0 ''
+        $removeFlags = '' + [int]$script:RollbackKitRestored + [int]$script:NewTaskRemovalFailed
+        $script:OrchRemoveFailed = @()
+        Test-BRAVOCondition `
+            -Condition (@($removeRun.Problems | Where-Object { $_ -like '*завдання X' }).Count -eq 1 -and $removeFlags -eq '11' -and
+                $updaterText.Contains("if (`$script:RollbackKitRestored -and -not `$script:NewTaskRemovalFailed) { return 'Untouched' }")) `
+            -Name "Rollback/FailedNewTaskRemovalKeepsMarker" `
+            -Failure "неприбране нове завдання - проблема відкату з позначкою, але не «невизначений стан» (flags=$removeFlags)"
+
+        $script:OrchRunning = @('BRAVO_ARCHIV')
+        $busyRun = & $orchRun 0 0 0 ''
+        $script:OrchRunning = @()
+        $script:OrchNewer = '5.3.0'
+        $script:VersionBlocked = $false
+        $newerRun = & $orchRun 0 0 0 ''
+        $newerFlag = $script:VersionBlocked
+        $script:OrchNewer = $null
+        Test-BRAVOCondition `
+            -Condition (@($busyRun.Problems | Where-Object { $_ -like '*BRAVO_ARCHIV*' }).Count -eq 1 -and $busyRun.A -eq 'A-old') `
+            -Name "Rollback/RunningTaskIsReportedAsRollbackProblem" `
+            -Failure "завдання, що не завершилося перед відкатом файлів, мусить бути в проблемах відкату; Problems=$(@($busyRun.Problems) -join ' | ')"
+        Test-BRAVOCondition `
+            -Condition ($newerFlag -and @($newerRun.Calls).Count -eq 0 -and $newerRun.A -eq 'A-old' -and
+                @($newerRun.Problems | Where-Object { $_ -like '*5.3.0*' }).Count -eq 1) `
+            -Name "Rollback/NewerRecordedVersionStopsRollbackBeforeGuard" `
+            -Failure "записана вища версія: файли відновлено, guard і BRAVO_SETUP старого комплекту не запускаються, відкат не вдався; Calls=$(@($newerRun.Calls) -join ' | ')"
+
         # --- #330: гейт після розгортання приймає exit 10 BRAVO_SETUP ---
         # Блок гейта (if ($gateFailures.Count -eq 0) { Scheduler; ValidateOnly })
         # витягується з Update-BRAVOServer.ps1 і виконується реально з фейковим
@@ -7414,7 +7466,7 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             $n -is [System.Management.Automation.Language.IfStatementAst] -and
             $n.Clauses.Count -ge 1 -and
             $n.Clauses[0].Item1.Extent.Text -eq '$gateFailures.Count -eq 0' -and
-            $n.Extent.Text.Contains('BRAVO_SETUP.ps1 -Action Scheduler')
+            $n.Extent.Text.Contains("'-Action', 'Scheduler'")
         }, $true)
         $gateVerdicts = @(
             foreach ($code in @(0, 10, 1, 2, 11)) { Get-BRAVODeploySetupExitVerdict -ExitCode $code }
@@ -7426,6 +7478,8 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             Write-RbFile $sb3 'codes.json' ((@{ Guard = 0; Scheduler = $Scheduler; ValidateOnly = $Validate } | ConvertTo-Json))
             Write-RbFile $sb3 'VERSION.json' '{"packageVersion":"5.3.0"}'
             Write-RbFile $sb3 'BRAVO_SETUP.ps1' $orchSetup
+            Write-RbFile $sb3 'BRAVO_RUNTIME_GUARD.ps1' $orchGuard
+            $RuntimeRoot = $sb3
             $gateFailures = New-Object System.Collections.Generic.List[string]
             $script:GateWarnings = 0
             function Write-Ok { param([string]$T) }
@@ -7524,7 +7578,7 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         -Failure "відкат Update-BRAVOServer.ps1 мусить викликати Invoke-BRAVODeployExactRestore і верифікацію manifest, а не robocopy backup поверх runtime (#289)"
     Test-BRAVOCondition `
         -Condition (
-            $fnText.Contains('-Action Scheduler') -and $fnText.Contains('-ValidateOnly') -and
+            $fnText.Contains("'-Action', 'Scheduler'") -and $fnText.Contains("'-ValidateOnly'") -and
             $gateText.Contains('ВІДКАТ НЕ ВДАВСЯ') -and $gateText.Contains('exit 2')
         ) `
         -Name "Rollback/UpdaterReRegistersSchedulerAndFailsLoudly" `
@@ -7547,6 +7601,551 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         ) `
         -Name "Rollback/UpdaterRollsBackOnFailureAfterDeployStarted" `
         -Failure "виняток/збій robocopy після backup і до проходження гейтів мусить запускати той самий точний відкат (прапорець DeployStarted між backup і розгортанням, відкат у catch, exit 2 при невдачі) — інакше лишається напіврозгорнутий комплект із exit 33 (#289)"
+}
+
+# =====================================================================
+# Update-BRAVOServer.ps1: цільова версія і пауза завдань на час заміни
+# =====================================================================
+# Планувальник тут фейковий: функції нижче затіняють cmdlet-и ScheduledTasks,
+# а lock, позначка й комплекти лежать у тимчасовому каталозі.
+& {
+    $qDeploy = Join-Path $root 'deploy'
+    $qUpdater = [IO.File]::ReadAllText((Join-Path $qDeploy 'Update-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
+    . (Join-Path $qDeploy 'BRAVO.Deploy.Rollback.ps1')
+    . (Join-Path $qDeploy 'BRAVO.Deploy.Version.ps1')
+    . (Join-Path $qDeploy 'BRAVO.Deploy.Quiesce.ps1')
+
+    $qBox = Join-Path ([IO.Path]::GetTempPath()) ('bravo_quiesce_' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($qBox)
+    try {
+        # --- цільова версія ---------------------------------------------------
+        $tagGateAt = $qUpdater.IndexOf('if ([string]::IsNullOrWhiteSpace($Tag)) {')
+        Test-BRAVOCondition `
+            -Condition ($qUpdater.Contains("[string]`$Tag = '',") -and $tagGateAt -ge 0 -and
+                $tagGateAt -lt $qUpdater.IndexOf('Start-Process') -and
+                $qUpdater.IndexOf('if (-not $versionOrder.Allowed)') -lt $qUpdater.IndexOf('New-BRAVODeployQuiesce')) `
+            -Name 'Deploy/UpdaterRequiresTagAndOrderBeforeAnyChange' `
+            -Failure 'Update-BRAVOServer.ps1 не має типового -Tag, зупиняється без нього до UAC, а порядок версій перевіряє до паузи завдань і backup'
+
+        $qState = Join-Path $qBox 'BRAVO_VERSION_STATE.json'
+        $qGuard = Join-Path $root 'BRAVO_RUNTIME_GUARD.ps1'
+        $qOrder = {
+            param([string]$From, [string]$To, [string]$Allow = '', [string]$Guard = $qGuard)
+            Get-BRAVODeployVersionOrderDecision -GuardPaths @($Guard) -InstalledVersion $From -TargetVersion $To `
+                -RuntimeRoot $qBox -StatePath $qState -AllowDowngrade $Allow
+        }
+        $qWrong = @(
+            foreach ($case in @(
+                    @('5.2.7', '5.3.0', $true), @('5.3.0', '5.3.0', $true), @('5.3.0-dev.3', '5.3.0-rc.1', $true),
+                    @('5.3.0-rc.2', '5.3.0-rc.10', $true), @('5.3.0-rc.1', '5.3.0', $true),
+                    @('5.3.0', '5.2.7', $false), @('5.3.0', '5.3.0-rc.1', $false), @('5.3.0-rc.10', '5.3.0-rc.2', $false),
+                    @('5.3.0-rc.1', '5.3.0-dev.9', $false), @('5.2.7', 'latest', $false), @('', '5.3.0', $false))) {
+                if ((& $qOrder $case[0] $case[1]).Allowed -ne $case[2]) { $case[0] + '->' + $case[1] }
+            })
+        Test-BRAVOCondition -Condition ($qWrong.Count -eq 0) -Name 'Deploy/TargetVersionOrderHonoursPrerelease' `
+            -Failure ('нижча цільова версія (з урахуванням -dev.N/-rc.N) мусить зупиняти, решта - проходити; розбіжності: ' + ($qWrong -join ', '))
+
+        $qOverride = & $qOrder '5.3.0' '5.2.7' '1'
+        [IO.File]::WriteAllText($qState, '{"highestVersion":"5.3.0","highestVersionFull":"5.3.0"}')
+        $qRecorded = & $qOrder '5.2.7' '5.3.0-rc.1'
+        Remove-Item -LiteralPath $qState -Force
+        $qNoGuard = & $qOrder '5.2.7' '5.3.0' '' (Join-Path $qBox 'absent.ps1')
+        Test-BRAVOCondition `
+            -Condition ($qOverride.Allowed -and $qOverride.Severity -eq 'Warning' -and
+                -not $qRecorded.Allowed -and $qRecorded.Message.Contains('5.3.0') -and -not $qNoGuard.Allowed) `
+            -Name 'Deploy/TargetVersionFollowsDowngradeContract' `
+            -Failure "BRAVO_ALLOW_DOWNGRADE=1 дозволяє відкат із попередженням; ціль нижча за записану на сервері й відсутній guard зупиняють (override=$($qOverride.Message); recorded=$($qRecorded.Message); noguard=$($qNoGuard.Message))"
+
+        # 5.2.4: guard без порівняння -dev.N/-rc.N, стан лише з highestVersion
+        $qOldGuard = Join-Path $qBox 'old-guard.ps1'
+        [IO.File]::WriteAllText($qOldGuard, 'function Test-BRAVOVersionDowngrade { }')
+        [IO.File]::WriteAllText($qState, '{"highestVersion":"5.2.4"}')
+        $qFrom524 = Get-BRAVODeployVersionOrderDecision -GuardPaths @($qGuard, $qOldGuard) -InstalledVersion '5.2.4' `
+            -TargetVersion '5.3.0-rc.1' -RuntimeRoot $qBox -StatePath $qState
+        $qOnlyOld = & $qOrder '5.2.4' '5.3.0' '' $qOldGuard
+        $qNewerOf = {
+            param([string]$Version, [string]$Machine = '')
+            Get-BRAVODeployNewerRecordedVersion -GuardPaths @($qOldGuard, $qGuard) -Version $Version -RuntimeRoot $qBox `
+                -StatePath $qState -MachineAllowDowngrade $Machine
+        }
+        $qSame = & $qNewerOf '5.2.4'
+        [IO.File]::WriteAllText($qState, '{"highestVersion":"5.3.0","highestVersionFull":"5.3.0"}')
+        $qHigher = & $qNewerOf '5.2.5'
+        $qAllowed = & $qNewerOf '5.2.5' '1'
+        Remove-Item -LiteralPath $qState -Force
+        Test-BRAVOCondition `
+            -Condition ($qFrom524.Allowed -and -not $qOnlyOld.Allowed -and $null -eq $qSame -and $qHigher -eq '5.3.0' -and $null -eq $qAllowed) `
+            -Name 'Deploy/OlderInstalledKitUsesNewGuardForVersions' `
+            -Failure "з 5.2.4/5.2.5 порівняння бере новий guard, а записана вища версія виявляється (from524=$($qFrom524.Message); higher=$qHigher)"
+
+        # --- перевірка встановленого комплекту до оновлення -------------------
+        $qKit = Join-Path $qBox 'installed'
+        [void][IO.Directory]::CreateDirectory($qKit)
+        $qSetup = {
+            param([int]$Code, [string]$Newer = '', [switch]$Force)
+            [IO.File]::WriteAllText((Join-Path $qKit 'BRAVO_SETUP.ps1'),
+                "param([switch]`$ValidateOnly, [switch]`$NoPause)`r`nif (-not `$ValidateOnly -or -not `$NoPause) { exit 99 }`r`nexit $Code`r`n")
+            Get-BRAVODeployInstalledKitDecision -RuntimeRoot $qKit -NewerRecordedVersion $Newer -Force:$Force
+        }
+        $qPass = & $qSetup 0
+        $qWarn = & $qSetup 10
+        $qFail = & $qSetup 1
+        $qForced = & $qSetup 1 -Force
+        $qSkipped = & $qSetup 1 '5.3.0'
+        $qCheckAt = $qUpdater.IndexOf('$installedCheck = Get-BRAVODeployInstalledKitDecision')
+        Test-BRAVOCondition `
+            -Condition ($qPass.Allowed -and $qPass.Severity -eq 'Ok' -and $qWarn.Allowed -and $qWarn.Severity -eq 'Warning' -and
+                -not $qFail.Allowed -and $qFail.Message.Contains('код 1') -and
+                $qForced.Allowed -and $qForced.Severity -eq 'Warning' -and $qSkipped.Allowed -and
+                $qCheckAt -gt 0 -and $qCheckAt -lt $qUpdater.IndexOf("Write-Step ('3. Артефакт") -and
+                $qCheckAt -lt $qUpdater.IndexOf('New-BRAVODeployQuiesce')) `
+            -Name 'Deploy/InstalledKitMustValidateBeforeUpdate' `
+            -Failure "BRAVO_SETUP -ValidateOnly встановленого комплекту: FAIL зупиняє до завантаження й паузи завдань, 0/10 і -Force проходять, за записаної вищої версії не перевіряється (fail=$($qFail.Message))"
+
+        # --- пауза завдань ----------------------------------------------------
+        $script:QTasks = [ordered]@{}
+        $script:QEnableFails = ''
+        $script:QDisableFails = ''
+        function Get-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath)
+            foreach ($name in @($script:QTasks.Keys)) { $script:QTasks[$name] }
+        }
+        function Disable-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath, [string]$TaskName)
+            if ($TaskName -eq $script:QDisableFails) { throw 'відмовлено в доступі' }
+            $script:QTasks[$TaskName].Settings.Enabled = $false
+        }
+        $script:QUnregisterFails = ''
+        function Unregister-ScheduledTask {
+            [CmdletBinding(SupportsShouldProcess = $true)] param([string]$TaskPath, [string]$TaskName)
+            if ($TaskName -eq $script:QUnregisterFails) { throw 'відмовлено в доступі' }
+            $script:QTasks.Remove($TaskName)
+        }
+        function Enable-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath, [string]$TaskName)
+            if ($TaskName -eq $script:QEnableFails) { throw 'відмовлено в доступі' }
+            $script:QTasks[$TaskName].Settings.Enabled = $true
+        }
+        $qReset = {
+            $script:QTasks = [ordered]@{}
+            $script:QEnableFails = ''
+            foreach ($pair in @(@('A', $true), @('B', $false), @('C', $true))) {
+                $script:QTasks[$pair[0]] = [pscustomobject]@{ TaskName = $pair[0]; State = 'Ready'
+                    Settings = [pscustomobject]@{ Enabled = $pair[1] } }
+            }
+        }
+        $qFlags = { (@($script:QTasks.Values | ForEach-Object { [int]$_.Settings.Enabled }) -join '') }
+        $qMarker = Join-Path $qBox 'pending.json'
+        $qLock = Join-Path $qBox 'BRAVO_OPERATION.lock'
+        $qRuntime = Join-Path $qBox 'runtime'
+        $qBackup = Join-Path $qBox 'backup'
+        $qStart = {
+            New-BRAVODeployQuiesce -TaskPath 'BRAVO-SELFTEST' -LockPath $qLock -MarkerPath $qMarker `
+                -RuntimeRoot $qRuntime -BackupRoot $qBackup -FromVersion '5.2.7' -ToVersion '5.3.0'
+        }
+
+        # успіх: BRAVO_SETUP вмикає A і B, а C вимкнено конфігурацією; D - власне
+        & $qReset
+        $script:QTasks['D'] = [pscustomobject]@{ TaskName = 'D'; State = 'Ready'; Settings = [pscustomobject]@{ Enabled = $true } }
+        $q = New-BRAVODeployQuiesce -TaskPath 'BRAVO-SELFTEST' -LockPath $qLock -MarkerPath $qMarker `
+            -RuntimeRoot $qRuntime -BackupRoot $qBackup -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames @('A', 'B', 'C')
+        $qNotDisabled = @(Suspend-BRAVODeployKitTask -State $q)
+        $qDuring = & $qFlags
+        $qBusy = Test-BRAVODeployOperationLockBusy -Path $qLock
+        $qSecond = $false
+        try { [void](& $qStart) } catch { $qSecond = $true }
+        $qMarkerText = [IO.File]::ReadAllText($qMarker)
+        $script:QTasks['A'].Settings.Enabled = $true
+        $script:QTasks['B'].Settings.Enabled = $true
+        $qNotDisabled += @(Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+        $qBetween = & $qFlags
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Consistent
+        Test-BRAVOCondition `
+            -Condition ($qNotDisabled.Count -eq 0 -and $qDuring -eq '0000' -and $qBetween -eq '0000' -and
+                -not $qDone.HasFailure -and (& $qFlags) -eq '1001' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/QuiesceKeepsTasksDisabledUntilBothGates' `
+            -Failure "між BRAVO_SETUP і -ValidateOnly усі вимкнені; далі - увімкнене ним і власні, без вимкнених конфігурацією чи оператором (between=$qBetween after=$(& $qFlags))"
+        Test-BRAVOCondition `
+            -Condition ($qBusy -and $qSecond -and $qMarkerText.Contains('enabledTasks') -and
+                -not (Test-BRAVODeployOperationLockBusy -Path $qLock)) `
+            -Name 'Deploy/QuiesceHoldsOperationLockUntilCompletion' `
+            -Failure 'пауза мусить тримати BRAVO_OPERATION.lock (другий прогін і операції не стартують) і відпускати його по завершенні'
+
+        # завдання, якого після BRAVO_SETUP немає, - не збій
+        & $qReset
+        $q = New-BRAVODeployQuiesce -TaskPath 'BRAVO-SELFTEST' -LockPath $qLock -MarkerPath $qMarker `
+            -RuntimeRoot $qRuntime -BackupRoot $qBackup -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames @('A', 'B')
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $script:QTasks.Remove('C')
+        $script:QTasks['A'].Settings.Enabled = $true
+        [void](Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Consistent
+        Test-BRAVOCondition `
+            -Condition (-not $qDone.HasFailure -and (& $qFlags) -eq '10') `
+            -Name 'Deploy/QuiesceMissingTaskAfterSetupIsNotFailure' `
+            -Failure "прибране після BRAVO_SETUP завдання не є збоєм повернення (after=$(& $qFlags))"
+
+        # комплект старіший за записану версію: завдання лишаються вимкненими
+        & $qReset
+        $q = & $qStart
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState VersionBlocked
+        $qBlockText = @($qDone.Messages | ForEach-Object { $_.Message }) -join ' '
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and $qBlockText.Contains('"Відкат"') -and $qBlockText.Contains('35') -and
+                -not $qNext.CanContinue -and (& $qFlags) -eq '000' -and (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/QuiesceVersionBlockedKeepsTasksDisabled' `
+            -Failure "записана вища версія: завдання вимкнені, позначка лишається, інструкція посилається на розділ «Відкат» (flags=$(& $qFlags); $qBlockText)"
+        Remove-Item -LiteralPath $qMarker -Force
+
+        # зупинка до заміни; запущене завдання виявляється
+        & $qReset
+        $q = & $qStart
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $script:QTasks['A'].State = 'Running'
+        $qRunning = @(Wait-BRAVODeployKitTaskIdle -State $q -TimeoutSeconds 0)
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+        Test-BRAVOCondition `
+            -Condition (($qRunning -join ',') -eq 'A' -and -not $qDone.HasFailure -and (& $qFlags) -eq '101' -and
+                -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/QuiesceStopBeforeReplaceRestoresTasks' `
+            -Failure "запущене завдання мусить виявлятися, а зупинка до заміни - повертати увімкнені (running=$($qRunning -join ',') after=$(& $qFlags))"
+
+        # збій повернення видимий і лишає позначку для наступного запуску
+        & $qReset
+        $q = & $qStart
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $script:QEnableFails = 'C'
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+        $qFailText = @($qDone.Messages | Where-Object { $_.Severity -eq 'Error' } | ForEach-Object { $_.Message }) -join ' '
+        $qStageKept = [IO.File]::ReadAllText($qMarker) -match '"stage":\s*"TasksPending"'
+        $script:QEnableFails = ''
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and $qFailText.Contains("-TaskName 'C'") -and $qStageKept -and
+                $qNext.CanContinue -and (& $qFlags) -eq '101' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/QuiesceRestoreFailureIsReportedAndRetried' `
+            -Failure "неповернуте завдання мусить бути названо, а наступний запуск - повернути його ($qFailText)"
+
+        # переривання посеред заміни
+        foreach ($dir in @($qRuntime, $qBackup)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'A.ps1'), 'old')
+            [IO.File]::WriteAllText((Join-Path $dir 'RUNTIME_MANIFEST.json'),
+                (@{ files = @{ 'A.ps1' = (Get-BRAVODeployFileSha256 -Path (Join-Path $dir 'A.ps1')) } } | ConvertTo-Json))
+        }
+        [IO.File]::WriteAllText((Join-Path $qRuntime 'A.ps1'), 'new-half')
+        & $qReset
+        $q = & $qStart
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+        $script:QTasks['A'].Settings.Enabled = $true
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Replacing
+        $qPreflight = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -ReadOnly
+        $qOtherRoot = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qBox
+        $qMixed = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        $qMixedFlags = & $qFlags
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and -not $qPreflight.CanContinue -and -not $qOtherRoot.CanContinue -and
+                -not $qMixed.CanContinue -and $qMixedFlags -eq '000' -and (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/InterruptedReplaceKeepsTasksDisabled' `
+            -Failure "перервана заміна: завдання вимкнені, позначка лишається, наступний запуск зупиняється (flags=$qMixedFlags)"
+
+        [IO.File]::WriteAllText((Join-Path $qRuntime 'A.ps1'), 'old')
+        $script:QTasks['A'].Settings.Enabled = $true
+        $qNewer = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -NewerVersionCheck { '5.3.0' }
+        Test-BRAVOCondition `
+            -Condition (-not $qNewer.CanContinue -and (& $qFlags) -eq '000') `
+            -Name 'Deploy/InterruptedUpdateWithNewerStateKeepsTasksDisabled' `
+            -Failure "цілий старий комплект, але записано вищу версію: завдання не вмикаються (flags=$(& $qFlags))"
+        $qOld = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        [IO.File]::WriteAllText($qMarker, '{ broken')
+        $qCorrupt = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qOld.CanContinue -and (& $qFlags) -eq '101' -and -not $qCorrupt.CanContinue) `
+            -Name 'Deploy/InterruptedUpdateResumesOnlyIntactKit' `
+            -Failure "цілий комплект із backup повертає завдання й дозволяє продовжити; пошкоджена позначка зупиняє (flags=$(& $qFlags))"
+
+        # --- нові завдання після відкату --------------------------------------
+        # A увімкнене, B вимкнене оператором, нових (CATCH, VERIFY, RECOVER) ще немає.
+        $qNewNames = @('CATCH', 'VERIFY', 'RECOVER')
+        $qManaged = @('A', 'B') + $qNewNames
+        $qTwo = {
+            $script:QTasks = [ordered]@{}
+            foreach ($pair in @(@('A', $true), @('B', $false))) {
+                $script:QTasks[$pair[0]] = [pscustomobject]@{ TaskName = $pair[0]; State = 'Ready'
+                    Settings = [pscustomobject]@{ Enabled = $pair[1] } }
+            }
+        }
+        $qBegin = {
+            New-BRAVODeployQuiesce -TaskPath 'BRAVO-SELFTEST' -LockPath $qLock -MarkerPath $qMarker -RuntimeRoot $qRuntime `
+                -BackupRoot $qBackup -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames $qManaged
+        }
+        $qSetupNew = {
+            foreach ($name in $qNewNames + @('FOREIGN')) {
+                $script:QTasks[$name] = [pscustomobject]@{ TaskName = $name; State = 'Ready'
+                    Settings = [pscustomobject]@{ Enabled = $true } }
+            }
+            $script:QTasks['A'].Settings.Enabled = $true
+            $script:QTasks['B'].Settings.Enabled = $true
+        }
+        $qNames = { (@($script:QTasks.Keys) -join ',') }
+        $qOn = { (@($script:QTasks.Values | Where-Object { $_.Settings.Enabled } | ForEach-Object { $_.TaskName }) -join ',') }
+
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        [void](Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+        $qRemoval = Remove-BRAVODeployNewKitTask -TaskPath $q.TaskPath -NamesBefore $q.NamesBefore -ManagedNames $q.ManagedNames
+        [void](Complete-BRAVODeployQuiesce -State $q -KitState Untouched)
+        $qAfterRollback = & $qNames
+        $qAfterRollbackOn = & $qOn
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $script:QTasks.Remove('FOREIGN')
+        & $qSetupNew
+        [void](Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+        [void](Complete-BRAVODeployQuiesce -State $q -KitState Consistent)
+        Test-BRAVOCondition `
+            -Condition (($qRemoval.Removed -join ',') -eq 'CATCH,VERIFY,RECOVER' -and $qRemoval.Failed.Count -eq 0 -and
+                $qAfterRollback -eq 'A,B,FOREIGN' -and $qAfterRollbackOn -eq 'A' -and
+                (& $qOn) -eq 'A,CATCH,VERIFY,RECOVER') `
+            -Name 'Deploy/RollbackRemovesNewTasksSoNextUpdateEnablesThem' `
+            -Failure "відкат прибирає лише нові завдання комплекту (не чужі); наступне успішне оновлення вмикає їх, а вимкнене оператором лишає вимкненим (rollback=$qAfterRollback/$qAfterRollbackOn final=$(& $qOn))"
+
+        $script:QUnregisterFails = 'VERIFY'
+        $qRemoval = Remove-BRAVODeployNewKitTask -TaskPath '\BRAVO-SELFTEST\' -NamesBefore @('A', 'B') -ManagedNames $qManaged
+        $script:QUnregisterFails = ''
+        Test-BRAVOCondition `
+            -Condition ($qRemoval.Failed.Count -eq 1 -and
+                $qRemoval.Failed[0].Contains("Unregister-ScheduledTask -TaskPath '\BRAVO-SELFTEST\' -TaskName 'VERIFY' -Confirm:`$false")) `
+            -Name 'Deploy/FailedNewTaskRemovalNamesExactCommand' `
+            -Failure "неприбране завдання мусить називатися з точною командою ($($qRemoval.Failed -join '; '))"
+
+        # переривання між реєстрацією й відкатом: знімок лежить у позначці
+        [IO.File]::WriteAllText((Join-Path $qRuntime 'A.ps1'), 'old')
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        [void](Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+        Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+        $q.LockStream.Dispose()
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        $qResumed = & $qNames
+        & $qTwo
+        $q = & $qBegin
+        $q.LockStream.Dispose()
+        & $qSetupNew
+        $qOldMarker = [IO.File]::ReadAllText($qMarker) | ConvertFrom-Json
+        $qOldMarker.PSObject.Properties.Remove('namesBefore')
+        $qOldMarker.PSObject.Properties.Remove('managedNames')
+        $qOldMarker.stage = 'Replacing'
+        [IO.File]::WriteAllText($qMarker, ($qOldMarker | ConvertTo-Json))
+        $qLegacy = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qNext.CanContinue -and $qResumed -eq 'A,B,FOREIGN' -and
+                $qLegacy.CanContinue -and (& $qNames) -eq 'A,B,CATCH,VERIFY,RECOVER,FOREIGN') `
+            -Name 'Deploy/InterruptedUpdateRemovesNewTasksFromSnapshot' `
+            -Failure "після переривання нові завдання прибираються за знімком із позначки; позначка без знімка нічого не прибирає (resumed=$qResumed legacy=$(& $qNames))"
+
+        # переривання ДО повторного вимкнення: BRAVO_SETUP уже ввімкнув і B
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+        $q.LockStream.Dispose()
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qNext.CanContinue -and (& $qOn) -eq 'A,FOREIGN' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/InterruptedUpdateKeepsOperatorDisabledTask' `
+            -Failure "після переривання завдання, вимкнене оператором, лишається вимкненим, хоч BRAVO_SETUP його ввімкнув (on=$(& $qOn))"
+
+        # збій повторного вимкнення: позначка мусить пам'ятати, що B вимкнув оператор
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        $script:QDisableFails = 'B'
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+        $script:QDisableFails = ''
+        $qKeptMarker = Test-Path -LiteralPath $qMarker
+        $qLeftOn = & $qOn
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and $qKeptMarker -and $qLeftOn -match '(^|,)B(,|$)' -and $qNext.CanContinue -and
+                (& $qOn) -notmatch '(^|,)B(,|$)' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/FailedDisableKeepsMarkerForRetry' `
+            -Failure "не вимкнене знову завдання лишає позначку, і наступний запуск його вимикає (marker=$qKeptMarker before=$qLeftOn after=$(& $qOn))"
+
+        # після повернення файлів завдання реєструються з повернутого комплекту
+        $qInterrupt = {
+            & $qTwo
+            $q = & $qBegin
+            [void](Suspend-BRAVODeployKitTask -State $q)
+            & $qSetupNew
+            Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+            $q.LockStream.Dispose()
+        }
+        $script:QRegistered = 0
+        $qRegister = { $script:QRegistered++; $script:QTasks['A'].Settings.Enabled = $true; $script:QTasks['B'].Settings.Enabled = $true }
+        & $qInterrupt
+        $qBad = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -TaskRegistration { [void](& $qRegister); 'код 1' }
+        $qBadOn = & $qOn
+        $qBadMarker = Test-Path -LiteralPath $qMarker
+        $qGood = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -TaskRegistration $qRegister
+        Test-BRAVOCondition `
+            -Condition (-not $qBad.CanContinue -and $qBadMarker -and $qBadOn -eq 'A,FOREIGN' -and
+                $qGood.CanContinue -and $script:QRegistered -eq 2 -and (& $qOn) -eq 'A,FOREIGN' -and
+                -not (Test-Path -LiteralPath $qMarker) -and $qUpdater.Contains('} -TaskRegistration {')) `
+            -Name 'Deploy/InterruptedUpdateReregistersRestoredTasks' `
+            -Failure "після переривання завдання реєструються з повернутого комплекту; збій лишає позначку, але не бекапи без завдань (bad=$qBadOn marker=$qBadMarker calls=$($script:QRegistered) after=$(& $qOn))"
+
+        # --- точне відновлення наступним запуском (лише deploy\) ---------------
+        $qStaged = Join-Path $qBox 'staged'
+        $qMixed2 = Join-Path $qBox 'runtime2'
+        $qBackup2 = Join-Path $qBox 'backup2'
+        $qWrite = {
+            param([string]$Dir, [hashtable]$Files, [string]$Version)
+            if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+            [void][IO.Directory]::CreateDirectory($Dir)
+            $all = @{} + $Files
+            $all['VERSION.json'] = '{"packageVersion":"' + $Version + '"}'
+            $hashes = @{}
+            foreach ($name in $all.Keys) {
+                [IO.File]::WriteAllText((Join-Path $Dir $name), $all[$name])
+                $hashes[$name] = Get-BRAVODeployFileSha256 -Path (Join-Path $Dir $name)
+            }
+            [IO.File]::WriteAllText((Join-Path $Dir 'RUNTIME_MANIFEST.json'), (@{ files = $hashes } | ConvertTo-Json))
+        }
+        $qInterrupt = {
+            param([string]$BackupText = 'old', [string]$Newer = '')
+            & $qWrite $qStaged @{ 'A.ps1' = 'new'; 'C.ps1' = 'new' } '5.3.0'
+            & $qWrite $qBackup2 @{ 'A.ps1' = 'old' } '5.2.7'
+            [IO.File]::WriteAllText((Join-Path $qBackup2 'A.ps1'), $BackupText)
+            & $qWrite $qMixed2 @{ 'A.ps1' = 'new'; 'C.ps1' = 'new' } '5.3.0'
+            [IO.File]::WriteAllText((Join-Path $qMixed2 'A.ps1'), 'new-half')
+            [IO.File]::WriteAllText((Join-Path $qMixed2 'operator.txt'), 'site')
+            & $qTwo
+            $state = New-BRAVODeployQuiesce -TaskPath 'BRAVO-SELFTEST' -LockPath $qLock -MarkerPath $qMarker -RuntimeRoot $qMixed2 `
+                -BackupRoot $qBackup2 -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames $qManaged -StagedRoot $qStaged
+            [void](Suspend-BRAVODeployKitTask -State $state)
+            Set-BRAVODeployQuiesceStage -State $state -Stage Replacing
+            $state.LockStream.Dispose()
+            & $qSetupNew
+            $script:QNewer = $Newer
+            Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qMixed2 -KitRoot (Join-Path $qBox 'deploy-only') `
+                -ScriptPath 'D:\kit\deploy\Update-BRAVOServer.ps1' -ExcludeFiles @('BRAVO.local.config') `
+                -NewerVersionCheck { if ($script:QNewer) { $script:QNewer } }
+        }
+        $qRead = { param([string]$Name) [IO.File]::ReadAllText((Join-Path $qMixed2 $Name)) }
+
+        $qAuto = & $qInterrupt
+        Test-BRAVOCondition `
+            -Condition ($qAuto.CanContinue -and (& $qRead 'A.ps1') -eq 'old' -and (& $qRead 'operator.txt') -eq 'site' -and
+                -not (Test-Path -LiteralPath (Join-Path $qMixed2 'C.ps1')) -and (& $qNames) -eq 'A,B,FOREIGN' -and
+                (& $qOn) -eq 'A,FOREIGN' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/InterruptedReplaceIsRestoredExactlyFromConfirmedBackup' `
+            -Failure "підтверджений backup: наступний запуск точно відновлює файли, прибирає нові завдання й повертає увімкнені (names=$(& $qNames) on=$(& $qOn); $(@($qAuto.Messages | ForEach-Object { $_.Message }) -join ' | '))"
+
+        $qRefused = @(
+            foreach ($case in @(@('tampered', ''), @('old', '5.3.0'))) {
+                $result = & $qInterrupt $case[0] $case[1]
+                $text = @($result.Messages | ForEach-Object { $_.Message }) -join "`n"
+                [int](-not $result.CanContinue -and (& $qRead 'A.ps1') -eq 'new-half' -and (Test-Path -LiteralPath $qMarker) -and
+                    $text.Contains("Enable-ScheduledTask -TaskPath '\BRAVO-SELFTEST\' -TaskName 'A'") -and
+                    $text.Contains('Remove-Item -LiteralPath ') -and
+                    $text.Contains("& 'D:\kit\deploy\Update-BRAVOServer.ps1' -RuntimeRoot ") -and $text.Contains("-Tag 'v5.3.0' -Force"))
+                Remove-Item -LiteralPath $qMarker -Force
+            }) -join ''
+        Test-BRAVOCondition -Condition ($qRefused -eq '11') -Name 'Deploy/InterruptedReplaceWithoutConfirmedBackupLeavesRuntime' `
+            -Failure "непідтверджений backup або вища записана версія: runtime не чіпається, оператор отримує один блок команд (flags=$qRefused)"
+
+        # --- корінь Планувальника ----------------------------------------------
+        $script:QTasks = [ordered]@{}
+        foreach ($pair in @(@('NightlyBackup', $true), @('Foreign', $true), @('BRAVO_OFF', $false))) {
+            $script:QTasks[$pair[0]] = [pscustomobject]@{ TaskName = $pair[0]; State = 'Ready'
+                Settings = [pscustomobject]@{ Enabled = $pair[1] } }
+        }
+        $q = New-BRAVODeployQuiesce -TaskPath '\' -LockPath $qLock -MarkerPath $qMarker -RuntimeRoot $qRuntime `
+            -BackupRoot $qBackup -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames @('nightlybackup')
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        $qRootDuring = & $qOn
+        $q.LockStream.Dispose()
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition (($q.EnabledBefore -join ',') -eq 'NightlyBackup' -and ($q.DisabledBefore -join ',') -eq 'BRAVO_OFF' -and
+                $qRootDuring -eq 'Foreign' -and $qNext.CanContinue -and (& $qOn) -eq 'NightlyBackup,Foreign') `
+            -Name 'Deploy/RootTaskFolderIncludesConfiguredNamesOnly' `
+            -Failure "у корені Планувальника зупиняються й повертаються BRAVO* та налаштовані імена, чужі не чіпаються (during=$qRootDuring after=$(& $qOn))"
+
+        # --- копії після оновлення ---------------------------------------------
+        $qNoBackup = {
+            param([bool]$Archive)
+            $script:QTasks = [ordered]@{}
+            foreach ($pair in @(@('BRAVO_ARCHIV', $Archive), @('BRAVO_HEALTH', $true))) {
+                $script:QTasks[$pair[0]] = [pscustomobject]@{ TaskName = $pair[0]; State = 'Ready'
+                    Settings = [pscustomobject]@{ Enabled = $pair[1] } }
+            }
+            Get-BRAVODeployNoBackupWarning -TaskPath '\BRAVO-SELFTEST\' -BackupTaskName 'BRAVO_ARCHIV'
+        }
+        $qOff = & $qNoBackup $false
+        $qFine = & $qNoBackup $true
+        Test-BRAVOCondition `
+            -Condition ($null -eq $qFine -and $qOff.Contains('НЕ СТВОРЮВАТИМУТЬСЯ') -and
+                $qUpdater.LastIndexOf('if ($noBackup) { Write-Warn2 $noBackup }') -gt $qUpdater.LastIndexOf("Write-Step 'ГОТОВО'")) `
+            -Name 'Deploy/SummaryWarnsWhenBackupTaskDisabled' `
+            -Failure "після успішного оновлення з вимкненим BRAVO_ARCHIV останнім рядком має бути попередження, що копій не буде ($qOff)"
+
+        # --- лише deploy\: guard встановленого комплекту останній ---------------
+        $wrapper = [System.Management.Automation.Language.Parser]::ParseInput($qUpdater, [ref]$null, [ref]$null).Find({ param($n)
+            $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-BRAVODeployUpdaterNewerVersion' }, $true)
+        . ([scriptblock]::Create($wrapper.Extent.Text))
+        function Get-BRAVODeployNewerRecordedVersion {
+            param([string[]]$GuardPaths, $Version, $RuntimeRoot, $StatePath, $MachineAllowDowngrade)
+            $script:QGuards = $GuardPaths
+        }
+        $qPrevKitRoot = Get-Variable -Name KitRoot -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+        $script:KitRoot = Join-Path $qBox 'deploy-only'
+        $staged = $null
+        $RuntimeRoot = $qRuntime
+        [void](Get-BRAVODeployUpdaterNewerVersion -Version '5.2.7')
+        $qGuardsPlain = @($script:QGuards)
+        [void](Get-BRAVODeployUpdaterNewerVersion -Version '5.2.7' -StagedRoot $qStaged)
+        $qGuardsStaged = @($script:QGuards)
+        $script:KitRoot = $qPrevKitRoot
+        Test-BRAVOCondition `
+            -Condition ($qGuardsPlain.Count -eq 2 -and $qGuardsPlain[-1] -eq (Join-Path $qRuntime 'BRAVO_RUNTIME_GUARD.ps1') -and
+                $qGuardsStaged.Count -eq 3 -and $qGuardsStaged[-1] -eq $qGuardsPlain[-1] -and
+                $qGuardsStaged[1] -eq (Join-Path $qStaged 'BRAVO_RUNTIME_GUARD.ps1')) `
+            -Name 'Deploy/RecoveryFallsBackToInstalledGuard' `
+            -Failure "без guard поруч і без staging (скопійовано лише deploy\) версію читає guard встановленого комплекту: $($qGuardsPlain -join '; ')"
+
+        # --- порядок у самому оновлювачі --------------------------------------
+        $qAt = {
+            param([string]$Needle, [int]$From = 0)
+            $qUpdater.IndexOf($Needle, $From)
+        }
+        $qBackupAt = & $qAt '$rcBackup = robocopy'
+        Test-BRAVOCondition `
+            -Condition (
+                (& $qAt '$notDisabled = @(Suspend-BRAVODeployUpdaterTask)') -ge 0 -and
+                (& $qAt '$notDisabled = @(Suspend-BRAVODeployUpdaterTask)') -lt $qBackupAt -and
+                (& $qAt 'Wait-BRAVODeployKitTaskIdle -State') -lt $qBackupAt -and
+                (& $qAt "-Stage 'Replacing'") -lt (& $qAt '$rcDeploy = robocopy') -and
+                (& $qAt 'Suspend-BRAVODeployUpdaterTask -AfterSetup' (& $qAt '$sched = Invoke-BRAVODeployKitScript')) -lt
+                    (& $qAt '$val = Invoke-BRAVODeployKitScript') -and
+                -not ($qUpdater -match '&\s+\.\\BRAVO_') -and
+                $qUpdater.Substring($qUpdater.LastIndexOf('} finally {')).Contains('Complete-BRAVODeployUpdaterTask')) `
+            -Name 'Deploy/UpdaterPausesTasksAroundReplace' `
+            -Failure 'Update-BRAVOServer.ps1 мусить вимикати завдання й чекати до backup, позначати етап до заміни, лишати їх вимкненими між BRAVO_SETUP і -ValidateOnly, запускати скрипти комплекту окремим процесом і повертати завдання у finally'
+    } finally {
+        $script:QTasks = $null
+        if (Test-Path -LiteralPath $qBox) { Remove-Item -LiteralPath $qBox -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 # =====================================================================

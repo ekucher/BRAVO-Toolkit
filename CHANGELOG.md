@@ -2,6 +2,31 @@
 
 ## Не випущено (developer)
 
+- **Change: `deploy\Update-BRAVOServer.ps1` вимагає `-Tag` і не ставить нижчу версію.** Без `-Tag` і з цільовою
+  версією, нижчою за встановлену чи вже запущену на сервері (з урахуванням `-dev.N`/`-rc.N`), скрипт зупиняється
+  без змін. Свідомий відкат — `BRAVO_ALLOW_DOWNGRADE=1`.
+- **Fix: після перерваного оновлення завдання реєструються з відновленого комплекту.** Раніше поверталися лише файли, а
+  завдання могли лишитися з параметрами нової версії. Якщо вимкнене до оновлення завдання не вдалося знову вимкнути,
+  позначка лишається, і наступний запуск його вимикає. Self-test: `Deploy/InterruptedUpdateReregistersRestoredTasks`,
+  `Deploy/FailedDisableKeepsMarkerForRetry`.
+- **Change: `Update-BRAVOServer.ps1` спершу перевіряє встановлений комплект.** Якщо його `BRAVO_SETUP -ValidateOnly`
+  не проходить ще до оновлення, скрипт зупиняється без змін (код `1`); `-Force` продовжує свідомо. Якщо після відкату
+  файли відновлено, а не пройшла лише перевірка, повідомлення каже саме це. Self-test:
+  `Deploy/InstalledKitMustValidateBeforeUpdate`.
+- **Fix: після невдалого оновлення нові завдання не лишаються вимкненими в Планувальнику.** Відкат видаляє завдання,
+  які вперше зареєструвала нова версія, тож наступне успішне оновлення вмикає дозапуск копій, перевірку відновлення й
+  підняття служб. Self-test: `Deploy/RollbackRemovesNewTasksSoNextUpdateEnablesThem`.
+- **Change: перерване посеред заміни оновлення наступний запуск відновлює сам.** За цілого backup файли повертаються
+  точно, інакше runtime не чіпається й виводиться один блок команд. Якщо після оновлення архівація вимкнена, підсумок
+  прямо це каже. Завдання в корені Планувальника з іменем без `BRAVO` теж зупиняються на час заміни. Self-test:
+  `Deploy/InterruptedReplaceIsRestoredExactlyFromConfirmedBackup`, `Deploy/RootTaskFolderIncludesConfiguredNamesOnly`.
+- **Change: `Update-BRAVOServer.ps1` на час оновлення вимикає завдання BRAVO й займає operation lock.** Якщо операція
+  виконується, оновлення не починається. Завдання лишаються вимкненими до проходження обох перевірок; після успіху,
+  відкату чи помилки вони повертаються, вимкнені до оновлення — ні. Якщо сервер уже записав вищу версію, ніж
+  відновлений комплект, завдання лишаються вимкненими, код `2`. Preflight попереджає про змінений встановлений комплект. Перерване оновлення наступний запуск бачить за позначкою в `%ProgramFiles%`
+  (`deploy/README.md`). Код `2` тепер означає будь-яку потребу ручного втручання. Беріть `deploy\` цілком.
+  Self-test: `Deploy/TargetVersionOrderHonoursPrerelease`, `Deploy/QuiesceRestoresOnlyEnabledAndKeepsSetupDecision`,
+  `Deploy/InterruptedReplaceKeepsTasksDisabled`.
 - **Change: Operations: регулярний heartbeat за розкладом.** При `operationsReportingSettings.Enabled = $true`
   `BRAVO_TASKS_INSTALL.ps1` створює `BRAVO_OPERATIONS_HEARTBEAT` (кожні 30 хв,
   `schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes`, 5..60; SYSTEM); при `$false` наявне завдання
