@@ -1,7 +1,11 @@
 ﻿# Пауза завдань Планувальника на час заміни комплекту deploy\Update-BRAVOServer.ps1.
 #
 # Порядок: operation lock -> знімок увімкнених і вимкнених завдань -> файл-позначка
-# -> вимкнення. Повертаються саме ті, що були увімкнені. Позначка лежить у
+# -> вимкнення. Завдання лишаються вимкненими, доки не пройдено обидва гейти
+# (BRAVO_SETUP -Action Scheduler і -ValidateOnly): інакше нова версія записала б
+# себе в стан версії, і після відкату старий комплект завершувався б кодом 35.
+# Повертаються ті, що увімкнув BRAVO_SETUP за конфігурацією, і власні (не з його
+# переліку), крім вимкнених до оновлення. Позначка лежить у
 # $env:ProgramFiles (поза runtime, запис лише адміністраторам) і лишається, якщо
 # прогін перервано: наступний запуск пояснює стан за нею.
 #
@@ -109,7 +113,9 @@ function New-BRAVODeployQuiesce {
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
         [Parameter(Mandatory = $true)][string]$BackupRoot,
         [Parameter(Mandatory = $true)][string]$FromVersion,
-        [Parameter(Mandatory = $true)][string]$ToVersion
+        [Parameter(Mandatory = $true)][string]$ToVersion,
+        # Імена, якими керує BRAVO_SETUP: їх Enabled вирішує конфігурація.
+        [AllowEmptyCollection()][string[]]$ManagedNames = @()
     )
     $stream = Open-BRAVODeployOperationLock -Path $LockPath
     try {
@@ -127,7 +133,8 @@ function New-BRAVODeployQuiesce {
             ToVersion      = $ToVersion
             EnabledBefore  = @($tasks | Where-Object { $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName })
             DisabledBefore = @($tasks | Where-Object { -not $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName })
-            Resumed        = $false
+            ManagedNames   = @($ManagedNames)
+            SetupEnabled   = @()
             Completed      = $false
         }
         Write-BRAVODeployUpdateMarker -State $state
@@ -139,7 +146,7 @@ function New-BRAVODeployQuiesce {
 }
 
 function Set-BRAVODeployQuiesceStage {
-    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('Prepared', 'Replacing', 'TasksPending')][string]$Stage)
+    param([Parameter(Mandatory = $true)]$State, [Parameter(Mandatory = $true)][ValidateSet('Prepared', 'Replacing', 'TasksPending', 'VersionBlocked')][string]$Stage)
     $State.Stage = $Stage
     Write-BRAVODeployUpdateMarker -State $State
 }
@@ -147,15 +154,26 @@ function Set-BRAVODeployQuiesceStage {
 function Suspend-BRAVODeployKitTask {
     # Вимикає всі увімкнені зараз (після BRAVO_SETUP це можуть бути й нові).
     # Повертає завдання, які вимкнути не вдалося.
-    param([AllowNull()]$State)
+    param(
+        [AllowNull()]$State,
+        # Одразу після BRAVO_SETUP -Action Scheduler: запам'ятати, що він увімкнув.
+        [switch]$AfterSetup
+    )
     if ($null -eq $State) { return }
-    $State.Resumed = $false
-    foreach ($task in @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath)) {
-        if (-not $task.Settings.Enabled) { continue }
+    $enabled = @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath | Where-Object { $_.Settings.Enabled } |
+        ForEach-Object { [string]$_.TaskName })
+    if ($AfterSetup) { $State.SetupEnabled = $enabled }
+    Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $enabled
+}
+
+function Disable-BRAVODeployTaskByName {
+    # Повертає завдання, які вимкнути не вдалося.
+    param([Parameter(Mandatory = $true)][string]$TaskPath, [AllowNull()][AllowEmptyCollection()][string[]]$Names)
+    foreach ($name in @($Names | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
         try {
-            [void](Disable-ScheduledTask -TaskPath $State.TaskPath -TaskName $task.TaskName -ErrorAction Stop)
+            [void](Disable-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction Stop)
         } catch {
-            [string]$task.TaskName + ' (' + $_.Exception.Message + ')'
+            $name + ' (' + $_.Exception.Message + ')'
         }
     }
 }
@@ -194,79 +212,99 @@ function Enable-BRAVODeployTaskByName {
     }
 }
 
-function Resume-BRAVODeployKitTask {
-    # Викликається перед BRAVO_SETUP -Action Scheduler: далі Enabled вирішує він
-    # за конфігурацією, і після нього завдання повторно не вмикаються.
-    param([AllowNull()]$State)
-    if ($null -eq $State -or $State.Resumed) { return }
-    $failed = @(Enable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $State.EnabledBefore)
-    $State.Resumed = ($failed.Count -eq 0)
-}
-
 function Get-BRAVODeployEnableCommandText {
     param([string]$TaskPath, [string[]]$Names)
     return (@($Names) | ForEach-Object { "Enable-ScheduledTask -TaskPath '" + $TaskPath + "' -TaskName '" + $_ + "'" }) -join '; '
+}
+
+function Get-BRAVODeployNewerVersionText {
+    # Інструкція, коли на сервері вже записано вищу версію, ніж комплект у runtime.
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskPath,
+        [AllowEmptyCollection()][string[]]$Names = @(),
+        [Parameter(Mandatory = $true)][string]$MarkerPath
+    )
+    return ('На сервері записано вищу версію, ніж у комплекті runtime: його завдання завершувалися б кодом 35 і копій не було б, ' +
+        'тому вони лишаються вимкненими. Дія - за docs\BRAVO_526_TO_530_UPGRADE_NOTES.md із комплекту нової версії, розділ "Відкат", ' +
+        '"Ручний: 5.3 уже працювала на сервері": або (A) завершити відкат (кроки 0, 4-7) і видалити ' + $MarkerPath +
+        '; або (B) повернутися на нову версію: ' + (Get-BRAVODeployEnableCommandText $TaskPath $Names) +
+        '; Remove-Item -LiteralPath ''' + $MarkerPath + '''; і одразу запустити Update-BRAVOServer.ps1 з -Tag нової версії.')
 }
 
 function Complete-BRAVODeployQuiesce {
     <#
         Єдине завершення паузи, повторний виклик нічого не робить.
 
-            Untouched / Consistent  завдання повертаються, позначка видаляється
-            Broken                  завдання повертаються, позначка лишається
+            Untouched               повертаються увімкнені до оновлення
+            Consistent              увімкнене BRAVO_SETUP і власні, крім вимкнених до оновлення
+            Broken                  повертаються увімкнені до оновлення, позначка лишається
             Replacing (перервано)   завдання лишаються вимкненими, позначка лишається
+            VersionBlocked          те саме: комплект старіший за записану версію
 
         Повертає [pscustomobject]@{ HasFailure; Messages }.
     #>
     param(
         [AllowNull()]$State,
-        [Parameter(Mandatory = $true)][ValidateSet('Untouched', 'Replacing', 'Consistent', 'Broken')][string]$KitState
+        [Parameter(Mandatory = $true)][ValidateSet('Untouched', 'Replacing', 'Consistent', 'Broken', 'VersionBlocked')][string]$KitState
     )
     $messages = New-Object System.Collections.Generic.List[object]
     $hasFailure = $false
     if ($null -ne $State -and -not $State.Completed) {
         $State.Completed = $true
         try {
-            if ($KitState -eq 'Replacing') {
+            if ($KitState -eq 'Replacing' -or $KitState -eq 'VersionBlocked') {
                 $hasFailure = $true
-                # Перервано могло бути й після того, як завдання вже ввімкнено.
-                foreach ($t in @(Suspend-BRAVODeployKitTask -State $State)) {
-                    $messages.Add((New-BRAVODeployMessage 'Error' ('Не вимкнено завдання ' + $t)))
+                $notDisabled = @(Suspend-BRAVODeployKitTask -State $State)
+                if ($notDisabled.Count -gt 0) {
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ВИМКНЕНО завдання, вимкніть вручну: ' + ($notDisabled -join '; '))))
                 }
-                $messages.Add((New-BRAVODeployMessage 'Error' ('Заміну файлів перервано: завдання BRAVO лишаються вимкненими. ' +
-                    'Позначка: ' + $State.MarkerPath + '; backup: ' + $State.BackupRoot + '. Запустіть скрипт ще раз.')))
+                if ($KitState -eq 'VersionBlocked') {
+                    Set-BRAVODeployQuiesceStage -State $State -Stage 'VersionBlocked'
+                    $messages.Add((New-BRAVODeployMessage 'Error' (Get-BRAVODeployNewerVersionText -TaskPath $State.TaskPath `
+                        -Names $State.EnabledBefore -MarkerPath $State.MarkerPath)))
+                } else {
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('Заміну файлів перервано' +
+                        $(if ($notDisabled.Count -eq 0) { ': завдання BRAVO вимкнені' } else { '' }) +
+                        '. Позначка: ' + $State.MarkerPath + '; backup: ' + $State.BackupRoot + '. Запустіть скрипт ще раз.')))
+                }
             } else {
-                $failed = @()
-                if (-not $State.Resumed) {
-                    $failed = @(Enable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $State.EnabledBefore)
-                }
-                # BRAVO_SETUP вмикає завдання за конфігурацією, зокрема й
-                # вимкнене оператором до оновлення: таке вимикається знову.
-                $reDisabled = @()
-                foreach ($task in @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath)) {
-                    if (@($State.DisabledBefore) -notcontains [string]$task.TaskName -or -not $task.Settings.Enabled) { continue }
-                    try {
-                        [void](Disable-ScheduledTask -TaskPath $State.TaskPath -TaskName $task.TaskName -ErrorAction Stop)
-                        $reDisabled += [string]$task.TaskName
-                    } catch {
-                        $hasFailure = $true
-                        $messages.Add((New-BRAVODeployMessage 'Error' ('Завдання ' + $task.TaskName + ' було вимкнене до оновлення, ' +
-                            'а вимкнути його знову не вдалося: ' + $_.Exception.Message)))
+                $existing = @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath | ForEach-Object { [string]$_.TaskName })
+                $wanted = @($State.EnabledBefore)
+                if ($KitState -eq 'Consistent') {
+                    $own = @($State.EnabledBefore | Where-Object { $State.ManagedNames -notcontains $_ -and $existing -contains $_ })
+                    $wanted = @(@($State.SetupEnabled) + $own | Select-Object -Unique)
+                    $left = @($State.EnabledBefore | Where-Object { $wanted -notcontains $_ })
+                    if ($left.Count -gt 0) {
+                        $messages.Add((New-BRAVODeployMessage 'Warning' ('За конфігурацією нового комплекту більше не вмикаються: ' + ($left -join ', '))))
                     }
                 }
-                if ($reDisabled.Count -gt 0) {
-                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Вимкнені до оновлення лишено вимкненими: ' + ($reDisabled -join ', ') +
-                        '. Якщо їх потрібно ввімкнути: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $reDisabled))))
+                $kept = @($wanted | Where-Object { $State.DisabledBefore -contains $_ })
+                if ($kept.Count -gt 0) {
+                    $wanted = @($wanted | Where-Object { $State.DisabledBefore -notcontains $_ })
+                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Вимкнені до оновлення лишено вимкненими: ' + ($kept -join ', ') +
+                        '. Якщо їх потрібно ввімкнути: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $kept))))
+                }
+                # Відкат міг не дійти до BRAVO_SETUP, а вимкнене оператором - бути увімкненим.
+                $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names @(
+                    Get-BRAVODeployKitTask -TaskPath $State.TaskPath |
+                        Where-Object { $_.Settings.Enabled -and $State.DisabledBefore -contains $_.TaskName } |
+                        ForEach-Object { [string]$_.TaskName }))
+                if ($notDisabled.Count -gt 0) {
+                    $hasFailure = $true
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('Вимкнені до оновлення завдання не вдалося вимкнути знову: ' + ($notDisabled -join '; '))))
                 }
 
+                $failed = @(Enable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $wanted)
                 if ($failed.Count -gt 0) {
                     $hasFailure = $true
                     $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника в ' + $State.TaskPath + ': ' +
-                        ($failed -join '; ') + '. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $State.EnabledBefore))))
-                    if ($KitState -ne 'Broken') { Set-BRAVODeployQuiesceStage -State $State -Stage 'TasksPending' }
+                        ($failed -join '; ') + '. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $wanted))))
+                    if ($KitState -ne 'Broken') {
+                        $State.EnabledBefore = $wanted
+                        Set-BRAVODeployQuiesceStage -State $State -Stage 'TasksPending'
+                    }
                 } else {
-                    $messages.Add((New-BRAVODeployMessage 'Ok' ('завдання Планувальника повернуто (увімкнених до оновлення: ' +
-                        @($State.EnabledBefore).Count + ')')))
+                    $messages.Add((New-BRAVODeployMessage 'Ok' ('завдання Планувальника повернуто (увімкнено: ' + $wanted.Count + ')')))
                     if ($KitState -ne 'Broken') { Remove-Item -LiteralPath $State.MarkerPath -Force }
                 }
                 if ($KitState -eq 'Broken') {
@@ -277,7 +315,7 @@ function Complete-BRAVODeployQuiesce {
         } catch {
             $hasFailure = $true
             $messages.Add((New-BRAVODeployMessage 'Error' ('Завершення паузи завдань не виконано: ' + $_.Exception.Message +
-                ' Перевірте вручну: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $State.EnabledBefore))))
+                ' Перевірте завдання в ' + $State.TaskPath + ' вручну; увімкнені до оновлення: ' + (@($State.EnabledBefore) -join ', '))))
         } finally {
             if ($null -ne $State.LockStream) { $State.LockStream.Dispose() }
         }
@@ -293,6 +331,9 @@ function Resolve-BRAVODeployInterruptedUpdate {
         [Parameter(Mandatory = $true)][string]$MarkerPath,
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
         [string[]]$ExcludeDirs = @(),
+        # Викликається лише для заміненого комплекту: записана на сервері версія,
+        # вища за нього, або $null.
+        [AllowNull()][scriptblock]$NewerVersionCheck,
         [switch]$ReadOnly
     )
     $messages = New-Object System.Collections.Generic.List[object]
@@ -310,7 +351,7 @@ function Resolve-BRAVODeployInterruptedUpdate {
         $lockPath = [string]$marker.lockPath
         $taskPath = ConvertTo-BRAVODeployTaskPath -TaskPath ([string]$marker.taskPath)
         $enabled = @($marker.enabledTasks | ForEach-Object { [string]$_ })
-        if (@('Prepared', 'Replacing', 'TasksPending') -notcontains $stage -or $markerRoot -eq '' -or $lockPath -eq '') {
+        if (@('Prepared', 'Replacing', 'TasksPending', 'VersionBlocked') -notcontains $stage -or $markerRoot -eq '' -or $lockPath -eq '') {
             throw 'неповний вміст'
         }
     } catch {
@@ -336,7 +377,10 @@ function Resolve-BRAVODeployInterruptedUpdate {
     try {
         $stream = Open-BRAVODeployOperationLock -Path $lockPath
 
-        if ($stage -eq 'Replacing') {
+        $blocked = $null
+        if ($stage -eq 'VersionBlocked') {
+            $blocked = Get-BRAVODeployNewerVersionText -TaskPath $taskPath -Names $enabled -MarkerPath $MarkerPath
+        } elseif ($stage -eq 'Replacing') {
             $backupManifest = Join-Path $backupRoot 'RUNTIME_MANIFEST.json'
             $isOldKit = $false
             if (Test-Path -LiteralPath $backupManifest -PathType Leaf) {
@@ -344,13 +388,23 @@ function Resolve-BRAVODeployInterruptedUpdate {
                     -ManifestPath $backupManifest -ExcludeDirs $ExcludeDirs).IsMatch
             }
             if (-not $isOldKit) {
-                $messages.Add((New-BRAVODeployMessage 'Error' ('Комплект замінено частково або нову версію не перевірено; завдання лишаються вимкненими. ' +
+                $blocked = 'Комплект замінено частково або нову версію не перевірено. ' +
                     'Поверніть файли з backup (robocopy ''' + $backupRoot + ''' ''' + $RuntimeRoot + ''' /E /XF BRAVO.config BRAVO.local.config ' +
                     'і приберіть скрипти, яких немає в backup) або доведіть нову версію: BRAVO_RUNTIME_GUARD.ps1 з кодом 0, ' +
                     'BRAVO_SETUP.ps1 -Action Scheduler, BRAVO_SETUP.ps1 -ValidateOnly. Потім: ' +
-                    (Get-BRAVODeployEnableCommandText $taskPath $enabled) + '; і видаліть ' + $MarkerPath)))
-                return (& $finish $false)
+                    (Get-BRAVODeployEnableCommandText $taskPath $enabled) + '; і видаліть ' + $MarkerPath
+            } elseif ($null -ne $NewerVersionCheck -and $null -ne (& $NewerVersionCheck)) {
+                $blocked = Get-BRAVODeployNewerVersionText -TaskPath $taskPath -Names $enabled -MarkerPath $MarkerPath
             }
+        }
+        if ($null -ne $blocked) {
+            # Прогін могли обірвати, коли завдання вже були увімкнені.
+            $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names @(
+                Get-BRAVODeployKitTask -TaskPath $taskPath | Where-Object { $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName }))
+            $messages.Add((New-BRAVODeployMessage 'Error' $(if ($notDisabled.Count -eq 0) { 'Завдання BRAVO вимкнені.' }
+                else { 'НЕ ВИМКНЕНО завдання, вимкніть вручну: ' + ($notDisabled -join '; ') + '.' })))
+            $messages.Add((New-BRAVODeployMessage 'Error' $blocked))
+            return (& $finish $false)
         }
 
         $failed = @(Enable-BRAVODeployTaskByName -TaskPath $taskPath -Names $enabled)

@@ -8,6 +8,18 @@
 
 Set-StrictMode -Version 2.0
 
+function Test-BRAVODeployGuardDeclares {
+    # Функції мусить оголосити саме цей файл: однойменні з батьківської області
+    # не роблять старий guard придатним.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
+    foreach ($name in @('ConvertTo-BRAVOComparableVersion', 'Compare-BRAVOComparableVersion', 'Test-BRAVOVersionDowngrade')) {
+        $command = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
+        if ($null -eq $command -or $command.ScriptBlock.File -ne $full) { return $false }
+    }
+    return $true
+}
+
 function Get-BRAVODeployVersionOrderDecision {
     # Allowed=$false зупиняє оновлення до будь-яких змін. Ціль порівнюється і з
     # встановленою версією, і з найвищою, яку вже запускали на сервері: той
@@ -33,9 +45,7 @@ function Get-BRAVODeployVersionOrderDecision {
             # param() guard-а затінив би однойменний $RuntimeRoot.
             $kitRoot = $RuntimeRoot
             . $Path
-            foreach ($name in @('ConvertTo-BRAVOComparableVersion', 'Compare-BRAVOComparableVersion', 'Test-BRAVOVersionDowngrade')) {
-                if (-not (Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue)) { return }
-            }
+            if (-not (Test-BRAVODeployGuardDeclares -Path $Path)) { return }
 
             $target = ConvertTo-BRAVOComparableVersion -Text $TargetVersion
             if ($null -eq $target) {
@@ -73,4 +83,44 @@ function Get-BRAVODeployVersionOrderDecision {
 
     return (& $decide $false 'Error' ('не знайдено BRAVO_RUNTIME_GUARD.ps1 з порівнянням версій (' + ($GuardPaths -join '; ') +
         '). Нічого не змінено. Запустіть скрипт із повністю розпакованого комплекту цільової версії.'))
+}
+
+function Get-BRAVODeployNewerRecordedVersion {
+    # Записана на сервері версія, вища за $Version, або $null. Лише читає.
+    # Дозвіл на відкат враховується тільки системний: іншого завдання SYSTEM не бачать.
+    param(
+        [Parameter(Mandatory = $true)][string[]]$GuardPaths,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        [Parameter(Mandatory = $true)][string]$StatePath,
+        [AllowNull()][AllowEmptyString()][string]$MachineAllowDowngrade
+    )
+    if ($MachineAllowDowngrade -eq '1') { return $null }
+    foreach ($guardPath in $GuardPaths) {
+        if (-not (Test-Path -LiteralPath $guardPath -PathType Leaf)) { continue }
+        $state = & {
+            param($Path)
+            $kitRoot = $RuntimeRoot
+            . $Path
+            if (-not (Test-BRAVODeployGuardDeclares -Path $Path)) { return }
+            Test-BRAVOVersionDowngrade -RuntimeRoot $kitRoot -StatePath $StatePath `
+                -VersionContent (@{ packageVersion = $Version } | ConvertTo-Json) -Mode Enforce -AllowDowngrade '' -NoWrite
+        } $guardPath
+        if ($null -eq $state) { continue }
+        if ($state.IsValid) { return $null }
+        return [string]$state.RecordedVersion
+    }
+    throw ('не знайдено BRAVO_RUNTIME_GUARD.ps1 з порівнянням версій (' + ($GuardPaths -join '; ') + ')')
+}
+
+function Invoke-BRAVODeployKitScript {
+    # Скрипт комплекту в окремому процесі: у процесі оновлювача лишалися б модулі
+    # попередньо запущеної версії. Вивід видимий, повертається лише код.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [string[]]$Arguments = @()
+    )
+    $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $powerShellPath -NoLogo -NoProfile -File $Path @Arguments | Out-Host
+    return $LASTEXITCODE
 }
