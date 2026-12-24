@@ -446,8 +446,14 @@ try {
     # не живе — ExecutionTimeLimitHours=4), не більше 10 за прогін
     # (обмежений час прибирання), fail-soft: невдале видалення — WARN,
     # а не провал самої перевірки відновлюваності.
-    $orphanCandidates = @(Get-ChildItem -LiteralPath $drillRoot -Directory -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
+    # Обидва місця drill (системне й резервне в BackupRoot); лише GUID-каталоги
+    # самого drill.
+    $orphanRoots = @($drillRoot)
+    if (-not [string]::IsNullOrWhiteSpace([string]$backupRootPath)) {
+        $orphanRoots += [IO.Path]::Combine([string]$backupRootPath, 'RESTORE_DRILL')
+    }
+    $orphanCandidates = @(Get-ChildItem -LiteralPath $orphanRoots -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^[0-9a-f]{32}$' -and $_.LastWriteTime -lt (Get-Date).AddDays(-7) } |
         Sort-Object LastWriteTime |
         Select-Object -First 10)
     foreach ($orphanDirectory in $orphanCandidates) {
@@ -485,12 +491,9 @@ try {
             continue
         }
 
-        $workingDirectory = Join-Path $drillRoot ([guid]::NewGuid().ToString("N"))
+        $workingDirectory = $null
         $startedAt = Get-Date
         try {
-            [void](New-Item -ItemType Directory -Path $workingDirectory -Force)
-            Set-BRAVORestoreDrillDirectoryAcl -Path $workingDirectory
-
             $integrityOk = Test-SevenZipArchiveIntegrity `
                 -SevenZipPath $arcPath `
                 -ArchivePath $latestArchive.FullName `
@@ -510,6 +513,35 @@ try {
                         -Reason '7za t (перевірка цілісності) не пройдено'
                 }
                 continue
+            }
+
+            $drillPlace = Select-BRAVORestoreDrillRoot `
+                -Listing (Get-BRAVOSevenZipArchiveEntries `
+                    -SevenZipPath $arcPath `
+                    -ArchivePath $latestArchive.FullName `
+                    -Password $archivePassword `
+                    -TimeoutSeconds $TimeoutSeconds) `
+                -SystemDrillRoot $drillRoot `
+                -BackupRoot ([string]$backupRootPath) `
+                -MinimumFreeSpaceGB $global:maintenanceSettings.Limits.MinimumFreeSpaceGB
+            if ($null -eq $drillPlace.Root) {
+                $spaceDurationSeconds = ((Get-Date) - $startedAt).TotalSeconds
+                Add-RestoreDrillResult WARN $componentName $latestArchive.Name $spaceDurationSeconds 0 0 $drillPlace.Detail
+                if (-not $AsJson) {
+                    Write-BRAVORestoreDrillStep `
+                        -Current $restoreDrillStepCurrent -Total $componentsToCheck.Count `
+                        -Name $componentName -Status WARN -DurationSeconds $spaceDurationSeconds `
+                        -ArchiveName $latestArchive.Name -IntegrityOk $true `
+                        -Reason $drillPlace.Detail
+                }
+                continue
+            }
+
+            $workingDirectory = Join-Path $drillPlace.Root ([guid]::NewGuid().ToString("N"))
+            [void](New-Item -ItemType Directory -Path $workingDirectory -Force)
+            Set-BRAVORestoreDrillDirectoryAcl -Path $workingDirectory
+            if (-not $AsJson) {
+                Write-BRAVOConsoleDetail -Message ("Каталог drill для {0}: {1}" -f $componentName, $drillPlace.Root)
             }
 
             $extractionResult = Invoke-BRAVOSevenZipExtraction `
@@ -558,7 +590,8 @@ try {
             } else {
                 Add-RestoreDrillResult PASS $componentName $latestArchive.Name $durationSeconds `
                     $extractedFiles.Count $extractedDirectories.Count (
-                    "успішно розпаковано й перевірено"
+                    "успішно розпаковано й перевірено" +
+                    $(if ($drillPlace.Fallback) { " (каталог drill: $($drillPlace.Root))" })
                 )
                 if (-not $AsJson) {
                     Write-BRAVORestoreDrillStep `
@@ -581,7 +614,7 @@ try {
                     -Reason $_.Exception.Message
             }
         } finally {
-            if (Test-Path -LiteralPath $workingDirectory) {
+            if ($null -ne $workingDirectory -and (Test-Path -LiteralPath $workingDirectory)) {
                 Remove-Item -LiteralPath $workingDirectory -Recurse -Force -ErrorAction SilentlyContinue
             }
         }

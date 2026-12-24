@@ -5,6 +5,7 @@
     PowerShellVersion = '3.0'
     FunctionsToExport = @(
         'New-BRAVODiskSpaceResult',
+        'Get-BRAVODiskSpaceEffectiveFloorGB',
         'Resolve-BRAVODiskSpaceStorageIdentity',
         'Get-BRAVODiskSpaceAccessState',
         'Get-BRAVODiskSpaceCapacityObservation',
