@@ -228,7 +228,9 @@ function Invoke-BRAVOMaintenanceClientCloseGate {
         [scriptblock]$MessageSender = { param($SessionId, $Title, $Message) Send-BRAVOWTSTextMessage -SessionId $SessionId -Title $Title -Message $Message },
         [scriptblock]$ProcessStopper = { param($ProcessId) Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue },
         [scriptblock]$ClockNow = { Get-Date },
-        [scriptblock]$Waiter = { param($Seconds) Start-Sleep -Seconds $Seconds }
+        # Мілісекунди, а не -Seconds: Start-Sleep -Seconds у Windows PowerShell 5.1
+        # приймає ціле число, тож крок 0,25 с округлився б до нуля (без паузи).
+        [scriptblock]$Waiter = { param($Seconds) Start-Sleep -Milliseconds ([int][Math]::Round(([double]$Seconds) * 1000)) }
     )
 
     $result = [pscustomobject]@{
@@ -353,7 +355,33 @@ function Invoke-BRAVOMaintenanceClientCloseGate {
     }
 
     # Фінальна перевірка (акцептанс #5): будь-що з ProcessNames, що лишилось, — CRITICAL.
+    #
+    # Stop-Process повертає керування, щойно процесу надіслано завершення, а з
+    # переліку процесів він зникає пізніше (великий BIS звільняє пам'ять не
+    # миттєво). Перевірка одразу після закриття приймала б такий процес за
+    # незакритий і скасовувала реставрацію. Тому зникнення процесів, яким ворота
+    # САМІ надіслали завершення, очікується: не довше $closeWaitLimitSeconds,
+    # крок $closeWaitStepSeconds, через ті самі шви -Waiter/-ClockNow. Кількість
+    # кроків теж обмежена — годинник, що стоїть (підставний), ворота не підвісить.
+    # Чекаємо лише на власноруч закриті PID: новий екземпляр BIS, відкритий за
+    # цей час, очікування не продовжує й не ховається — він лишається у
+    # StillRunning, як і процес, що за відведений час так і не завершився.
+    $closeWaitLimitSeconds = 15
+    $closeWaitStepSeconds = 0.25
+    $closeWaitMaxSteps = [int][Math]::Ceiling($closeWaitLimitSeconds / $closeWaitStepSeconds)
+    $closedProcessIds = @{}
+    foreach ($closedEntry in $result.ImmediateClosures) { $closedProcessIds[[int]$closedEntry.ProcessId] = $true }
+    foreach ($closedEntry in $result.ForcedClosures) { $closedProcessIds[[int]$closedEntry.ProcessId] = $true }
     $verifyInventory = @(Get-BRAVOClientGateInventory -ProcessNames $ProcessNames -ProcessProvider $ProcessProvider -SessionProvider $SessionProvider)
+    if ($closedProcessIds.Count -gt 0) {
+        $closeWaitStart = & $ClockNow
+        for ($closeWaitStep = 0; $closeWaitStep -lt $closeWaitMaxSteps; $closeWaitStep++) {
+            if (@($verifyInventory | Where-Object { $closedProcessIds.ContainsKey([int]$_.ProcessId) }).Count -eq 0) { break }
+            if (((& $ClockNow) - $closeWaitStart).TotalSeconds -ge $closeWaitLimitSeconds) { break }
+            [void](& $Waiter $closeWaitStepSeconds)
+            $verifyInventory = @(Get-BRAVOClientGateInventory -ProcessNames $ProcessNames -ProcessProvider $ProcessProvider -SessionProvider $SessionProvider)
+        }
+    }
     foreach ($entry in $verifyInventory) {
         [void]$result.StillRunning.Add($entry)
     }

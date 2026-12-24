@@ -4148,6 +4148,11 @@ function Move-BRAVOLogWithSequence {
         ($RelativeDirectory.Trim('\', '/') + '\')
     }
     $attemptsUsed = 0
+    # Чи остання відмова Move-Item — «файл зайнятий іншим процесом»
+    # (ERROR_SHARING_VIOLATION 32 / ERROR_LOCK_VIOLATION 33 за HResult, а не
+    # за локалізованим текстом). Потрапляє в результат як Busy: профіль
+    # -RecoverServices за ним відрізняє зайнятий trace від справжнього збою.
+    $lastErrorBusy = $false
     $buildResult = {
         param(
             [string]$Status,
@@ -4170,6 +4175,7 @@ function Move-BRAVOLogWithSequence {
             Sequence = $Sequence
             Attempts = $attemptsUsed
             Error = $ErrorText
+            Busy = ($Status -eq 'ERROR' -and [bool]$lastErrorBusy)
         }
     }
 
@@ -4268,6 +4274,7 @@ function Move-BRAVOLogWithSequence {
         }
         if ($null -eq $destinationPath) {
             $lastError = "не вдалося підібрати вільне ім'я для $sourceName у $DestinationDirectory"
+            $lastErrorBusy = $false
             break
         }
 
@@ -4294,6 +4301,13 @@ function Move-BRAVOLogWithSequence {
             return (& $buildResult 'MOVED' $destinationName $destinationPath $originalLength ([int64]$movedItem.Length) $destinationSequence $null)
         } catch {
             $lastError = $_.Exception.Message
+            $lastErrorBusy = $false
+            for ($busyException = $_.Exception; $null -ne $busyException; $busyException = $busyException.InnerException) {
+                if ($busyException -is [System.IO.IOException] -and @(32, 33) -contains ([int]$busyException.HResult -band 0xFFFF)) {
+                    $lastErrorBusy = $true
+                    break
+                }
+            }
             if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) {
                 # Джерела вже немає — повторна спроба нічого не виправить,
                 # лише замінить справжню причину на "файл не знайдено".
@@ -10624,8 +10638,9 @@ $stopServicesWarningsBefore = $script:BRAVOWarningCount
 $stopServicesErrorsBefore = $script:BRAVOErrorLogCount
 
 # Ownership-маркер зупинки служб — ПЕРЕД першою зупинкою. Якщо процес
-# загине жорстко (kill/живлення) до finally, Health-watchdog за
-# осиротілим маркером підніме РІВНО ці служби; ручні зупинки
+# загине жорстко (kill/живлення) до finally, задача BRAVO_SERVICE_RECOVERY
+# (перейняття осиротілого маркера без restartSuppressed, 5.3.0-rc.3) або
+# Health-watchdog за осиротілим маркером підніме РІВНО ці служби; ручні зупинки
 # техпідтримки (без маркера) BRAVO не чіпає ніколи. Збій запису маркера
 # абортує зупинку (fail-closed): без маркера аварія знову була б
 # «мовчазною» — служби б лишились лежати без сліду власника.

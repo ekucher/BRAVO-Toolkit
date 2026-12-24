@@ -4885,7 +4885,7 @@ try {
         $probeSystemAst = [Management.Automation.Language.Parser]::ParseInput(
             [IO.File]::ReadAllText((Join-Path $RepositoryRoot 'modules\BRAVO.System\BRAVO.System.psm1'), [Text.Encoding]::UTF8), [ref]$null, [ref]$null)
         $probeSystemWanted = @(
-            'Write-BRAVOStateTemporaryText', 'Write-BRAVOStateFileAtomic', 'Get-BRAVOCurrentProcessStartTimeText',
+            'Write-BRAVOStateTemporaryText', 'Write-BRAVOStateFileAtomic', 'Sync-BRAVOStateFileToDisk', 'Get-BRAVOCurrentProcessStartTimeText',
             'Test-BRAVOServiceQuiescenceStateOwnedByCurrentProcess', 'Write-BRAVOServiceQuiescenceState',
             'Read-BRAVOServiceQuiescenceState', 'Clear-BRAVOServiceQuiescenceState', 'Set-BRAVOServiceQuiescenceRestartSuppressed',
             'New-BRAVOServiceStartTypeSnapshot', 'Suspend-BRAVOServiceAutostart', 'Restore-BRAVOServiceStartTypeSnapshot',

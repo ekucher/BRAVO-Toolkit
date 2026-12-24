@@ -1171,6 +1171,206 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
             -Name 'ServiceRecovery/RecoverServicesLockWithoutWaiting' `
             -Failure "#314 FR-3 крок 3: Enter-BRAVOMaintenanceOperationLock -NoWait робить рівно одну спробу без очікування й без рядків журналу; помилка: '$recoverLockError'; очікувань: $recoverLockSleeps; рядків журналу: $recoverLockLogs"
 
+        # --- 5.3.0-rc.3: перейняття осиротілого маркера (матриця умов) ---
+        # Convert-BRAVOServiceRecoveryOrphanedOwnConditions лише обчислює:
+        # 0 / 1 / N служб і всі заборонені випадки — напряму над функцією.
+        $takeoverText = @($recoverProfileAst.EndBlock.Statements | Where-Object {
+                $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Convert-BRAVOServiceRecoveryOrphanedOwnConditions'
+            } | ForEach-Object { $_.Extent.Text }) -join "`n"
+        $takeoverChecks = New-Object System.Collections.Generic.List[string]
+        if ([string]::IsNullOrWhiteSpace($takeoverText)) {
+            $takeoverChecks.Add('немає функції Convert-BRAVOServiceRecoveryOrphanedOwnConditions')
+        } else {
+            . ([scriptblock]::Create($takeoverText))
+            $takeoverNames = @{ Bravo = 'BRAVO'; ExchangeApi = 'exchangAPI'; BravoWeb = 'BravoWeb' }
+            $takeoverConditions = {
+                # Специфікація: 'Ключ=Condition/Status[/Held]' через ';'.
+                param([string]$Spec)
+                $conditions = @{}
+                foreach ($part in @($Spec -split ';' | Where-Object { $_ })) {
+                    $key, $value = $part -split '=', 2
+                    $fields = @($value -split '/')
+                    $conditions[$key] = [pscustomobject]@{ Name = $takeoverNames[$key]; Condition = $fields[0]; Status = $fields[1]; HeldByBravo = ($fields.Count -gt 2 -and $fields[2] -eq 'Held') }
+                }
+                return $conditions
+            }
+            $takeoverForeign = {
+                param([string]$Owner, [bool]$OwnerAlive, [bool]$RestartSuppressed, [string[]]$RestartIntentNames, [object[]]$HeldSnapshot, [bool]$Present = $true)
+                [pscustomobject]@{ Present = $Present; OwnerAlive = $OwnerAlive; Owner = $Owner; RestartSuppressed = $RestartSuppressed; RestartIntentNames = @($RestartIntentNames); HeldSnapshot = @($HeldSnapshot) }
+            }
+            $takeoverAllOwned = 'Bravo=OwnedByBravo/Stopped;ExchangeApi=OwnedByBravo/Stopped;BravoWeb=OwnedByBravo/Stopped'
+            $takeoverAllNames = @('BRAVO', 'exchangAPI', 'BravoWeb')
+            $takeoverSnapshot = @([pscustomobject]@{ Name = 'BRAVO'; StartMode = 'Automatic' })
+            $takeoverCases = @(
+                @{ Name = 'Maintenance, 3 служби'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = 'Bravo,BravoWeb,ExchangeApi' },
+                @{ Name = 'Maintenance, 1 служба'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false @('exchangAPI') @()); Spec = 'Bravo=Running/Running;ExchangeApi=OwnedByBravo/Stopped;BravoWeb=Running/Running'; Expected = 'ExchangeApi' },
+                @{ Name = 'Maintenance, 0 служб з наміром'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false @() @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'Maintenance, намір лише в однієї з трьох'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false @('BravoWeb') @()); Spec = $takeoverAllOwned; Expected = 'BravoWeb' },
+                @{ Name = 'власний профіль (як і раніше)'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE_RECOVER' $false $false $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = 'Bravo,BravoWeb,ExchangeApi' },
+                @{ Name = 'Maintenance, restartSuppressed'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $true $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'Maintenance, власник живий'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $true $false $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'Maintenance, знімок типів непорожній'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames $takeoverSnapshot); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'Maintenance, suppressed і знімок'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $true $takeoverAllNames $takeoverSnapshot); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'DataRestore без suppressed'; Foreign = (& $takeoverForeign 'BRAVO_DATA_RESTORE' $false $false $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'DataRestore suppressed'; Foreign = (& $takeoverForeign 'BRAVO_DATA_RESTORE' $false $true $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'невідомий власник'; Foreign = (& $takeoverForeign 'BRAVO_HEALTH' $false $false $takeoverAllNames @()); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'маркера немає'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @() $false); Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'контекст $null'; Foreign = $null; Spec = $takeoverAllOwned; Expected = '' },
+                @{ Name = 'Maintenance, служба утримується в Disabled (HeldByBravo)'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @()); Spec = 'Bravo=OwnedByBravo/Stopped/Held;ExchangeApi=OwnedByBravo/Stopped'; Expected = 'ExchangeApi' },
+                @{ Name = 'Maintenance, служба Disabled оператором'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @()); Spec = 'Bravo=Disabled/Stopped;ExchangeApi=Disabled/Stopped;BravoWeb=Disabled/Stopped'; Expected = '' },
+                @{ Name = 'Maintenance, служба вже працює чи призупинена'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @()); Spec = 'Bravo=Running/Running;ExchangeApi=OwnedByBravo/Paused;BravoWeb=Pending/StartPending'; Expected = '' },
+                @{ Name = 'Maintenance, стан служби невідомий'; Foreign = (& $takeoverForeign 'BRAVO_MAINTENANCE' $false $false $takeoverAllNames @()); Spec = 'Bravo=Unknown/Stopped'; Expected = '' }
+            )
+            foreach ($takeoverCase in $takeoverCases) {
+                $takeoverCaseConditions = & $takeoverConditions $takeoverCase.Spec
+                $takeoverBefore = @{}
+                foreach ($takeoverKey in @($takeoverCaseConditions.Keys)) { $takeoverBefore[$takeoverKey] = [string]$takeoverCaseConditions[$takeoverKey].Condition }
+                $takeoverTaken = @(Convert-BRAVOServiceRecoveryOrphanedOwnConditions -Conditions $takeoverCaseConditions -Foreign $takeoverCase.Foreign)
+                $takeoverActual = (@($takeoverTaken | Sort-Object) -join ',')
+                if ($takeoverActual -cne $takeoverCase.Expected) {
+                    $takeoverChecks.Add("$($takeoverCase.Name): очікувалось перейняти [$($takeoverCase.Expected)], отримано [$takeoverActual]")
+                }
+                foreach ($takeoverKey in @($takeoverCaseConditions.Keys)) {
+                    $takeoverExpectedCondition = if ($takeoverTaken -contains $takeoverKey) { 'Failed' } else { $takeoverBefore[$takeoverKey] }
+                    if ([string]$takeoverCaseConditions[$takeoverKey].Condition -cne $takeoverExpectedCondition) {
+                        $takeoverChecks.Add("$($takeoverCase.Name): стан $takeoverKey мав бути $takeoverExpectedCondition, отримано $($takeoverCaseConditions[$takeoverKey].Condition)")
+                    }
+                }
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($takeoverChecks.Count -eq 0) `
+            -Name 'ServiceRecovery/OrphanedMarkerTakeoverMatrix' `
+            -Failure "5.3.0-rc.3: осиротілий маркер переймається лише коли власник — BRAVO_MAINTENANCE чи BRAVO_MAINTENANCE_RECOVER, він мертвий, restartSuppressed = false, знімок типів порожній, а служба зупинена, не утримується в Disabled і має намір запуску; маркер DataRestore, suppressed, живий і з непорожнім знімком — ніколи. Розбіжності: $($takeoverChecks -join ' | ')"
+
+        # --- 5.3.0-rc.3: зайнятий trace-файл ---
+        # Move-BRAVOLogWithSequence над справжнім файлом, який тримає відкритим
+        # інший дескриптор без спільного доступу: результат ERROR з Busy = $true
+        # (за HResult, не за локалізованим текстом); інша відмова — Busy = $false.
+        $traceBusyFunctionNames = @('Move-BRAVOLogWithSequence', 'Write-BRAVOLogRotationMessage', 'Get-BRAVONextLogSequence')
+        $traceBusyFunctionTexts = @($recoverRuntimeAst.FindAll({
+                    param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $traceBusyFunctionNames -contains $node.Name
+                }, $true) | ForEach-Object { $_.Extent.Text })
+        $traceBusyChecks = New-Object System.Collections.Generic.List[string]
+        if ($traceBusyFunctionTexts.Count -ne $traceBusyFunctionNames.Count) {
+            $traceBusyChecks.Add("у runtime знайдено $($traceBusyFunctionTexts.Count) з $($traceBusyFunctionNames.Count) функцій ротації")
+        } else {
+            $traceBusyRoot = Join-Path $recoverRoot 'trace busy тест'
+            $traceBusyHandle = $null
+            try {
+                foreach ($traceBusyFunctionText in $traceBusyFunctionTexts) { . ([scriptblock]::Create($traceBusyFunctionText)) }
+                function Get-BRAVOFileLockingProcess { param([string]$Path) return @() }
+                [void][IO.Directory]::CreateDirectory($traceBusyRoot)
+                $traceBusySource = Join-Path $traceBusyRoot 'TraceSRV.out'
+                $traceBusyDestination = Join-Path $traceBusyRoot 'Trace'
+                [IO.File]::WriteAllText($traceBusySource, 'self-test trace')
+                $traceBusyMessages = New-Object System.Collections.Generic.List[string]
+                $traceBusyLogger = { param($Message, $Level) $traceBusyMessages.Add("$Level $Message") }
+                $traceBusyHandle = [IO.File]::Open($traceBusySource, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $traceBusyResult = Move-BRAVOLogWithSequence -SourcePath $traceBusySource -DestinationDirectory $traceBusyDestination `
+                    -LogicalBaseName 'TraceSRV' -NamingPolicy 'Timestamp' -RetryCount 2 -RetryDelaySeconds 0 -Logger $traceBusyLogger
+                if ([string]$traceBusyResult.Status -cne 'ERROR' -or -not [bool]$traceBusyResult.Busy -or [int]$traceBusyResult.Attempts -ne 2) {
+                    $traceBusyChecks.Add("зайнятий файл: очікувалось Status=ERROR, Busy=True, Attempts=2; отримано Status=$($traceBusyResult.Status), Busy=$($traceBusyResult.Busy), Attempts=$($traceBusyResult.Attempts)")
+                }
+                if (-not [IO.File]::Exists($traceBusySource)) { $traceBusyChecks.Add('зайнятий файл мав лишитись на місці') }
+                $traceBusyHandle.Dispose()
+                $traceBusyHandle = $null
+                $traceBusyReleased = Move-BRAVOLogWithSequence -SourcePath $traceBusySource -DestinationDirectory $traceBusyDestination `
+                    -LogicalBaseName 'TraceSRV' -NamingPolicy 'Timestamp' -RetryCount 2 -RetryDelaySeconds 0 -Logger $traceBusyLogger
+                if ([string]$traceBusyReleased.Status -cne 'MOVED' -or [bool]$traceBusyReleased.Busy) {
+                    $traceBusyChecks.Add("звільнений файл: очікувалось Status=MOVED, Busy=False; отримано Status=$($traceBusyReleased.Status), Busy=$($traceBusyReleased.Busy)")
+                }
+                # Інша відмова (колізія імені за політикою Original) — не «зайнятий».
+                $traceBusyCollisionSource = Join-Path $traceBusyRoot 'exchangAPI.log'
+                [IO.File]::WriteAllText($traceBusyCollisionSource, 'self-test log')
+                [IO.File]::WriteAllText((Join-Path $traceBusyDestination 'exchangAPI.log'), 'self-test log, уже в призначенні')
+                $traceBusyCollision = Move-BRAVOLogWithSequence -SourcePath $traceBusyCollisionSource -DestinationDirectory $traceBusyDestination `
+                    -NamingPolicy 'Original' -RetryCount 2 -RetryDelaySeconds 0 -Logger $traceBusyLogger
+                if ([string]$traceBusyCollision.Status -cne 'ERROR' -or [bool]$traceBusyCollision.Busy) {
+                    $traceBusyChecks.Add("колізія імені: очікувалось Status=ERROR, Busy=False; отримано Status=$($traceBusyCollision.Status), Busy=$($traceBusyCollision.Busy)")
+                }
+            } catch {
+                $traceBusyChecks.Add("виняток: $($_.Exception.Message)")
+            } finally {
+                if ($null -ne $traceBusyHandle) { $traceBusyHandle.Dispose() }
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($traceBusyChecks.Count -eq 0) `
+            -Name 'ServiceRecovery/LogMoveReportsBusyFile' `
+            -Failure "5.3.0-rc.3: Move-BRAVOLogWithSequence позначає відмову «файл зайнятий іншим процесом» (ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION) як Busy у результаті; інші відмови й успіх — Busy = False. Розбіжності: $($traceBusyChecks -join ' | ')"
+
+        # Нічний Maintenance (без -TraceBusyIsWarning) — без змін: зайнятий
+        # trace лишається критичною помилкою, повтори — з конфігурації прогону,
+        # рядок ERROR пишеться одразу. З прапорцем — WARNING і 2 спроби / 1 с.
+        $traceNightlyText = ''
+        $traceNightlyCyclePath = Join-Path $root 'modules\BRAVO.Maintenance\BRAVO.Maintenance.ServiceCycle.ps1'
+        if (Test-Path -LiteralPath $traceNightlyCyclePath -PathType Leaf) {
+            $traceNightlyAst = [Management.Automation.Language.Parser]::ParseInput([IO.File]::ReadAllText($traceNightlyCyclePath, [Text.Encoding]::UTF8), [ref]$null, [ref]$null)
+            $traceNightlyText = @($traceNightlyAst.EndBlock.Statements | Where-Object {
+                    $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Invoke-BRAVOMaintenanceServiceLogProcessing'
+                } | ForEach-Object { $_.Extent.Text }) -join "`n"
+        }
+        $traceNightlyChecks = New-Object System.Collections.Generic.List[string]
+        if ([string]::IsNullOrWhiteSpace($traceNightlyText)) {
+            $traceNightlyChecks.Add('немає функції Invoke-BRAVOMaintenanceServiceLogProcessing')
+        } else {
+            $traceNightlyCriticalBefore = Get-Variable -Name criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue
+            try {
+                $traceNightlyRun = {
+                    param([bool]$RecoverProfile)
+                    $traceNightlyEvents = New-Object System.Collections.Generic.List[string]
+                    function Write-Log { param([string]$Message, [string]$Level = 'INFO') $traceNightlyEvents.Add("LOG-$Level $Message") }
+                    function Send-SlackAlert { param([string]$Message, [switch]$IsCritical, [string]$Severity) $traceNightlyEvents.Add('ALERT') }
+                    function Get-Service { param([string]$Name, $ErrorAction) return [pscustomobject]@{ Name = $Name; Status = 'Stopped' } }
+                    function Invoke-BRAVOTraceRotation {
+                        param($Sources, $DestinationDirectory, $RetryCount, $RetryDelaySeconds, $Logger)
+                        $traceNightlyEvents.Add("ROTATE $RetryCount/$RetryDelaySeconds")
+                        [void](& $Logger 'ПОМИЛКА: self-test: trace зайнятий' 'ERROR')
+                        $traceNightlyEvents.Add('ROTATE-END')
+                        return [pscustomobject]@{ Moved = 0; Errors = 1; Results = @([pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceSRV.out'; Busy = $true }) }
+                    }
+                    . ([scriptblock]::Create($traceNightlyText))
+                    $MoveRetryCount = 3
+                    $MoveRetryDelaySeconds = 5
+                    $TRACE_DIR = Join-Path $recoverRoot 'Trace'
+                    $traceOutSources = @()
+                    $bravoLogRotationLogger = { param($Message, $Level) Write-Log -Message $Message -Level $Level }
+                    $script:criticalErrorOccurred = $false
+                    $traceNightlySet = [pscustomobject]@{
+                        Bravo = [pscustomobject]@{ Key = 'Bravo'; Name = 'BRAVO'; Managed = $true; Disabled = $false }
+                        ExchangeApi = [pscustomobject]@{ Key = 'ExchangeApi'; Name = 'exchangAPI'; Managed = $false; Disabled = $false }
+                        BravoWeb = [pscustomobject]@{ Key = 'BravoWeb'; Name = 'BravoWeb'; Managed = $false; Disabled = $false }
+                    }
+                    $traceNightlyCounters = @{ TraceOutputProcessed = $false; TraceOutputProcessedCount = 0 }
+                    if ($RecoverProfile) {
+                        Invoke-BRAVOMaintenanceServiceLogProcessing -ServiceSet $traceNightlySet -TraceAllowed $true -Counters $traceNightlyCounters -TraceBusyIsWarning $true
+                    } else {
+                        Invoke-BRAVOMaintenanceServiceLogProcessing -ServiceSet $traceNightlySet -TraceAllowed $true -Counters $traceNightlyCounters
+                    }
+                    [pscustomobject]@{ Critical = [bool]$script:criticalErrorOccurred; Events = @($traceNightlyEvents) }
+                }
+                $traceNightlyResult = & $traceNightlyRun $false
+                $traceNightlyEventsText = @($traceNightlyResult.Events) -join ' | '
+                if (-not $traceNightlyResult.Critical) { $traceNightlyChecks.Add('нічний прогін: зайнятий trace мав лишитись критичною помилкою') }
+                if (-not $traceNightlyEventsText.Contains('ROTATE 3/5 | LOG-ERROR ПОМИЛКА: self-test: trace зайнятий | ROTATE-END')) { $traceNightlyChecks.Add("нічний прогін: очікувались повтори 3/5 і негайний рядок ERROR; події: $traceNightlyEventsText") }
+                if ($traceNightlyEventsText.Contains('LOG-WARNING')) { $traceNightlyChecks.Add("нічний прогін: WARNING не очікувався; події: $traceNightlyEventsText") }
+                $traceProfileResult = & $traceNightlyRun $true
+                $traceProfileEventsText = @($traceProfileResult.Events) -join ' | '
+                if ($traceProfileResult.Critical) { $traceNightlyChecks.Add('профіль: зайнятий trace не мав стати критичною помилкою') }
+                if (-not $traceProfileEventsText.Contains('ROTATE 2/1 | ROTATE-END | LOG-WARNING ПОМИЛКА: self-test: trace зайнятий | LOG-WARNING Trace-файл(и) зайнято іншим процесом, не переміщено: TraceSRV.out.')) { $traceNightlyChecks.Add("профіль: очікувались 2 спроби / 1 с і лише WARNING; події: $traceProfileEventsText") }
+                if ($traceProfileEventsText.Contains('LOG-ERROR') -or $traceProfileEventsText.Contains('ALERT')) { $traceNightlyChecks.Add("профіль: ERROR чи критичне сповіщення не очікувались; події: $traceProfileEventsText") }
+            } catch {
+                $traceNightlyChecks.Add("виняток: $($_.Exception.Message)")
+            } finally {
+                if ($null -ne $traceNightlyCriticalBefore) { $script:criticalErrorOccurred = $traceNightlyCriticalBefore.Value } else { Remove-Variable -Name criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue }
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($traceNightlyChecks.Count -eq 0) `
+            -Name 'ServiceRecovery/BusyTraceCriticalAtNightWarningInRecoverProfile' `
+            -Failure "5.3.0-rc.3: зайнятий trace-файл у нічному Maintenance — як і раніше критична помилка з повторами прогону; з -TraceBusyIsWarning (профіль -RecoverServices) — WARNING, 2 спроби з паузою 1 с, без criticalErrorOccurred. Розбіжності: $($traceNightlyChecks -join ' | ')"
+
         # --- Профіль у дочірньому процесі ---
         $recoverProbeScript = @'
 param([string]$RepositoryRoot, [string]$ProbeRoot)
@@ -1222,10 +1422,12 @@ function Get-BRAVOManagedServiceCondition {
     param([string]$Name)
     $probeStatus = [string]$script:ProbeServices[$Name]
     $probeMode = [string]$script:ProbeStartModes[$Name]
-    $probeCondition = if ($probeMode -eq 'Disabled') { 'Disabled' } elseif ($probeStatus -eq 'Running') { 'Running' } elseif (@('StartPending', 'StopPending', 'ContinuePending', 'PausePending') -contains $probeStatus) { 'Pending' } elseif (@($script:ProbeMarkerNames) -contains $Name) { 'OwnedByBravo' } else { 'Failed' }
+    # ProbeHeldNames: служба тимчасово Disabled самим BRAVO (знімок типу в маркері, #297).
+    $probeHeld = (@($script:ProbeHeldNames) -contains $Name)
+    $probeCondition = if ($probeHeld) { 'OwnedByBravo' } elseif ($probeMode -eq 'Disabled') { 'Disabled' } elseif ($probeStatus -eq 'Running') { 'Running' } elseif (@('StartPending', 'StopPending', 'ContinuePending', 'PausePending') -contains $probeStatus) { 'Pending' } elseif (@($script:ProbeMarkerNames) -contains $Name) { 'OwnedByBravo' } else { 'Failed' }
     $probeExitCode = 0
     if ($script:ProbeExitCodes.ContainsKey($Name)) { $probeExitCode = $script:ProbeExitCodes[$Name] }
-    return [pscustomobject]@{ Name = $Name; Exists = $true; StartMode = $probeMode; Status = $probeStatus; ExitCode = $probeExitCode; ServiceSpecificExitCode = 0; Condition = $probeCondition }
+    return [pscustomobject]@{ Name = $Name; Exists = $true; StartMode = $probeMode; Status = $probeStatus; ExitCode = $probeExitCode; ServiceSpecificExitCode = 0; Condition = $probeCondition; HeldByBravo = $probeHeld }
 }
 function Invoke-ServiceStateChange {
     param([string]$Name, [string]$DesiredStatus, [int]$TimeoutSeconds, [int]$PollIntervalSeconds, [switch]$Force)
@@ -1287,7 +1489,18 @@ function Resolve-BRAVONotificationRoute {
 }
 function New-MaintenanceNotificationMessage { param($Title, $TitleEmoji, $Duration, $DurationLabel, $StatusLines, $Details, $LogPath, $Severity) return ('{0}|{1}' -f $Severity, $Title) }
 function Invoke-NotificationWebhook { param([string]$Message, [string]$WebhookUrl) Add-ProbeEvent ('NOTIFY ' + $Message) }
-function Invoke-BRAVOTraceRotation { param($Sources, $DestinationDirectory, $RetryCount, $RetryDelaySeconds, $Logger) Add-ProbeEvent 'TRACE-ROTATION'; return [pscustomobject]@{ Moved = 1; Errors = 0 } }
+function Invoke-BRAVOTraceRotation {
+    param($Sources, $DestinationDirectory, $RetryCount, $RetryDelaySeconds, $Logger)
+    Add-ProbeEvent 'TRACE-ROTATION'
+    $script:ProbeTraceRetrySeen = ('{0}/{1}' -f $RetryCount, $RetryDelaySeconds)
+    # ProbeTraceRotationResult: відмова ротації trace — рядок ERROR через -Logger
+    # (як Move-BRAVOLogWithSequence) і підсумок з Results (Status/Busy/SourceName).
+    if ($null -ne $script:ProbeTraceRotationResult) {
+        [void](& $Logger 'ПОМИЛКА: self-test: trace не переміщено' 'ERROR')
+        return $script:ProbeTraceRotationResult
+    }
+    return [pscustomobject]@{ Moved = 1; Errors = 0 }
+}
 function Invoke-BRAVOExchangeApiLogRotation { param($SourceDirectory, $DestinationDirectory, $Patterns, $RetryCount, $RetryDelaySeconds, $Logger) Add-ProbeEvent 'EXCHANGE-ROTATION'; if ($script:ProbeExternalStartDuringLogs) { $script:ProbeServices['exchangAPI'] = 'Running' }; return [pscustomobject]@{ Found = 1; Moved = 1; Errors = [int]$script:ProbeExchangeRotationErrors } }
 function Invoke-BRAVOApacheLogRotation { param($SourceDirectory, $DestinationDirectory, $Filter, $RetryCount, $RetryDelaySeconds, $Logger) Add-ProbeEvent 'APACHE-ROTATION'; return [pscustomobject]@{ Moved = 1; Errors = 0 } }
 function Invoke-BRAVOWebApplicationLogRotation { param($SourceDirectory, $DestinationDirectory, $Filter, $RetryCount, $RetryDelaySeconds, $Logger) Add-ProbeEvent 'WEBAPP-ROTATION'; return [pscustomobject]@{ Moved = 1; Errors = 0 } }
@@ -1372,10 +1585,101 @@ $probeScenarios = [ordered]@{
         $script:ProbeMarkerNames = @('exchangAPI')
         $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE_RECOVER'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
     }
-    'RSOrphanForeignMarker' = {
+    # 5.3.0-rc.3 (рішення власника): маркер мертвого нічного Maintenance без
+    # restartSuppressed і без знімка типів переймається — 1 служба / N служб.
+    'RSOrphanMaintenanceMarker' = {
         $script:ProbeServices['exchangAPI'] = 'Stopped'
         $script:ProbeMarkerNames = @('exchangAPI')
         $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceMarkerAll' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'; $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeServices['BravoWeb'] = 'Stopped'
+        $script:ProbeMarkerNames = @('BRAVO', 'exchangAPI', 'BravoWeb')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('BRAVO', 'exchangAPI', 'BravoWeb'); HeldSnapshot = @() }
+    }
+    # Заборонені випадки: жодної служби з наміром запуску (0 служб),
+    # restartSuppressed, живий власник, непорожній знімок типів, маркер
+    # DataRestore, служба ще утримується в Disabled, гейт цілісності моделі.
+    'RSOrphanMaintenanceNoIntent' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @(); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceSuppressed' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $true; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceOwnerAlive' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $true; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceSnapshotHeld' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @([pscustomobject]@{ Name = 'exchangAPI'; StartMode = 'Automatic' }) }
+    }
+    'RSOrphanMaintenanceServiceHeld' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI'); $script:ProbeHeldNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceOperatorDisabled' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeStartModes['exchangAPI'] = 'Disabled'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanDataRestoreMarker' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_DATA_RESTORE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+    }
+    'RSOrphanMaintenanceIntegrityGate' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @() }
+        $script:modelIntegrityEstablished = $false
+    }
+    # Маркер Maintenance, який перейняти не можна (знімок типів не повернено),
+    # поруч зі службою, що впала сама: під lock-ом профіль не втручається.
+    'RSOrphanMaintenanceSnapshotHeldOtherFailed' = {
+        $script:ProbeServices['exchangAPI'] = 'Stopped'; $script:ProbeServices['BravoWeb'] = 'Stopped'
+        $script:ProbeMarkerNames = @('exchangAPI')
+        $script:ProbeForeignContext = [pscustomobject]@{ Present = $true; OwnerAlive = $false; Owner = 'BRAVO_MAINTENANCE'; RestartSuppressed = $false; RestartIntentNames = @('exchangAPI'); HeldSnapshot = @([pscustomobject]@{ Name = 'exchangAPI'; StartMode = 'Automatic' }) }
+    }
+    # 5.3.0-rc.3: зайнятий trace-файл у профілі — WARNING, а не код 60.
+    'RSBravoFailedTraceBusy' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'
+        $script:ProbeTraceRotationResult = [pscustomobject]@{ Moved = 0; Errors = 1; Results = @([pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceSRV.out'; Busy = $true }) }
+    }
+    'RSBravoFailedTraceBusyTwo' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'
+        $script:ProbeTraceRotationResult = [pscustomobject]@{ Moved = 1; Errors = 2; Results = @([pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceSRV.out'; Busy = $true }, [pscustomobject]@{ Status = 'MOVED'; SourceName = 'Other.out'; Busy = $false }, [pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceBIS.out'; Busy = $true }) }
+    }
+    'RSBravoFailedTraceOtherError' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'
+        $script:ProbeTraceRotationResult = [pscustomobject]@{ Moved = 0; Errors = 1; Results = @([pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceSRV.out'; Busy = $false }) }
+    }
+    'RSBravoFailedTraceBusyAndOtherError' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'
+        $script:ProbeTraceRotationResult = [pscustomobject]@{ Moved = 0; Errors = 2; Results = @([pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceSRV.out'; Busy = $true }, [pscustomobject]@{ Status = 'ERROR'; SourceName = 'TraceBIS.out'; Busy = $false }) }
+    }
+    'RSBravoFailedTraceErrorWithoutResults' = {
+        $script:ProbeServices['BRAVO'] = 'Stopped'
+        $script:ProbeTraceRotationResult = [pscustomobject]@{ Moved = 0; Errors = 1 }
+    }
+    # #297 у профілі: підсумок самовідновлення типів запуску — у добовий журнал,
+    # RepairFailed — ще й сповіщенням (без повтору на наступному тику).
+    'RSStartModeRepaired' = {
+        $script:startModeRepairResult = [pscustomobject]@{ Status = 'Repaired'; Owner = 'BRAVO_MAINTENANCE'; Snapshot = @(); Restored = @('exchangAPI=Automatic'); Failed = @(); Foreign = @() }
+    }
+    'RSStartModeRepairFailed' = {
+        $script:startModeRepairResult = [pscustomobject]@{ Status = 'RepairFailed'; Owner = 'BRAVO_MAINTENANCE'; Snapshot = @(); Restored = @(); Failed = @('exchangAPI: self-test'); Foreign = @() }
+        $script:ProbeRunTwice = $true
+    }
+    'RSStartModeRepairNoMarker' = {
+        $script:startModeRepairResult = [pscustomobject]@{ Status = 'NoMarker'; Owner = $null; Snapshot = @(); Restored = @(); Failed = @(); Foreign = @() }
     }
     'RSPauseNotElapsed' = {
         $script:ProbeServices['exchangAPI'] = 'Stopped'
@@ -1449,6 +1753,11 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             $script:ProbeStartModes = @{ 'BRAVO' = 'Automatic'; 'exchangAPI' = 'Automatic'; 'BravoWeb' = 'Manual' }
             $script:ProbeExitCodes = @{}
             $script:ProbeMarkerNames = @()
+            $script:ProbeHeldNames = @()
+            $script:ProbeTraceRotationResult = $null
+            $script:ProbeTraceRetrySeen = $null
+            $script:ProbeRunTwice = $false
+            $script:startModeRepairResult = $null
             $script:ProbeStartFailures = @()
             $script:ProbeStopFailures = @()
             $script:ProbeExchangeRotationErrors = 0
@@ -1524,6 +1833,11 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             if ($null -ne $script:ProbeRestorePending) { $automaticRestoreDue = [bool]$script:ProbeRestorePending }
 
             $probeExitCode = Invoke-BRAVOMaintenanceRecoverServicesProfile -ForceRestore:$script:ProbeForceRestore -RunMissedRestoreOnly:$script:ProbeRunMissedRestoreOnly
+            # ProbeRunTwice: другий тик з тим самим станом (повтори рядків і сповіщень).
+            if ($script:ProbeRunTwice) {
+                Add-ProbeEvent 'SECOND-TICK'
+                $probeExitCode = Invoke-BRAVOMaintenanceRecoverServicesProfile -ForceRestore:$script:ProbeForceRestore -RunMissedRestoreOnly:$script:ProbeRunMissedRestoreOnly
+            }
             $probeLogFiles = @()
             if (Test-Path -LiteralPath $LOG_DIR -PathType Container) { $probeLogFiles = @([IO.Directory]::GetFiles($LOG_DIR) | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object) }
             $probeLogText = ''
@@ -1542,6 +1856,8 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
                 QueuedCritical = $script:CriticalErrorsList.Count
                 DeliveredCritical = [int]$script:maintenanceDeliveredCriticalAlertCount
                 OwnLogUploadSuppressed = [bool]$script:maintenanceOwnLogUploadAttempted
+                TraceRetrySeen = [string]$script:ProbeTraceRetrySeen
+                CriticalOccurred = [bool]$script:criticalErrorOccurred
                 # B-1 (#433): зміст фільтра, яким Get-BRAVOServiceRecoveryScmEvent
                 # покликав Get-WinEvent — щоб перевірити журнал/провайдер/EventID,
                 # а не лише форму результату.
@@ -1830,10 +2146,97 @@ foreach ($probeScenarioName in @($probeScenarios.Keys)) {
             param($Result) ([string]$Result.LogText).Contains('[INFO] Перейнято ownership-маркер аварійно перерваного прогону BRAVO_MAINTENANCE_RECOVER: служби exchangAPI')
         } 'ServiceRecovery/RecoverServicesTakesOverOwnOrphanedMarker' `
             "Рев'ю PR #432 (B-P3-1): маркер BRAVO_MAINTENANCE_RECOVER мертвого процесу (без restartSuppressed і знімка) — служба знову впала, профіль її піднімає"
-        & $recoverCheck 'RSOrphanForeignMarker' 0 @() '' {
-            param($Result) @($Result.Events) -contains 'HOST Відновлення служб: впалих керованих служб немає'
-        } 'ServiceRecovery/RecoverServicesLeavesForeignOrphanedMarker' `
-            "Рев'ю PR #432 (B-P3-1): маркер мертвого нічного Maintenance не переймається — службою займається Health-watchdog"
+        # 5.3.0-rc.3 (рішення власника): осиротілий маркер нічного Maintenance
+        # переймається за тих самих умов — служби піднімає сама задача, а не
+        # Health-watchdog (до 4 год). 1 служба і N служб.
+        & $recoverCheck 'RSOrphanMaintenanceMarker' 0 @(
+            $recoverLock; 'SCM-READ'; (& $recoverMarker @('exchangAPI'))
+            'EXCHANGE-ROTATION'; 'START exchangAPI'; 'RECOVERY-STATE-WRITE'; 'MARKER-CLEAR'; $recoverRecovered; 'LOCK-EXIT'
+        ) $recoverLogName {
+            param($Result) ([string]$Result.LogText).Contains('[INFO] Перейнято ownership-маркер аварійно перерваного прогону BRAVO_MAINTENANCE: служби exchangAPI знову вважаються впалими')
+        } 'ServiceRecovery/RecoverServicesTakesOverOrphanedMaintenanceMarker' `
+            "5.3.0-rc.3: маркер BRAVO_MAINTENANCE мертвого процесу (без restartSuppressed, знімок типів порожній, служба з наміром запуску) — служба знову впала, профіль її піднімає під lock-ом і перезаписує маркер власним"
+        & $recoverCheck 'RSOrphanMaintenanceMarkerAll' 0 @(
+            $recoverLock; 'SCM-READ'; (& $recoverMarker @('BRAVO', 'exchangAPI', 'BravoWeb'))
+            'TRACE-ROTATION'; 'EXCHANGE-ROTATION'; 'APACHE-ROTATION'; 'WEBAPP-ROTATION'
+            'START BRAVO'; 'START exchangAPI'; 'START BravoWeb'
+            'RECOVERY-STATE-WRITE'; 'MARKER-CLEAR'; $recoverRecovered; $recoverRecovered; $recoverRecovered; 'LOCK-EXIT'
+        ) $recoverLogName {
+            param($Result) ([string]$Result.LogText).Contains('[INFO] Перейнято ownership-маркер аварійно перерваного прогону BRAVO_MAINTENANCE: служби BRAVO, exchangAPI, BravoWeb знову вважаються впалими')
+        } 'ServiceRecovery/RecoverServicesTakesOverOrphanedMaintenanceMarkerAllServices' `
+            "5.3.0-rc.3: маркер мертвого нічного Maintenance з трьома службами — усі три піднімаються в канонічному порядку BRAVO -> exchangAPI -> BRAVO Web, без зупинок"
+        $recoverNothingToDo = { param($Result) @($Result.Events) -contains 'HOST Відновлення служб: впалих керованих служб немає' }
+        foreach ($recoverForbiddenCase in @(
+                @{ Scenario = 'RSOrphanMaintenanceNoIntent'; Name = 'NoRestartIntent'; Meaning = 'у маркері немає служб із наміром запуску (0 служб)' },
+                @{ Scenario = 'RSOrphanMaintenanceSuppressed'; Name = 'RestartSuppressed'; Meaning = 'маркер з restartSuppressed (прогін перервано посеред реставрації) ніколи не переймається' },
+                @{ Scenario = 'RSOrphanMaintenanceOwnerAlive'; Name = 'OwnerAlive'; Meaning = 'власник маркера живий — його не перебивають' },
+                @{ Scenario = 'RSOrphanMaintenanceSnapshotHeld'; Name = 'StartTypeSnapshotNotEmpty'; Meaning = 'знімок типів запуску в маркері непорожній (типи ще не повернено)' },
+                @{ Scenario = 'RSOrphanMaintenanceServiceHeld'; Name = 'ServiceHeldDisabledByBravo'; Meaning = 'служба ще утримується в Disabled самим BRAVO' },
+                @{ Scenario = 'RSOrphanMaintenanceOperatorDisabled'; Name = 'ServiceDisabledByOperator'; Meaning = 'службу вимкнув оператор (Disabled) — вона недоторкана, хоч і має намір запуску в маркері' },
+                @{ Scenario = 'RSOrphanDataRestoreMarker'; Name = 'DataRestoreOwner'; Meaning = 'маркер DataRestore не переймається навіть без restartSuppressed' }
+            )) {
+            & $recoverCheck $recoverForbiddenCase.Scenario 0 @() '' $recoverNothingToDo `
+                ('ServiceRecovery/RecoverServicesLeavesOrphanedMarker' + $recoverForbiddenCase.Name) `
+                ("5.3.0-rc.3: " + $recoverForbiddenCase.Meaning + " — служби не запускаються, lock не береться, маркер не перезаписується")
+        }
+        & $recoverCheck 'RSOrphanMaintenanceIntegrityGate' 10 @($recoverLock; 'LOCK-EXIT') $recoverLogName {
+            param($Result) ([string]$Result.LogText).Contains('[WARNING] Цілісність моделі не встановлено — служби не запускаються (#314)')
+        } 'ServiceRecovery/RecoverServicesOrphanedMaintenanceMarkerKeepsIntegrityGate' `
+            "5.3.0-rc.3: перейнятий маркер Maintenance не оминає гейт цілісності моделі — служби не запускаються, маркер не перезаписується"
+        & $recoverCheck 'RSOrphanMaintenanceSnapshotHeldOtherFailed' 0 @($recoverLock; 'LOCK-EXIT') $recoverLogName {
+            param($Result) ([string]$Result.LogText).Contains('[INFO] Знайдено ownership-маркер аварійно перерваного прогону BRAVO_MAINTENANCE, який профіль не переймає') -and ([string]$Result.LogText).Contains('займається Health-watchdog — профіль -RecoverServices не втручається')
+        } 'ServiceRecovery/RecoverServicesUnadoptableMaintenanceMarkerNotDisturbed' `
+            "5.3.0-rc.3: маркер мертвого Maintenance з неповерненим знімком типів поруч зі службою, що впала сама, — під lock-ом профіль нічого не змінює (маркером займається Health-watchdog)"
+
+        # 5.3.0-rc.3: зайнятий іншим процесом trace-файл у профілі — WARNING
+        # (код 10), службу піднято, без критичної помилки й довгих повторів.
+        $recoverTraceChain = @(
+            $recoverLock; 'SCM-READ'; (& $recoverMarker @('BRAVO', 'exchangAPI', 'BravoWeb'))
+            'STOP BravoWeb'; 'STOP exchangAPI'
+            'TRACE-ROTATION'; 'EXCHANGE-ROTATION'; 'APACHE-ROTATION'; 'WEBAPP-ROTATION'
+            'START BRAVO'; 'START exchangAPI'; 'START BravoWeb'
+            'RECOVERY-STATE-WRITE'; 'MARKER-CLEAR'; $recoverRecovered; 'LOCK-EXIT'
+        )
+        & $recoverCheck 'RSBravoFailedTraceBusy' 10 $recoverTraceChain $recoverLogName {
+            param($Result)
+            -not [bool]$Result.CriticalOccurred -and [int]$Result.QueuedCritical -eq 0 -and [string]$Result.TraceRetrySeen -ceq '2/1' -and
+            ([string]$Result.LogText).Contains('[WARNING] Trace-файл(и) зайнято іншим процесом, не переміщено: TraceSRV.out.') -and
+            ([string]$Result.LogText).Contains('[WARNING] ПОМИЛКА: self-test: trace не переміщено') -and
+            -not ([string]$Result.LogText).Contains('[ERROR]')
+        } 'ServiceRecovery/RecoverServicesBusyTraceIsWarningNotCritical' `
+            "5.3.0-rc.3: trace-файл зайнятий іншим процесом — у профілі це WARNING (код 10), службу піднято, criticalErrorOccurred не ставиться, рядків ERROR немає, повтори — 2 спроби з паузою 1 с замість повторів прогону"
+        & $recoverCheck 'RSBravoFailedTraceBusyTwo' 10 $recoverTraceChain $recoverLogName {
+            param($Result)
+            -not [bool]$Result.CriticalOccurred -and ([string]$Result.LogText).Contains('[WARNING] Trace-файл(и) зайнято іншим процесом, не переміщено: TraceSRV.out, TraceBIS.out.')
+        } 'ServiceRecovery/RecoverServicesSeveralBusyTracesAreWarning' `
+            "5.3.0-rc.3: кілька зайнятих trace-файлів (решту переміщено) — WARNING з переліком, код 10"
+        foreach ($recoverTraceCriticalCase in @(
+                @{ Scenario = 'RSBravoFailedTraceOtherError'; Name = 'OtherTraceErrorStaysCritical'; Meaning = 'відмова ротації trace, яка не є «файл зайнятий»' },
+                @{ Scenario = 'RSBravoFailedTraceBusyAndOtherError'; Name = 'BusyAndOtherTraceErrorStaysCritical'; Meaning = 'зайнятий файл разом з іншою відмовою ротації trace' },
+                @{ Scenario = 'RSBravoFailedTraceErrorWithoutResults'; Name = 'TraceErrorWithoutDetailsStaysCritical'; Meaning = 'відмова ротації trace без подробиць по файлах' }
+            )) {
+            & $recoverCheck $recoverTraceCriticalCase.Scenario 60 @($recoverTraceChain + @('NOTIFY CRITICAL|ВІДНОВЛЕННЯ СЛУЖБ BRAVO: КРИТИЧНІ ПОМИЛКИ')) $recoverLogName {
+                param($Result) [bool]$Result.CriticalOccurred -and ([string]$Result.LogText).Contains('[ERROR] ПОМИЛКА: self-test: trace не переміщено') -and -not ([string]$Result.LogText).Contains('Trace-файл(и) зайнято')
+            } ('ServiceRecovery/RecoverServices' + $recoverTraceCriticalCase.Name) `
+                ("5.3.0-rc.3: " + $recoverTraceCriticalCase.Meaning + " — як і раніше, критична помилка прогону (код 60, ERROR у журналі)")
+        }
+
+        # #297 у профілі: підсумок самовідновлення типів запуску.
+        & $recoverCheck 'RSStartModeRepaired' 0 @() $recoverPauseLogName {
+            param($Result) ([string]$Result.LogText).Contains('[WARNING] Попередній прогін BRAVO_MAINTENANCE завершився аварійно під час утримання служб від автостарту (#297): початкові типи запуску відновлено автоматично (exchangAPI=Automatic)')
+        } 'ServiceRecovery/RecoverServicesLogsStartModeRepair' `
+            "5.3.0-rc.3 (#297): результат Repaired самовідновлення типів запуску в профілі -RecoverServices — рядок WARNING у добовому журналі, без сповіщення, код 0"
+        & $recoverCheck 'RSStartModeRepairFailed' 0 @('NOTIFY WARNING|ВІДНОВЛЕННЯ СЛУЖБ BRAVO: ПОПЕРЕДЖЕННЯ'; 'SECOND-TICK') $recoverPauseLogName {
+            param($Result)
+            $repairFailedLine = '[WARNING] Не вдалося повністю відновити типи запуску служб після аварійного переривання попереднього прогону BRAVO_MAINTENANCE (#297): exchangAPI: self-test.'
+            $repairFailedText = [string]$Result.LogText
+            $repairFailedFirst = $repairFailedText.IndexOf($repairFailedLine)
+            $repairFailedFirst -ge 0 -and $repairFailedText.IndexOf($repairFailedLine, $repairFailedFirst + 1) -lt 0
+        } 'ServiceRecovery/RecoverServicesNotifiesStartModeRepairFailureOnce' `
+            "5.3.0-rc.3 (#297): RepairFailed у профілі — рядок WARNING у добовому журналі і сповіщення; на наступному тику з тим самим станом ні рядок, ні сповіщення не повторюються"
+        & $recoverCheck 'RSStartModeRepairNoMarker' 0 @() '' $recoverNothingToDo `
+            'ServiceRecovery/RecoverServicesIgnoresStartModeRepairWithoutEvent' `
+            "5.3.0-rc.3 (#297): без сліду аварійного утримання (NoMarker) профіль нічого не пише й не надсилає"
 
         # ТЗ §6 п. 6: restartSuppressed чужого маркера і гейт цілісності моделі.
         & $recoverCheck 'RSSuppressedMarker' 10 @($recoverLock; 'LOCK-EXIT') $recoverLogName {

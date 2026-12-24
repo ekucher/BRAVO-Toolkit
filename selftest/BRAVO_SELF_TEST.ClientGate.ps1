@@ -185,20 +185,22 @@
 #    закриваються негайно, без очікування і повідомлень.
 # ------------------------------------------------------------
 & {
-    $worldProcesses = @(
-        [pscustomobject]@{ Id = 601; SessionId = 41 },  # Disconnected
-        [pscustomobject]@{ Id = 602; SessionId = 0 },   # NoUser (сесія 0)
-        [pscustomobject]@{ Id = 603; SessionId = 42 }   # Unknown (нема в переліку сесій)
-    )
+    # Закритий процес зникає з переліку (як справжній): інакше фінальна
+    # перевірка чекала б його зникнення (5.3.0-rc.3), а цей тест -- про те, що
+    # перед закриттям немає очікування користувача.
+    $worldProcesses = New-Object System.Collections.Generic.List[object]
+    $worldProcesses.Add([pscustomobject]@{ Id = 601; SessionId = 41 })  # Disconnected
+    $worldProcesses.Add([pscustomobject]@{ Id = 602; SessionId = 0 })   # NoUser (сесія 0)
+    $worldProcesses.Add([pscustomobject]@{ Id = 603; SessionId = 42 })  # Unknown (нема в переліку сесій)
     $worldSessions = @([pscustomobject]@{ SessionId = 41; State = 4; UserName = 'USER-05' })
     $waiterCalls = @(0)
 
     $result = Invoke-BRAVOMaintenanceClientCloseGate `
         -ProcessNames @('Bis') -WaitMinutes 5 -ReminderMinutes 1 -PollSeconds 10 `
-        -ProcessProvider { param($Name) return $worldProcesses } `
+        -ProcessProvider { param($Name) return $worldProcesses.ToArray() } `
         -SessionProvider { return $worldSessions } `
         -MessageSender { param($SessionId, $Title, $Message) return $true } `
-        -ProcessStopper { param($ProcessId) } `
+        -ProcessStopper { param($ProcessId) foreach ($worldEntry in @($worldProcesses.ToArray())) { if ($worldEntry.Id -eq $ProcessId) { [void]$worldProcesses.Remove($worldEntry) } } } `
         -ClockNow { return (Get-Date '2026-01-01 10:00:00') } `
         -Waiter { param($Seconds) $waiterCalls[0]++ }
 
@@ -289,10 +291,10 @@
 #     навіть Active-сесії.
 # ------------------------------------------------------------
 & {
-    $worldProcesses = @(
-        [pscustomobject]@{ Id = 801; SessionId = 61 },  # Active
-        [pscustomobject]@{ Id = 802; SessionId = 62 }   # Disconnected
-    )
+    # Закритий процес зникає з переліку (як справжній) -- див. тест 6.
+    $worldProcesses = New-Object System.Collections.Generic.List[object]
+    $worldProcesses.Add([pscustomobject]@{ Id = 801; SessionId = 61 })  # Active
+    $worldProcesses.Add([pscustomobject]@{ Id = 802; SessionId = 62 })  # Disconnected
     $worldSessions = @(
         [pscustomobject]@{ SessionId = 61; State = 0; UserName = 'USER-07' },
         [pscustomobject]@{ SessionId = 62; State = 4; UserName = 'USER-08' }
@@ -302,10 +304,10 @@
 
     $result = Invoke-BRAVOMaintenanceClientCloseGate `
         -ProcessNames @('Bis') -WaitMinutes 0 -ReminderMinutes 1 -PollSeconds 10 `
-        -ProcessProvider { param($Name) return $worldProcesses } `
+        -ProcessProvider { param($Name) return $worldProcesses.ToArray() } `
         -SessionProvider { return $worldSessions } `
         -MessageSender { param($SessionId, $Title, $Message) $messageCalls[0]++; return $true } `
-        -ProcessStopper { param($ProcessId) } `
+        -ProcessStopper { param($ProcessId) foreach ($worldEntry in @($worldProcesses.ToArray())) { if ($worldEntry.Id -eq $ProcessId) { [void]$worldProcesses.Remove($worldEntry) } } } `
         -ClockNow { return (Get-Date '2026-01-01 10:00:00') } `
         -Waiter { param($Seconds) $waiterCalls[0]++ }
 
@@ -453,3 +455,182 @@ Test-BRAVOCondition -Condition (
     $(try { Add-BRAVOWTSApiType; $null -ne ('BRAVO.Interop.WTSApi' -as [type]) } catch { $false })
 ) -Name 'ClientGate/WTSApiTypeCompiles' `
     -Failure 'Add-BRAVOWTSApiType мусить успішно скомпілювати P/Invoke-тип BRAVO.Interop.WTSApi (wtsapi32.dll WTSEnumerateSessionsW/WTSQuerySessionInformationW/WTSSendMessageW/WTSFreeMemory)'
+
+# ------------------------------------------------------------
+# 18-23. Фінальна перевірка чекає, доки закритий процес зникне з переліку
+#     (5.3.0-rc.3). Stop-Process повертає керування раніше, ніж процес
+#     зникає: перевірка одразу після закриття приймала великий BIS за
+#     незакритий і скасовувала реставрацію (код 60).
+# ------------------------------------------------------------
+
+# 18. Процес зникає не одразу після закриття -- ворота чекають кроками
+#     0,25 с через -Waiter і не лишають його у StillRunning.
+& {
+    $nowBox = @((Get-Date '2026-01-01 10:00:00'))
+    $worldProcesses = New-Object System.Collections.Generic.List[object]
+    $worldProcesses.Add([pscustomobject]@{ Id = 1801; SessionId = 0 })
+    $stopperCalls = New-Object System.Collections.Generic.List[int]
+    $waiterSeconds = New-Object System.Collections.Generic.List[double]
+
+    $result = Invoke-BRAVOMaintenanceClientCloseGate `
+        -ProcessNames @('Bis') -WaitMinutes 5 -ReminderMinutes 1 -PollSeconds 60 `
+        -ProcessProvider { param($Name) return $worldProcesses } `
+        -SessionProvider { return @() } `
+        -MessageSender { param($SessionId, $Title, $Message) return $true } `
+        -ProcessStopper { param($ProcessId) [void]$stopperCalls.Add($ProcessId) } `
+        -ClockNow { return $nowBox[0] } `
+        -Waiter {
+            param($Seconds)
+            [void]$waiterSeconds.Add([double]$Seconds)
+            $nowBox[0] = $nowBox[0].AddSeconds($Seconds)
+            # Процес завершується лише на третьому кроці очікування.
+            if ($waiterSeconds.Count -ge 3) { $worldProcesses.Clear() }
+        }
+
+    Test-BRAVOCondition -Condition (
+        $result.StillRunning.Count -eq 0 -and $result.ImmediateClosures.Count -eq 1 -and
+        $stopperCalls.Count -eq 1 -and $waiterSeconds.Count -eq 3 -and
+        @($waiterSeconds | Where-Object { $_ -ne 0.25 }).Count -eq 0
+    ) -Name 'ClientGate/FinalVerifyWaitsForClosedProcessToDisappear' `
+        -Failure "процес, що зникає з переліку лише через три кроки після закриття, не є незакритим: очікувано StillRunning=0, рівно 3 очікування по 0,25 с; факт StillRunning=$($result.StillRunning.Count), ImmediateClosures=$($result.ImmediateClosures.Count), очікувань=$($waiterSeconds.Count) [$($waiterSeconds -join '; ')]"
+}
+
+# 19. Процес, який справді не закрився, -- StillRunning після рівно 15 с.
+& {
+    $nowBox = @((Get-Date '2026-01-01 10:00:00'))
+    $worldProcesses = @([pscustomobject]@{ Id = 1901; SessionId = 0 })
+    $waitedBox = @([double]0)
+
+    $result = Invoke-BRAVOMaintenanceClientCloseGate `
+        -ProcessNames @('Bis') -WaitMinutes 0 `
+        -ProcessProvider { param($Name) return $worldProcesses } `
+        -SessionProvider { return @() } `
+        -MessageSender { param($SessionId, $Title, $Message) return $true } `
+        -ProcessStopper { param($ProcessId) } `
+        -ClockNow { return $nowBox[0] } `
+        -Waiter { param($Seconds) $waitedBox[0] += [double]$Seconds; $nowBox[0] = $nowBox[0].AddSeconds($Seconds) }
+
+    Test-BRAVOCondition -Condition (
+        $result.StillRunning.Count -eq 1 -and $result.StillRunning[0].ProcessId -eq 1901 -and $waitedBox[0] -eq 15
+    ) -Name 'ClientGate/FinalVerifyProcessThatNeverExitsIsStillRunning' `
+        -Failure "процес, який не завершився, мусить лишитись у StillRunning після очікування рівно 15 с (межа); факт StillRunning=$($result.StillRunning.Count), очікували $($waitedBox[0]) с"
+}
+
+# 20. Годинник стоїть (підставний -ClockNow не рухається) -- ворота не
+#     зависають: кількість кроків очікування обмежена.
+& {
+    $frozenNow = Get-Date '2026-01-01 10:00:00'
+    $worldProcesses = @([pscustomobject]@{ Id = 2001; SessionId = 0 })
+    $waiterCalls = @(0)
+
+    $result = Invoke-BRAVOMaintenanceClientCloseGate `
+        -ProcessNames @('Bis') -WaitMinutes 0 `
+        -ProcessProvider { param($Name) return $worldProcesses } `
+        -SessionProvider { return @() } `
+        -MessageSender { param($SessionId, $Title, $Message) return $true } `
+        -ProcessStopper { param($ProcessId) } `
+        -ClockNow { return $frozenNow } `
+        -Waiter { param($Seconds) $waiterCalls[0]++; if ($waiterCalls[0] -gt 1000) { throw 'self-test: очікування не обмежене' } }
+
+    Test-BRAVOCondition -Condition (
+        $result.StillRunning.Count -eq 1 -and $waiterCalls[0] -eq 60
+    ) -Name 'ClientGate/FinalVerifyBoundedWhenClockDoesNotAdvance' `
+        -Failure "зі стоячим годинником очікування мусить закінчитись за 60 кроків (15 с / 0,25 с) і лишити процес у StillRunning; факт кроків=$($waiterCalls[0]), StillRunning=$($result.StillRunning.Count)"
+}
+
+# 21. Новий екземпляр BIS, відкритий під час очікування, не прихований
+#     (StillRunning) і очікування не продовжує: чекаємо лише закриті PID.
+& {
+    $nowBox = @((Get-Date '2026-01-01 10:00:00'))
+    $worldProcesses = New-Object System.Collections.Generic.List[object]
+    $worldProcesses.Add([pscustomobject]@{ Id = 2101; SessionId = 0 })
+    $waiterCalls = @(0)
+
+    $result = Invoke-BRAVOMaintenanceClientCloseGate `
+        -ProcessNames @('Bis') -WaitMinutes 0 `
+        -ProcessProvider { param($Name) return $worldProcesses } `
+        -SessionProvider { return @([pscustomobject]@{ SessionId = 9; State = 0; UserName = 'USER-21' }) } `
+        -MessageSender { param($SessionId, $Title, $Message) return $true } `
+        -ProcessStopper { param($ProcessId) } `
+        -ClockNow { return $nowBox[0] } `
+        -Waiter {
+            param($Seconds)
+            $waiterCalls[0]++
+            $nowBox[0] = $nowBox[0].AddSeconds($Seconds)
+            if ($waiterCalls[0] -eq 1) { $worldProcesses.Add([pscustomobject]@{ Id = 2102; SessionId = 9 }) }
+            if ($waiterCalls[0] -eq 2) { [void]$worldProcesses.RemoveAt(0) }
+        }
+
+    Test-BRAVOCondition -Condition (
+        $result.StillRunning.Count -eq 1 -and $result.StillRunning[0].ProcessId -eq 2102 -and $waiterCalls[0] -eq 2
+    ) -Name 'ClientGate/FinalVerifyNewInstanceDuringWaitIsNotHidden' `
+        -Failure "BIS, відкритий знову під час очікування (PID 2102), мусить лишитись у StillRunning, а очікування -- закінчитись, щойно зник закритий PID 2101 (2 кроки); факт StillRunning=[$(@($result.StillRunning | ForEach-Object { $_.ProcessId }) -join ', ')], кроків=$($waiterCalls[0])"
+}
+
+# 22. Типовий -Waiter справді чекає дробову кількість секунд: Start-Sleep
+#     -Seconds у Windows PowerShell 5.1 округлив би 0,25 до нуля.
+& {
+    $defaultWaiterAst = @((Get-Command -Name Invoke-BRAVOMaintenanceClientCloseGate).ScriptBlock.Ast.Body.ParamBlock.Parameters |
+            Where-Object { $_.Name.VariablePath.UserPath -eq 'Waiter' })[0]
+    $defaultWaiter = [scriptblock]::Create($defaultWaiterAst.DefaultValue.ScriptBlock.EndBlock.Extent.Text)
+    $defaultWaiterWatch = [Diagnostics.Stopwatch]::StartNew()
+    & $defaultWaiter 0.25
+    $defaultWaiterElapsed = $defaultWaiterWatch.ElapsedMilliseconds
+
+    Test-BRAVOCondition -Condition ($defaultWaiterElapsed -ge 200 -and $defaultWaiterElapsed -lt 5000) `
+        -Name 'ClientGate/DefaultWaiterHonoursFractionalSeconds' `
+        -Failure "типовий -Waiter з аргументом 0,25 мусить чекати близько 250 мс; факт: $defaultWaiterElapsed мс"
+}
+
+# 23. Справжній процес: власний короткоживучий powershell з буфером 256 МБ
+#     закривається типовими -ProcessStopper/-Waiter/-ClockNow. Одразу після
+#     Stop-Process він ще є в переліку -- ворота мусять дочекатися, а не
+#     повернути його у StillRunning. Прибирання -- у finally.
+& {
+    $realRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_CLIENTGATE_SELF_TEST_{0}' -f [guid]::NewGuid().ToString('N'))
+    $realProcess = $null
+    $realResult = $null
+    $realReady = $false
+    $realGone = $false
+    $realError = ''
+    try {
+        [void][IO.Directory]::CreateDirectory($realRoot)
+        $realReadyPath = Join-Path $realRoot 'ready'
+        $realCommand = "try { `$buffer = New-Object byte[] (256MB); for (`$index = 0; `$index -lt `$buffer.Length; `$index += 4096) { `$buffer[`$index] = 1 } } catch { } ; [IO.File]::WriteAllText('$($realReadyPath -replace "'", "''")', '1'); Start-Sleep -Seconds 300"
+        $realStartInfo = New-Object Diagnostics.ProcessStartInfo
+        $realStartInfo.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        $realStartInfo.Arguments = '-NoLogo -NoProfile -NonInteractive -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($realCommand))
+        $realStartInfo.UseShellExecute = $false
+        $realStartInfo.CreateNoWindow = $true
+        $realProcess = [Diagnostics.Process]::Start($realStartInfo)
+        $realProcessId = [int]$realProcess.Id
+        $realReadyWatch = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [IO.File]::Exists($realReadyPath) -and -not $realProcess.HasExited -and $realReadyWatch.Elapsed.TotalSeconds -lt 120) {
+            [Threading.Thread]::Sleep(100)
+        }
+        $realReady = [IO.File]::Exists($realReadyPath) -and -not $realProcess.HasExited
+        if ($realReady) {
+            $realResult = Invoke-BRAVOMaintenanceClientCloseGate `
+                -ProcessNames @('self-test') -WaitMinutes 0 `
+                -ProcessProvider { param($Name) Microsoft.PowerShell.Management\Get-Process -Id $realProcessId -ErrorAction SilentlyContinue } `
+                -SessionProvider { return @() }
+            $realGone = $realProcess.WaitForExit(0)
+        }
+    } catch {
+        $realError = $_.Exception.Message
+    } finally {
+        if ($null -ne $realProcess) {
+            try { if (-not $realProcess.HasExited) { $realProcess.Kill(); [void]$realProcess.WaitForExit(15000) } } catch { }
+            $realProcess.Dispose()
+        }
+        if (Test-Path -LiteralPath $realRoot -PathType Container) {
+            Remove-Item -LiteralPath $realRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Test-BRAVOCondition -Condition (
+        $realReady -and $null -ne $realResult -and $realGone -and
+        $realResult.ImmediateClosures.Count -eq 1 -and $realResult.StillRunning.Count -eq 0
+    ) -Name 'ClientGate/RealProcessClosedIsNotReportedStillRunning' `
+        -Failure "справжній процес (powershell з буфером 256 МБ), закритий воротами, не мусить потрапити у StillRunning; факт: процес готовий=$realReady, завершився=$realGone, ImmediateClosures=$(if ($null -ne $realResult) { $realResult.ImmediateClosures.Count }), StillRunning=$(if ($null -ne $realResult) { $realResult.StillRunning.Count }), помилка='$realError'"
+}

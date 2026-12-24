@@ -186,6 +186,21 @@ function Convert-BRAVOServiceRecoveryOrphanedOwnConditions {
     # restartSuppressed і без знімка типів запуску (служба не тримається в
     # Disabled; такий маркер перезаписується). Змінює -Conditions на місці;
     # повертає ключі перейнятих служб.
+    #
+    # З 5.3.0-rc.3 так само переймається маркер нічного
+    # Maintenance (BRAVO_MAINTENANCE), чий процес загинув, наприклад після
+    # знеструмлення: служби піднімає сама задача відновлення (тик через ~5 хв
+    # після старту Windows), а не Health аж до 4 год. Умови ті самі й усі
+    # обов'язкові: власник мертвий, restartSuppressed = false, знімок типів
+    # запуску порожній (типи вже повернув Repair-BRAVOOrphanedServiceStartTypes
+    # на старті прогону), служба зупинена й має намір запуску в маркері. Це ті
+    # самі умови, за яких ці служби запускає Health-watchdog. Реставрацію, яку
+    # перервано посеред зміни моделі, відрізняє restartSuppressed: Maintenance
+    # переводить маркер у suppressed ДО запуску bravocmd.exe
+    # (Set-BRAVOServiceQuiescenceRestartSuppressed у Runtime.ps1; збій запису
+    # скасовує реставрацію) і знімає його лише після доведеної цілісності
+    # моделі. Маркер DataRestore (завжди suppressed), маркер живого власника,
+    # suppressed-маркер і маркер із непорожнім знімком не переймаються ніколи.
     param(
         [Parameter(Mandatory = $true)][hashtable]$Conditions,
         [AllowNull()][object]$Foreign
@@ -193,7 +208,7 @@ function Convert-BRAVOServiceRecoveryOrphanedOwnConditions {
 
     $takenKeys = @()
     if ($null -eq $Foreign -or -not [bool]$Foreign.Present -or [bool]$Foreign.OwnerAlive) { return $takenKeys }
-    if ([string]$Foreign.Owner -ne 'BRAVO_MAINTENANCE_RECOVER' -or [bool]$Foreign.RestartSuppressed) { return $takenKeys }
+    if (@('BRAVO_MAINTENANCE_RECOVER', 'BRAVO_MAINTENANCE') -cnotcontains [string]$Foreign.Owner -or [bool]$Foreign.RestartSuppressed) { return $takenKeys }
     if (@($Foreign.HeldSnapshot).Count -gt 0) { return $takenKeys }
     foreach ($conditionKey in @($Conditions.Keys)) {
         $condition = $Conditions[$conditionKey]
@@ -329,6 +344,40 @@ function Send-BRAVOMaintenanceServiceRecoveryBackupDeferralWarning {
             -ServiceSpecificExitCode $Conditions[$failedKey].ServiceSpecificExitCode -LogPath (Get-BRAVOMaintenanceServiceRecoveryDayLogPath))
     }
     return @($dueNames).Count
+}
+
+function Write-BRAVOMaintenanceServiceRecoveryStartModeRepair {
+    # #297 у профілі -RecoverServices: підсумок самовідновлення типів запуску
+    # (Repair-BRAVOOrphanedServiceStartTypes на старті runtime, до гілки
+    # профілю) раніше йшов лише в консоль — у задачі Планувальника його ніхто
+    # не бачив. Repaired і RepairFailed тепер пишуться рядком WARNING у добовий
+    # RECOVER_PAUSE.log, а RepairFailed ще й надсилається сповіщенням: служба
+    # лишається Disabled, і сама задача її не підніме. RepairFailed повторюється
+    # на кожному тику, тому сповіщення йде лише тоді, коли такого рядка ще немає
+    # останнім у добовому журналі (той самий захист від повторів, що й для
+    # рядків файлу). Код завершення не змінюється. Збій запису чи доставки не
+    # зупиняє відновлення служб.
+    param([AllowNull()][object]$RepairResult)
+
+    if ($null -eq $RepairResult) { return }
+    $repairStatus = [string]$RepairResult.Status
+    if (@('Repaired', 'RepairFailed') -notcontains $repairStatus) { return }
+    try {
+        if ($repairStatus -eq 'Repaired') {
+            $repairMessage = "Попередній прогін $($RepairResult.Owner) завершився аварійно під час утримання служб від автостарту (#297): початкові типи запуску відновлено автоматично ($(@($RepairResult.Restored) -join ', ')); перевірте причину переривання"
+        } else {
+            $repairMessage = "Не вдалося повністю відновити типи запуску служб після аварійного переривання попереднього прогону $($RepairResult.Owner) (#297): $(@($RepairResult.Failed) -join '; '). Службу з типом Disabled, яку не вимикав оператор, слід повернути вручну; маркер залишено — задача відновлення і Health-watchdog повторять спробу"
+        }
+        $repairAlreadyReported = Test-BRAVOMaintenanceServiceRecoveryDayLineDuplicate -Path (Get-BRAVOMaintenanceServiceRecoveryDayLogPath) -Level 'WARNING' -Message $repairMessage
+        Write-BRAVOMaintenanceServiceRecoveryDayLine -Message $repairMessage -Level WARNING
+        if ($repairStatus -eq 'RepairFailed' -and -not $repairAlreadyReported) {
+            Send-BRAVOMaintenanceServiceRecoveryNotification -DayLog -Content (New-BRAVOServiceRecoveryRunAlertContent `
+                -QueuedAlerts @([pscustomobject]@{ Severity = 'WARNING'; Message = $repairMessage }) `
+                -LogPath (Get-BRAVOMaintenanceServiceRecoveryDayLogPath))
+        }
+    } catch {
+        Write-Host "УВАГА: підсумок самовідновлення типів запуску служб не записано: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
 }
 
 function Update-BRAVOMaintenanceServiceRecoveryStability {
@@ -524,6 +573,10 @@ function Invoke-BRAVOMaintenanceRecoverServicesSteps {
     $statePath = $null
     try { $statePath = Get-BRAVOServiceRecoveryStatePath } catch { $statePath = $null }
 
+    # #297: підсумок самовідновлення типів запуску — у добовий журнал профілю
+    # (RepairFailed — ще й сповіщенням); на подальші кроки не впливає.
+    Write-BRAVOMaintenanceServiceRecoveryStartModeRepair -RepairResult (Get-Variable -Name startModeRepairResult -Scope Script -ValueOnly -ErrorAction SilentlyContinue)
+
     # Крок 1: класифікація без lock-а. Нічого не пишемо на диск.
     $Outcome.ServiceSet = $serviceSet
     $conditions = Get-BRAVOMaintenanceServiceConditionSet -ServiceSet $serviceSet
@@ -656,19 +709,22 @@ function Invoke-BRAVOMaintenanceServiceRecoveryUnderLock {
     }
 
     # Чинний маркер іншого власника або гейт цілісності моделі: не втручаємось.
-    # Осиротілий маркер власного профілю переймається (B-P3-1): його служби
-    # знову впалі, а маркер перезапише крок 6.
+    # Осиротілий маркер власного профілю чи нічного Maintenance переймається
+    # (B-P3-1; умови див. у
+    # Convert-BRAVOServiceRecoveryOrphanedOwnConditions): його служби знову
+    # впалі, а маркер перезапише крок 6. Усе це — під operation-lock: живий
+    # Maintenance чи DataRestore тримав би lock, і профіль сюди не дійшов би.
     $foreign = Get-BRAVOForeignServiceQuiescenceContext
     $takenKeys = @(Convert-BRAVOServiceRecoveryOrphanedOwnConditions -Conditions $conditions -Foreign $foreign)
     if ($takenKeys.Count -gt 0) {
-        Write-Log -Message "Перейнято ownership-маркер аварійно перерваного прогону $($foreign.Owner): служби $(@($takenKeys | ForEach-Object { $ServiceSet.$_.Name }) -join ', ') знову вважаються впалими" -Level "INFO"
+        Write-Log -Message "Перейнято ownership-маркер аварійно перерваного прогону $($foreign.Owner): служби $(@(@('Bravo', 'ExchangeApi', 'BravoWeb') | Where-Object { $takenKeys -contains $_ } | ForEach-Object { $ServiceSet.$_.Name }) -join ', ') знову вважаються впалими (власник маркера мертвий, restartSuppressed немає, знімок типів запуску порожній)" -Level "INFO"
     } elseif ($foreign.Present) {
         if ($foreign.OwnerAlive) {
             Write-Log -Message "Службами розпоряджається $($foreign.Owner) (ownership-маркер живого процесу) — профіль -RecoverServices не втручається" -Level "INFO"
         } elseif ($foreign.RestartSuppressed) {
             Write-Log -Message "Попередній прогін $($foreign.Owner) перервано посеред реставрації (restartSuppressed): цілісність моделі не підтверджено, служби не запускаються — потрібне ручне відновлення (#314)" -Level "WARNING"
         } else {
-            Write-Log -Message "Знайдено ownership-маркер аварійно перерваного прогону $($foreign.Owner): службами, які він зупинив, займається Health-watchdog — профіль -RecoverServices не втручається" -Level "INFO"
+            Write-Log -Message "Знайдено ownership-маркер аварійно перерваного прогону $($foreign.Owner), який профіль не переймає (власник не Maintenance, типи запуску служб ще не повернено або серед його служб немає зупинених із наміром запуску): службами, які він зупинив, займається Health-watchdog — профіль -RecoverServices не втручається" -Level "INFO"
         }
         return
     }
@@ -826,7 +882,8 @@ function Invoke-BRAVOMaintenanceServiceRecoveryUnderLock {
         -ServiceSet $chainServiceSet `
         -TraceAllowed ($plan.FailedKeys -contains 'Bravo') `
         -WebLogsEnabled ([bool]$ApacheEnabled) `
-        -Counters $serviceLogCounters
+        -Counters $serviceLogCounters `
+        -TraceBusyIsWarning $true
 
     # Крок 9: запуск у канонічному порядку — по одній службі тим самим циклом служб.
     Write-Log -Message "=== ЗАПУСК СЛУЖБ ===" -Level "INFO"
