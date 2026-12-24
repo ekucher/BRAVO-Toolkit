@@ -154,6 +154,14 @@ if (-not (Test-Path -LiteralPath 'Variable:global:operationsReportingSettings'))
 
 $bravoVersion = [string]$global:ScriptVersion
 
+# Без файлового журналу прогін від SYSTEM не лишає жодного сліду для
+# оператора. Добовий файл у LOGS\HELPERS — під наявною ретенцією helper-логів.
+if ($global:schedulerSettings.OperationsHeartbeat.Enabled) {
+    [void](Initialize-BRAVOLog -LogFile (Join-Path $global:runtimeLogRoot (
+                'HELPERS\BRAVO_OPERATIONS_HEARTBEAT_{0}.log' -f (Get-Date -Format 'yyyyMMdd'))) `
+            -FileLevel 'INFO' -ConsoleLevel 'INFO')
+}
+
 Send-BRAVOOperationsHeartbeat `
     -OperationsReportingSettings $global:operationsReportingSettings `
     -CredentialTargets $global:credentialSettings.Targets `

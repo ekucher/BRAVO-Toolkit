@@ -558,6 +558,15 @@ $knownIntentionalDiffPrefixes = @(
     'schedulerSettings.ServiceRecovery.ExecutionTimeLimitHours',
     'schedulerSettings.ServiceRecovery.ScriptPath',
     'schedulerSettings.ServiceRecovery.TaskName',
+    # OperationsHeartbeat — новий вузол планувальника (інтервал у дефолтах,
+    # решта додається BRAVO_CONFIG_LOADER.ps1). У BEFORE вузла не існує.
+    'schedulerSettings.OperationsHeartbeat.Description',
+    'schedulerSettings.OperationsHeartbeat.Enabled',
+    'schedulerSettings.OperationsHeartbeat.ExecutionTimeLimitHours',
+    'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes',
+    'schedulerSettings.OperationsHeartbeat.ScriptPath',
+    'schedulerSettings.OperationsHeartbeat.StartAt',
+    'schedulerSettings.OperationsHeartbeat.TaskName',
     # Секція 5, задокументований canonical-default фікс (перевірено
     # окремим self-test ConfigLoader/CommittedBravoConfigMatchesCanonicalDefaults):
     # "E:\Archiv" (застарілий placeholder BRAVO.config) -> "" (canonical).
