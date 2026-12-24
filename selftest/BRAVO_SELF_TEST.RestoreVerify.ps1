@@ -239,6 +239,40 @@
         -Name 'RestoreDrill/FallsBackToLocalBackupRootOnly' `
         -Failure "місце drill: системний том, далі локальний фіксований BackupRoot, мережевий і знімний — ні; отримано: $($drillOnSystem.Root) | $($drillOnBackup.Root) | $($drillNowhere.Detail) | $($drillUnc.Detail) | $($drillNetworkDrive.Root)$($drillRemovable.Root)"
 
+    # Справжній junction: літера диска не показує фактичний том.
+    $drillLinkRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DRILL_LINK_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+    $drillLink = Join-Path $drillLinkRoot 'link'
+    try {
+        $drillPlain = Join-Path $drillLinkRoot 'plain'
+        [void][IO.Directory]::CreateDirectory((Join-Path $drillLinkRoot 'target\sub'))
+        [void][IO.Directory]::CreateDirectory($drillPlain)
+        [void](& $env:ComSpec /c mklink /J $drillLink (Join-Path $drillLinkRoot 'target'))
+        $drillLinkDrives = @(
+            [pscustomobject]@{ Drive = 'Q:\'; AvailableFreeSpace = [long]1; TotalSize = [long](999GB); DriveType = 'Fixed' }
+            [pscustomobject]@{ Drive = [IO.Path]::GetPathRoot($drillLinkRoot); AvailableFreeSpace = [long](500GB); TotalSize = [long](999GB); DriveType = 'Fixed' })
+        $drillLinkSelect = {
+            param($SystemRoot, $BackupRoot)
+            Select-BRAVORestoreDrillRoot -Listing $drillSpaceListing -SystemDrillRoot $SystemRoot -BackupRoot $BackupRoot `
+                -MinimumFreeSpaceGB 20 -Drives $drillLinkDrives
+        }
+        $drillLinkSelf = & $drillLinkSelect 'Q:\drill' $drillLink
+        $drillLinkAncestor = & $drillLinkSelect 'Q:\drill' (Join-Path $drillLink 'sub')
+        $drillLinkPlain = & $drillLinkSelect 'Q:\drill' $drillPlain
+        $drillLinkSystem = & $drillLinkSelect (Join-Path $drillLink 'sub') ''
+        Test-BRAVOCondition `
+            -Condition ((Test-Path -LiteralPath (Join-Path $drillLink 'sub')) -and
+                $null -eq $drillLinkSelf.Root -and $drillLinkSelf.Detail.Contains('junction') -and
+                $null -eq $drillLinkAncestor.Root -and $drillLinkAncestor.Detail.Contains('junction') -and
+                $drillLinkPlain.Root -eq (Join-Path $drillPlain 'RESTORE_DRILL') -and
+                $null -eq $drillLinkSystem.Root -and $drillLinkSystem.Detail.Contains('не підтверджено')) `
+            -Name 'RestoreDrill/RejectsReparsePointOnDrillPath' `
+            -Failure "junction на шляху чи в предку drill — місце відхилено (і системне, і резервне), звичайний шлях — прийнято; отримано: $($drillLinkSelf.Root) | $($drillLinkAncestor.Root) | $($drillLinkPlain.Root) | $($drillLinkSystem.Root)"
+    } finally {
+        # Спершу саме посилання: Remove-Item -Recurse на PS 5.1 іде крізь junction.
+        if ([IO.Directory]::Exists($drillLink)) { [IO.Directory]::Delete($drillLink) }
+        Remove-Item -LiteralPath $drillLinkRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
     $drillCleanProbe = & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command (
             "Import-Module '$root\modules\BRAVO.RestoreVerify\BRAVO.RestoreVerify.psd1'; " +
@@ -263,12 +297,12 @@
             function Get-BRAVOVerifiedGenerationArchive { param($Manifest, $Component, $NameTemplate, $ComponentDirectory)
                 [pscustomobject]@{ Name = "$Component.7z"; FullName = "$Component.7z" } }
             function Set-BRAVORestoreDrillDirectoryAcl { param($Path) }
-            function Test-SevenZipArchiveIntegrity { param($SevenZipPath, $ArchivePath, $Password, $TimeoutSeconds, $LegacyBomFallbackCollector)
+            function Test-SevenZipArchiveIntegrity { param($ArchivePath)
                 $events.Add("test:$ArchivePath"); $true }
-            function Get-BRAVOSevenZipArchiveEntries { param($SevenZipPath, $ArchivePath, $Password, $TimeoutSeconds)
+            function Get-BRAVOSevenZipArchiveEntries { param($ArchivePath)
                 [pscustomobject]@{ Success = ($ArchivePath -ne 'UNKNOWN.7z'); Error = 'selftest'; Entries = @(
                     [pscustomobject]@{ IsDirectory = $false; Size = $(if ($ArchivePath -eq 'HUGE.7z') { [long](1PB) * 1000 } else { [long]1 }) }) } }
-            function Invoke-BRAVOSevenZipExtraction { param($SevenZipPath, $ArchivePath, $Password, $ExtractDirectory, $TimeoutSeconds)
+            function Invoke-BRAVOSevenZipExtraction { param($ArchivePath, $ExtractDirectory)
                 $events.Add("extract:$ArchivePath")
                 [IO.File]::WriteAllText((Join-Path $ExtractDirectory 'f.txt'), 'x')
                 if ($ArchivePath -eq 'CRASH.7z') { throw 'selftest crash' }

@@ -192,6 +192,28 @@ function Test-BRAVORestoreDrillFreeSpace {
     }
 }
 
+function Test-BRAVORestoreDrillReparseOnPath {
+    # Junction чи точка монтування на шляху або в предку означає, що літера
+    # диска не показує фактичний том. Fail-closed: помилка читання = $true.
+    # Та сама політика, що Test-BRAVODataRestorePathHasReparseAncestor у
+    # BRAVO.DataRestore (runtime-скрипт, не модуль).
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $current = New-Object System.IO.DirectoryInfo([IO.Path]::GetFullPath($Path))
+        while ($null -ne $current) {
+            if ((Test-Path -LiteralPath $current.FullName -ErrorAction Stop) -and
+                ((Get-Item -LiteralPath $current.FullName -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return $true
+            }
+            $current = $current.Parent
+        }
+        return $false
+    } catch {
+        return $true
+    }
+}
+
 function Select-BRAVORestoreDrillRoot {
     # Каталог для розпакування компонента: системний, а коли там не вміщується —
     # <BackupRoot>\RESTORE_DRILL, лише на локальному фіксованому диску й за тим
@@ -209,7 +231,11 @@ function Select-BRAVORestoreDrillRoot {
 
     $check = @{ Listing = $Listing; MinimumFreeSpaceGB = $MinimumFreeSpaceGB }
     if ($PSBoundParameters.ContainsKey('Drives')) { $check.Drives = $Drives }
-    $system = Test-BRAVORestoreDrillFreeSpace -DrillRoot $SystemDrillRoot @check
+    $system = if (Test-BRAVORestoreDrillReparseOnPath -Path $SystemDrillRoot) {
+        [pscustomobject]@{ Sufficient = $false; Detail = "розпакування пропущено: місце в $SystemDrillRoot не підтверджено — на шляху є посилання (junction чи точка монтування) або його не вдалося перевірити." }
+    } else {
+        Test-BRAVORestoreDrillFreeSpace -DrillRoot $SystemDrillRoot @check
+    }
     if ($system.Sufficient) {
         return [pscustomobject]@{ Root = $SystemDrillRoot; Fallback = $false; Detail = $null }
     }
@@ -233,10 +259,8 @@ function Select-BRAVORestoreDrillRoot {
             }
             if ($driveType -ne 'Fixed') {
                 $rejected = "том $volume з BackupRoot не є локальним фіксованим диском ($driveType)"
-            } elseif (Test-Path -LiteralPath $backupDrillRoot) {
-                if ((Get-Item -LiteralPath $backupDrillRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    $rejected = "$backupDrillRoot є посиланням (reparse point)"
-                }
+            } elseif (Test-BRAVORestoreDrillReparseOnPath -Path $backupDrillRoot) {
+                $rejected = "на шляху $backupDrillRoot є посилання (junction чи точка монтування) або його не вдалося перевірити"
             }
         }
     } catch {
