@@ -3384,6 +3384,64 @@ try {
         -Failure "BRAVO.local.config з порожнім ключем поруч із валідним override мусить fail closed ЦІЛИМ шаром (атомарно) — сусідній archiveRetentionDays=999 НЕ повинен потрапити в ефективний `$global:-стан; отримано: $malformedEmptyKeyResult"
 }
 
+# ============================================================
+# Проігнорований BRAVO.config без BRAVO.local.config має бути видимим у
+# журналах і звіті Health (LegacyConfigIgnoredWarning).
+# ============================================================
+$legacyIgnoredRoot = Join-Path ([IO.Path]::GetTempPath()) `
+    ("BRAVO_LEGACY_IGNORED_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+try {
+    # Без BRAVO.local.config корінь LIMS береться лише зі служби BRAVO —
+    # її підставляє функція Get-CimInstance у runspace проби (хост без LIMS).
+    $legacyIgnoredLims = Join-Path $legacyIgnoredRoot 'LIMS'
+    [void][IO.Directory]::CreateDirectory($legacyIgnoredLims)
+    $legacyIgnoredService = "function global:Get-CimInstance { param(`$ClassName, `$Namespace, `$Filter) " +
+        "if (`$ClassName -eq 'Win32_Service') { [pscustomobject]@{ Name = 'BRAVO'; DisplayName = 'BRAVO Service'; State = 'Running'; StartMode = 'Auto'; PathName = '$legacyIgnoredLims\bravo.exe' } } }; "
+    $legacyIgnoredResults = @(foreach ($legacyIgnoredCase in @('legacy', 'legacy+local', 'none', 'local')) {
+        $caseRoot = Join-Path $legacyIgnoredRoot $legacyIgnoredCase
+        [void][IO.Directory]::CreateDirectory($caseRoot)
+        if ($legacyIgnoredCase -like 'legacy*') {
+            [IO.File]::WriteAllText((Join-Path $caseRoot 'BRAVO.config'), "throw 'BRAVO.config не мав виконуватися'`r`n", (New-Object System.Text.UTF8Encoding $true))
+        }
+        if ($legacyIgnoredCase -like '*local') {
+            [IO.File]::WriteAllText((Join-Path $caseRoot 'BRAVO.local.config'), "@{}`r`n", (New-Object System.Text.UTF8Encoding $false))
+        }
+        $caseProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command (
+            $legacyIgnoredService +
+            "try { Set-StrictMode -Version 2.0; . '$root\BRAVO_CONFIG_LOADER.ps1'; " +
+            "[void](Import-BravoConfiguration -ConfigRoot '$caseRoot' -RuntimeRoot '$root' -DisallowLegacyPrimaryAutoDetect 3>`$null); " +
+            "'RESULT=' + [bool]`$global:BravoConfigurationMetadata.LegacyConfigIgnoredWarning " +
+            "} catch { 'CHILD-ERROR: ' + `$_.Exception.Message }"))
+        "$($legacyIgnoredCase):$($caseProbe.Trim())"
+    }) -join ';'
+    Test-BRAVOCondition `
+        -Condition ($legacyIgnoredResults -eq 'legacy:RESULT=True;legacy+local:RESULT=False;none:RESULT=False;local:RESULT=False') `
+        -Name 'ConfigLoader/IgnoredLegacyConfigWarningOnlyWithoutLocalConfig' `
+        -Failure "попередження лише коли BRAVO.config проігноровано й BRAVO.local.config немає; отримано: $legacyIgnoredResults"
+} finally {
+    Remove-Item -LiteralPath $legacyIgnoredRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$legacyIgnoredHealthAst = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $root 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1'), [ref]$null, [ref]$null)
+$legacyIgnoredPlanText = @($legacyIgnoredHealthAst.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Get-BRAVOHealthCleanRunNotificationPlan' }, $true))[0].Extent.Text
+$legacyIgnoredPlan = & {
+    . ([scriptblock]::Create($legacyIgnoredPlanText))
+    Get-BRAVOHealthCleanRunNotificationPlan -NotificationMode 'errors_only' -LegacyConfigIgnored $true
+}
+$legacyIgnoredConsumers = @(
+    'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1',
+    'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1',
+    'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1' | Where-Object {
+        -not [IO.File]::ReadAllText((Join-Path $root $_), [Text.Encoding]::UTF8).Contains('$configurationMetadata.LegacyConfigIgnoredWarning')
+    })
+Test-BRAVOCondition `
+    -Condition ($legacyIgnoredPlan.Send -and $legacyIgnoredPlan.Severity -eq 'WARNING' -and $legacyIgnoredConsumers.Count -eq 0) `
+    -Name 'Health/IgnoredLegacyConfigIsReported' `
+    -Failure "Archive, Maintenance і Health мають журналювати LegacyConfigIgnoredWarning, а чистий прогін Health — надсилати WARNING і в errors_only; без споживача: $($legacyIgnoredConsumers -join ', ')"
+
 # --- ConfigLoader/ProbesShareOneChildProcess: усі проби фрагмента досі
 # пройшли через ОДИН дочірній раннер (не в батьківському процесі), кожна
 # записала результат, і жодна не побачила канарок попередньої: глобальної

@@ -184,3 +184,127 @@
         ) `
         -Name 'ConfigurationLoader/LegacyConfigSynthesizesRestoreVerifyDefaults' `
         -Failure "loader має синтезувати RestoreVerify-вузли для legacy-конфігів (Saturday/04:00/216/BRAVO_RESTORE_TEST.ps1 зі StrictMode без падінь); отримано: '$legacyRestoreVerifyProbeLast'"
+
+    # --- Restore drill: перевірка вільного місця перед розпакуванням ---
+    $drillSpaceListing = [pscustomobject]@{ Success = $true; Error = $null; Entries = @(
+        [pscustomobject]@{ IsDirectory = $true; Size = [long](500GB) }
+        [pscustomobject]@{ IsDirectory = $false; Size = [long](3GB) }
+        [pscustomobject]@{ IsDirectory = $false; Size = [long](2GB) }
+    ) }
+    $drillSpaceCheck = {
+        param([long]$Free, [long]$Total, $Floor = 20, $Listing = $drillSpaceListing)
+        Test-BRAVORestoreDrillFreeSpace -Listing $Listing -DrillRoot 'C:\selftest' -MinimumFreeSpaceGB $Floor `
+            -Drives @([pscustomobject]@{ Drive = 'C:\'; AvailableFreeSpace = $Free; TotalSize = $Total })
+    }
+    $drillSpaceExact = & $drillSpaceCheck (25GB) (100GB)
+    $drillSpaceShort = & $drillSpaceCheck (25GB - 1) (100GB)
+    $drillSpaceSmallExact = & $drillSpaceCheck (6GB) (10GB)
+    $drillSpaceSmallShort = & $drillSpaceCheck (6GB - 1) (10GB)
+    Test-BRAVOCondition `
+        -Condition ($drillSpaceExact.Sufficient -and -not $drillSpaceShort.Sufficient -and
+            $drillSpaceShort.Detail.Contains('C:\') -and $drillSpaceShort.Detail.Contains('Звільніть місце') -and
+            $drillSpaceSmallExact.Sufficient -and -not $drillSpaceSmallShort.Sufficient) `
+        -Name 'RestoreDrill/FreeSpaceThreshold' `
+        -Failure "рівно на порозі — розпаковувати, на байт менше — ні; малий том (10 GB при порозі 20) має вироджений поріг 1 GB; отримано: $($drillSpaceExact.Sufficient)/$($drillSpaceShort.Detail)/$($drillSpaceSmallExact.Sufficient)/$($drillSpaceSmallShort.Sufficient)"
+    $drillSpaceUnknown = & $drillSpaceCheck (900GB) (999GB) 20 ([pscustomobject]@{ Success = $false; Error = 'selftest listing failure'; Entries = @() })
+    $drillSpaceNoFloor = & $drillSpaceCheck (900GB) (999GB) $null
+    $drillSpaceBadFloor = & $drillSpaceCheck (900GB) (999GB) -1
+    $drillSpaceNoDrive = Test-BRAVORestoreDrillFreeSpace -Listing $drillSpaceListing -DrillRoot 'C:\selftest' -MinimumFreeSpaceGB 20 -Drives @()
+    Test-BRAVOCondition `
+        -Condition (-not $drillSpaceUnknown.Sufficient -and $drillSpaceUnknown.Detail.Contains('selftest listing failure') -and
+            -not $drillSpaceNoFloor.Sufficient -and -not $drillSpaceBadFloor.Sufficient -and -not $drillSpaceNoDrive.Sufficient) `
+        -Name 'RestoreDrill/UnknownSizeOrSpaceSkipsExtraction' `
+        -Failure 'невідомий розмір архіву, некоректний поріг чи невизначене вільне місце мають забороняти розпакування'
+
+    # --- Вибір місця drill: системний том -> BackupRoot -> ніде ---
+    $drillSelect = {
+        param([long]$SystemFree, [long]$BackupFree, $BackupRoot = 'D:\backup', $BackupType = 'Fixed', $Listing = $drillSpaceListing)
+        Select-BRAVORestoreDrillRoot -Listing $Listing -SystemDrillRoot 'C:\selftest' -BackupRoot $BackupRoot -MinimumFreeSpaceGB 20 `
+            -Drives @(
+                [pscustomobject]@{ Drive = 'C:\'; AvailableFreeSpace = $SystemFree; TotalSize = [long](999GB); DriveType = 'Fixed' }
+                [pscustomobject]@{ Drive = 'D:\'; AvailableFreeSpace = $BackupFree; TotalSize = [long](999GB); DriveType = $BackupType })
+    }
+    $drillOnSystem = & $drillSelect (500GB) (500GB)
+    $drillOnBackup = & $drillSelect (10GB) (500GB)
+    $drillNowhere = & $drillSelect (10GB) (10GB)
+    $drillUnc = & $drillSelect (10GB) (500GB) '\\selftest\share'
+    $drillNetworkDrive = & $drillSelect (10GB) (500GB) 'D:\backup' 'Network'
+    $drillRemovable = & $drillSelect (10GB) (500GB) 'D:\backup' 'Removable'
+    Test-BRAVOCondition `
+        -Condition ($drillOnSystem.Root -eq 'C:\selftest' -and -not $drillOnSystem.Fallback -and
+            $drillOnBackup.Root -eq 'D:\backup\RESTORE_DRILL' -and $drillOnBackup.Fallback -and
+            $null -eq $drillNowhere.Root -and $drillNowhere.Detail.Contains('D:\backup\RESTORE_DRILL') -and
+            $null -eq $drillUnc.Root -and $drillUnc.Detail.Contains('мережевий') -and
+            $null -eq $drillNetworkDrive.Root -and $null -eq $drillRemovable.Root) `
+        -Name 'RestoreDrill/FallsBackToLocalBackupRootOnly' `
+        -Failure "місце drill: системний том, далі локальний фіксований BackupRoot, мережевий і знімний — ні; отримано: $($drillOnSystem.Root) | $($drillOnBackup.Root) | $($drillNowhere.Detail) | $($drillUnc.Detail) | $($drillNetworkDrive.Root)$($drillRemovable.Root)"
+
+    $drillCleanProbe = & (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command (
+            "Import-Module '$root\modules\BRAVO.RestoreVerify\BRAVO.RestoreVerify.psd1'; " +
+            "(Test-BRAVORestoreDrillFreeSpace -Listing ([pscustomobject]@{ Success = `$true; Error = `$null; Entries = @() }) " +
+            "-DrillRoot 'C:\selftest' -MinimumFreeSpaceGB 0).Sufficient") 2>&1
+    Test-BRAVOCondition `
+        -Condition (([string](@($drillCleanProbe)[-1])).Trim() -eq 'True') `
+        -Name 'RestoreDrill/ModuleLoadsOwnDependencyInCleanProcess' `
+        -Failure "BRAVO.RestoreVerify має сам імпортувати BRAVO.DiskSpace; вивід чистого процесу: $($drillCleanProbe | Out-String)"
+
+    # Дослівний цикл компонентів BRAVO_RESTORE_TEST.ps1 зі стабами 7-Zip.
+    $drillLoopAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'BRAVO_RESTORE_TEST.ps1'), [ref]$null, [ref]$null)
+    $drillLoopText = @($drillLoopAst.FindAll({ param($node)
+                $node -is [Management.Automation.Language.ForEachStatementAst] -and
+                $node.Variable.VariablePath.UserPath -eq 'archiveDefinition' }, $true))[0].Extent.Text
+    $drillLoopRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DRILL_LOOP_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+    $drillLoopSettingsBefore = Get-Variable -Name maintenanceSettings -Scope Global -ErrorAction SilentlyContinue
+    $drillLoopRun = {
+        param([string[]]$Names, [string]$BackupRoot = '')
+        $events = New-Object System.Collections.Generic.List[string]
+        & {
+            function Get-BRAVOVerifiedGenerationArchive { param($Manifest, $Component, $NameTemplate, $ComponentDirectory)
+                [pscustomobject]@{ Name = "$Component.7z"; FullName = "$Component.7z" } }
+            function Set-BRAVORestoreDrillDirectoryAcl { param($Path) }
+            function Test-SevenZipArchiveIntegrity { param($SevenZipPath, $ArchivePath, $Password, $TimeoutSeconds, $LegacyBomFallbackCollector)
+                $events.Add("test:$ArchivePath"); $true }
+            function Get-BRAVOSevenZipArchiveEntries { param($SevenZipPath, $ArchivePath, $Password, $TimeoutSeconds)
+                [pscustomobject]@{ Success = ($ArchivePath -ne 'UNKNOWN.7z'); Error = 'selftest'; Entries = @(
+                    [pscustomobject]@{ IsDirectory = $false; Size = $(if ($ArchivePath -eq 'HUGE.7z') { [long](1PB) * 1000 } else { [long]1 }) }) } }
+            function Invoke-BRAVOSevenZipExtraction { param($SevenZipPath, $ArchivePath, $Password, $ExtractDirectory, $TimeoutSeconds)
+                $events.Add("extract:$ArchivePath")
+                [IO.File]::WriteAllText((Join-Path $ExtractDirectory 'f.txt'), 'x')
+                if ($ArchivePath -eq 'CRASH.7z') { throw 'selftest crash' }
+                [pscustomobject]@{ Success = $true } }
+            function Register-BRAVOLegacyBomPasswordFallback { param($Result, $ArchivePath, $Collector) $false }
+            function Add-RestoreDrillResult { param($Status, $Component, $ArchiveName, $DurationSeconds, $FileCount, $DirectoryCount, $Detail)
+                $events.Add("$($Status):$Component") }
+            $componentsToCheck = @($Names | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ Type = $_; NameTemplate = 'x'; Destination = 'x' } })
+            $selectedGeneration = [pscustomobject]@{ Manifest = $null }
+            $drillRoot = $drillLoopRoot
+            $backupRootPath = $BackupRoot
+            $arcPath = 'x'; $archivePassword = 'x'; $TimeoutSeconds = 1; $MinimumFileCount = 1; $AsJson = $true
+            $legacyBomFallbackArchives = New-Object 'System.Collections.Generic.List[string]'
+            $restoreDrillStepCurrent = 0
+            . ([scriptblock]::Create($drillLoopText))
+        }
+        return ($events -join ',')
+    }
+    try {
+        $global:maintenanceSettings = @{ Limits = @{ MinimumFreeSpaceGB = 0 } }
+        $drillLoopZero = & $drillLoopRun @()
+        $drillLoopOne = & $drillLoopRun @('HUGE')
+        $drillLoopMany = & $drillLoopRun @('MODEL', 'HUGE', 'UNKNOWN', 'BLOG')
+        $drillLoopCrash = & $drillLoopRun @('CRASH')
+        Test-BRAVOCondition `
+            -Condition ($drillLoopCrash -eq 'test:CRASH.7z,extract:CRASH.7z,FAIL:CRASH' -and
+                @(Get-ChildItem -LiteralPath $drillLoopRoot -Force -ErrorAction SilentlyContinue).Count -eq 0) `
+            -Name 'RestoreDrill/WorkingDirectoryRemovedAfterFailure' `
+            -Failure "після збою розпакування робочий каталог має бути прибраний; отримано: '$drillLoopCrash'"
+        Test-BRAVOCondition `
+            -Condition ($drillLoopZero -eq '' -and $drillLoopOne -eq 'test:HUGE.7z,WARN:HUGE' -and
+                $drillLoopMany -eq 'test:MODEL.7z,extract:MODEL.7z,PASS:MODEL,test:HUGE.7z,WARN:HUGE,test:UNKNOWN.7z,WARN:UNKNOWN,test:BLOG.7z,extract:BLOG.7z,PASS:BLOG') `
+            -Name 'RestoreDrill/LoopSkipsOnlyComponentsWithoutSpace' `
+            -Failure "цикл drill (0/1/N): без місця чи розміру — 7za t, WARN, без розпакування, інші компоненти перевіряються; отримано: '$drillLoopZero' | '$drillLoopOne' | '$drillLoopMany'"
+    } finally {
+        if ($null -ne $drillLoopSettingsBefore) { $global:maintenanceSettings = $drillLoopSettingsBefore.Value }
+        else { Remove-Variable -Name maintenanceSettings -Scope Global -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $drillLoopRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }

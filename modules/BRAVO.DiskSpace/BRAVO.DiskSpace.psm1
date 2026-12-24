@@ -470,6 +470,31 @@ function Resolve-BRAVODiskSpaceGroupRequirement {
 # §24 кроки 1-8 — Фаза 1, per-entity orchestrator
 # ------------------------------------------------------------------
 
+function Test-BRAVODiskSpaceSmallVolume {
+    # Том, уся ємність якого менша за поріг: абсолютний поріг на ньому
+    # недосяжний за побудовою.
+    param([double]$MinimumGB, [AllowNull()]$TotalGB)
+
+    return ($null -ne $TotalGB -and [double]$TotalGB -gt 0 -and [double]$TotalGB -lt $MinimumGB)
+}
+
+function Get-BRAVODiskSpaceEffectiveFloorGB {
+    # Канонічний поріг вільного місця для тому: MinimumGB, а для малого тому —
+    # частка його власної ємності. Споживачі: health-оцінка класифікатора і
+    # restore drill (BRAVO.RestoreVerify).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][double]$MinimumGB,
+        [AllowNull()]$TotalGB,
+        [ValidateRange(0.1, 100)][double]$SmallVolumeFloorPercent = 10
+    )
+
+    if (Test-BRAVODiskSpaceSmallVolume -MinimumGB $MinimumGB -TotalGB $TotalGB) {
+        return [math]::Round(([double]$TotalGB * $SmallVolumeFloorPercent / 100), 2)
+    }
+    return $MinimumGB
+}
+
 function Test-BRAVODiskSpaceEntity {
     # Вхід $EntitySpec (pscustomobject/hashtable), обов'язкові поля:
     #   DisplayPath, RequiresAccess, RequiresFreeSpace
@@ -625,9 +650,9 @@ function Test-BRAVODiskSpaceEntity {
         $healthFloorGB = $minimumGB
         $healthFloorDegraded = $false
         if ($null -ne $minimumGB -and $healthCapacityState -eq 'Known' -and
-            $null -ne $healthTotalGB -and [double]$healthTotalGB -gt 0 -and
-            [double]$healthTotalGB -lt [double]$minimumGB) {
-            $healthFloorGB = [math]::Round(([double]$healthTotalGB * $SmallVolumeFloorPercent / 100), 2)
+            (Test-BRAVODiskSpaceSmallVolume -MinimumGB $minimumGB -TotalGB $healthTotalGB)) {
+            $healthFloorGB = Get-BRAVODiskSpaceEffectiveFloorGB -MinimumGB $minimumGB `
+                -TotalGB $healthTotalGB -SmallVolumeFloorPercent $SmallVolumeFloorPercent
             $healthFloorDegraded = $true
             # Фактичний поріг у Flags, а не лише в Reason: інакше оператор
             # побачив би попередження про 1.5 GB при налаштованих 20 і не
@@ -1017,6 +1042,7 @@ function Write-BRAVODiskSpaceDecisionLog {
 }
 
 Export-ModuleMember -Function @(
+    'Get-BRAVODiskSpaceEffectiveFloorGB',
     'New-BRAVODiskSpaceResult',
     'Resolve-BRAVODiskSpaceStorageIdentity',
     'Get-BRAVODiskSpaceAccessState',
