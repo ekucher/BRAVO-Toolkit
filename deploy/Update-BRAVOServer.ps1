@@ -418,6 +418,17 @@ $interrupted = Resolve-BRAVODeployInterruptedUpdate -MarkerPath (Get-BRAVODeploy
     -KitRoot $script:KitRoot -ScriptPath $PSCommandPath -NewerVersionCheck {
         param($Version, $StagedRoot)
         Get-BRAVODeployUpdaterNewerVersion -Version $Version -StagedRoot $StagedRoot
+    } -TaskRegistration {
+        # Той самий порядок, що й у відкаті: guard, потім BRAVO_SETUP відновленого комплекту.
+        Push-Location $RuntimeRoot
+        try {
+            $guardCode = Invoke-BRAVODeployKitScript -Path (Join-Path $RuntimeRoot 'BRAVO_RUNTIME_GUARD.ps1')
+            if ($guardCode -ne 0) { return ('BRAVO_RUNTIME_GUARD.ps1 exit ' + $guardCode) }
+            $setupCode = Invoke-BRAVODeployKitScript -Path (Join-Path $RuntimeRoot 'BRAVO_SETUP.ps1') -Arguments @('-Action', 'Scheduler', '-NoPause')
+            if ((Get-BRAVODeploySetupExitVerdict -ExitCode $setupCode) -eq 'FAIL') { return ('BRAVO_SETUP -Action Scheduler exit ' + $setupCode) }
+        } finally {
+            Pop-Location
+        }
     }
 Write-BRAVODeployMessageList $interrupted.Messages
 if (-not $interrupted.CanContinue) { exit 2 }
