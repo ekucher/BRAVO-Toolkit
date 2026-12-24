@@ -34,6 +34,7 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             'Protect-BRAVOMachineStateRoot',
             'Get-BRAVOCurrentProcessStartTimeText',
             'Test-BRAVOServiceQuiescenceStateOwnedByCurrentProcess',
+            'Sync-BRAVOStateFileToDisk',
             'Write-BRAVOServiceQuiescenceState',
             'Read-BRAVOServiceQuiescenceState',
             'Clear-BRAVOServiceQuiescenceState',
@@ -115,6 +116,62 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             ) `
             -Name "ServiceQuiescence/SuppressKeepsOwnershipAndServices" `
             -Failure "Set-...RestartSuppressed має виставляти restartSuppressed=true, зберігаючи owner і services"
+
+        # Знеструмлення одразу після позначки: маркер має бути на диску ДО того,
+        # як викликач почне змінювати модель, а незаписаний — зупинити його.
+        $syncProbeFile = Join-Path $quiescenceTestRoot 'sync-probe.txt'
+        [IO.File]::WriteAllText($syncProbeFile, 'x')
+        $syncReadable = $true
+        try { & $quiescenceStateModule { param($Path) Sync-BRAVOStateFileToDisk -Path $Path } $syncProbeFile } catch { $syncReadable = $false }
+        $syncLockedThrew = $false
+        $syncLock = [IO.File]::Open($syncProbeFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            try { & $quiescenceStateModule { param($Path) Sync-BRAVOStateFileToDisk -Path $Path } $syncProbeFile } catch { $syncLockedThrew = $true }
+        } finally { $syncLock.Dispose() }
+        [IO.File]::Delete($syncProbeFile)
+        Test-BRAVOCondition `
+            -Condition ($syncReadable -and $syncLockedThrew) `
+            -Name "ServiceQuiescence/StateSyncFailsClosed" `
+            -Failure "Sync-BRAVOStateFileToDisk має проходити для доступного файлу й кидати виняток, коли записати на диск не вдалося"
+
+        $quiescenceSyncStub = @'
+function Sync-BRAVOStateFileToDisk {
+    param([string]$Path)
+    $script:QuiescenceSyncLog += @([pscustomobject]@{ Leaf = [IO.Path]::GetFileName($Path); Suppressed = [IO.File]::ReadAllText($Path) -match '"restartSuppressed":\s*true' })
+    if ($script:QuiescenceSyncFailOn -and [IO.Path]::GetFileName($Path) -like $script:QuiescenceSyncFailOn) { throw 'self-test: диск не підтвердив запис' }
+}
+'@
+        $quiescenceSyncModule = New-BRAVOSelfTestRuntimeModule `
+            -SourceText ($quiescenceSyncStub + "`n" + $quiescenceStateStubs + "`n" + $systemModuleTextForQuiescence) `
+            -FunctionNames @(
+                'Get-BRAVOServiceQuiescenceStatePath', 'Set-BRAVOSelfTestQuiescenceStatePath', 'Protect-BRAVOMachineStateRoot',
+                'Get-BRAVOCurrentProcessStartTimeText', 'Test-BRAVOServiceQuiescenceStateOwnedByCurrentProcess',
+                'Sync-BRAVOStateFileToDisk', 'Write-BRAVOServiceQuiescenceState', 'Read-BRAVOServiceQuiescenceState',
+                'Set-BRAVOServiceQuiescenceRestartSuppressed')
+        $quiescenceSyncResult = & $quiescenceSyncModule {
+            param($Path)
+            Set-BRAVOSelfTestQuiescenceStatePath -Path $Path
+            $script:QuiescenceSyncLog = @()
+            $script:QuiescenceSyncFailOn = $null
+            [void](Set-BRAVOServiceQuiescenceRestartSuppressed)
+            $log = @($script:QuiescenceSyncLog)
+            $threw = @()
+            foreach ($failOn in @('*.tmp', '*.json')) {
+                $script:QuiescenceSyncFailOn = $failOn
+                try { [void](Set-BRAVOServiceQuiescenceRestartSuppressed) } catch { $threw += @($failOn) }
+            }
+            [pscustomobject]@{ Log = $log; Threw = $threw }
+        } $quiescenceTestStatePath
+        Test-BRAVOCondition `
+            -Condition (
+                @($quiescenceSyncResult.Log).Count -eq 2 -and
+                $quiescenceSyncResult.Log[0].Leaf -like '*.tmp' -and
+                $quiescenceSyncResult.Log[1].Leaf -eq 'BRAVO_SERVICE_QUIESCENCE.json' -and
+                $quiescenceSyncResult.Log[1].Suppressed -and
+                (@($quiescenceSyncResult.Threw) -join ',') -eq '*.tmp,*.json'
+            ) `
+            -Name "ServiceQuiescence/SuppressedMarkerReachesDiskBeforeReturn" `
+            -Failure "маркер restartSuppressed має бути записаний на диск до повернення керування (вміст до підміни, ім'я після), а збій запису — скасовувати дію викликача"
 
         $firstClearResult = & $quiescenceStateModule { Clear-BRAVOServiceQuiescenceState }
         $clearedQuiescenceState = & $quiescenceStateModule {
@@ -1483,6 +1540,7 @@ function Start-Sleep { param($Seconds) }
             'Test-BRAVOServiceQuiescenceStateOwnedByCurrentProcess',
             'Write-BRAVOStateTemporaryText',
             'Write-BRAVOStateFileAtomic',
+            'Sync-BRAVOStateFileToDisk',
             'Write-BRAVOServiceQuiescenceState',
             'Read-BRAVOServiceQuiescenceState',
             'Clear-BRAVOServiceQuiescenceState',

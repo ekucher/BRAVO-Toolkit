@@ -151,6 +151,8 @@ function Get-BRAVOConfiguratorValueAtPath {
             return $null
         }
     }
+    # Кома: інакше масив з одного елемента стає скаляром, а порожній — $null.
+    if ($currentNode -is [array]) { return , $currentNode }
     return $currentNode
 }
 
@@ -495,7 +497,9 @@ function Get-BRAVOConfiguratorModel {
         # $LocalOverrides.Contains($path), який бачив лише плоску форму.
         $suppliedLeaf = Resolve-BRAVOConfiguratorSuppliedLeafOverride -LocalOverrides $LocalOverrides -LeafPath $path
         $overridePresent = [bool]$suppliedLeaf.Found
-        $overrideValue = if ($overridePresent) { $suppliedLeaf.Value } else { $null }
+        # Не "$x = if (...)": if-вираз розгортає масиви з 0/1 елементом.
+        $overrideValue = $null
+        if ($overridePresent) { $overrideValue = $suppliedLeaf.Value }
 
         $model.Add([pscustomobject]@{
             Path             = $path

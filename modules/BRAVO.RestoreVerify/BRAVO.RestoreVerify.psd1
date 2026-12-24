@@ -9,6 +9,8 @@
         'Save-BRAVORestoreVerifyState',
         'Test-BRAVORestoreDrillFreeSpace',
         'Select-BRAVORestoreDrillRoot',
+        'Resolve-BRAVORestoreDrillComponentPlan',
+        'Test-BRAVORestoreDrillVerificationSucceeded',
         'Get-BRAVORestoreVerifyHealthIssue'
     )
     VariablesToExport = @()

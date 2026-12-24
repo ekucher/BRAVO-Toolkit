@@ -123,10 +123,10 @@
             $restoreTestTextForVerify.Contains("BRAVO_RUNTIME_GUARD.ps1") -and
             $restoreTestTextForVerify.Contains('Test-BRAVORuntimeManifestIntegrity') -and
             $restoreTestTextForVerify.Contains('Save-BRAVORestoreVerifyState') -and
-            $restoreTestTextForVerify.Contains('-VerificationSucceeded ($drillFailCount -eq 0 -and $drillWarnCount -eq 0)')
+            $restoreTestTextForVerify.Contains('-VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded -Results @($script:restoreDrillResults))')
         ) `
         -Name 'RestoreTest/ScheduledModeContract' `
-        -Failure 'BRAVO_RESTORE_TEST.ps1 має приймати -NoPause/-NotifyOnSuccess, проходити runtime guard і писати стан верифікації, де LastVerifiedAt оновлюється лише повністю чистим прогоном (0 FAIL і 0 WARN)'
+        -Failure 'BRAVO_RESTORE_TEST.ps1 має приймати -NoPause/-NotifyOnSuccess, проходити runtime guard і писати стан верифікації, де LastVerifiedAt оновлюється лише за політикою Test-BRAVORestoreDrillVerificationSucceeded (0 FAIL, є PASS, WARN лише через порожнє джерело)'
 
     Test-BRAVOCondition `
         -Condition ($restoreTestTextForVerify.Contains('AddDays(-7)') -and
@@ -342,3 +342,159 @@
         else { Remove-Variable -Name maintenanceSettings -Scope Global -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $drillLoopRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+
+    # --- Склад обраної generation (5.3: COMPLETE без увімкненого компонента) ---
+    # #282 NotInstalled / #301 EmptySource: причину фіксує manifest у
+    # componentScope. Drill не має давати FAIL за законно відсутній компонент,
+    # але й сумнів не має ставати успіхом.
+    Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -ErrorAction Stop
+    $drillScopeComponentJson = '{"Enabled":true,"CreateSuccess":true,"IntegritySuccess":true,"HashSuccess":true}'
+    $drillScopeManifest = ConvertFrom-Json ('{"generationId":"20261223_230000","status":"COMPLETE","components":{"MODEL":' +
+        $drillScopeComponentJson + '},"componentScope":{"MODEL":"Planned","BLOG":"NotInstalled","BRAVOEXCH":"EmptySource"}}')
+    $drillScopeLegacyManifest = ConvertFrom-Json ('{"generationId":"20260101_230000","status":"COMPLETE","components":{"MODEL":' +
+        $drillScopeComponentJson + '}}')
+    $drillScopeOddManifest = ConvertFrom-Json ('{"generationId":"20261223_230000","status":"COMPLETE","components":{"MODEL":' +
+        $drillScopeComponentJson + ',"BLOG":' + $drillScopeComponentJson +
+        '},"componentScope":{"BLOG":"NotInstalled","BRAVOEXCH":"Missing","BAZA_APP":"notinstalled","BAZA_WWW":true}}')
+    $presenceModel = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeManifest -Component 'MODEL'
+    $presenceBlog = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeManifest -Component 'BLOG'
+    $presenceExch = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeManifest -Component 'BRAVOEXCH'
+    $presenceLegacy = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeLegacyManifest -Component 'BLOG'
+    $presenceOddPresent = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeOddManifest -Component 'BLOG'
+    $presenceOddMissing = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeOddManifest -Component 'BRAVOEXCH'
+    $presenceOddCase = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeOddManifest -Component 'BAZA_APP'
+    $presenceOddType = Get-BRAVOGenerationComponentPresence -Manifest $drillScopeOddManifest -Component 'BAZA_WWW'
+    $presenceNull = Get-BRAVOGenerationComponentPresence -Manifest $null -Component 'MODEL'
+    Test-BRAVOCondition `
+        -Condition (
+            $presenceModel.Present -and $presenceModel.Complete -and $null -eq $presenceModel.AbsenceReason -and
+            -not $presenceBlog.Present -and $presenceBlog.AbsenceReason -ceq 'NotInstalled' -and
+            -not $presenceExch.Present -and $presenceExch.AbsenceReason -ceq 'EmptySource' -and
+            -not $presenceLegacy.Present -and $null -eq $presenceLegacy.AbsenceReason -and
+            $presenceOddPresent.Present -and $null -eq $presenceOddPresent.AbsenceReason -and
+            -not $presenceOddMissing.Present -and $null -eq $presenceOddMissing.AbsenceReason -and
+            $null -eq $presenceOddCase.AbsenceReason -and $null -eq $presenceOddType.AbsenceReason -and
+            -not $presenceNull.Present -and $null -eq $presenceNull.AbsenceReason
+        ) `
+        -Name 'RestoreDrill/GenerationComponentPresenceIsFailClosed' `
+        -Failure 'Get-BRAVOGenerationComponentPresence: причина відсутності — лише точне NotInstalled/EmptySource у componentScope для компонента, якого немає в components; manifest без componentScope, інше значення, інший регістр, не-рядок чи $null manifest причини не дають'
+
+    $drillPlanText = {
+        param($Manifest, [string[]]$Types, [bool]$Explicit)
+        return (@(Resolve-BRAVORestoreDrillComponentPlan -Manifest $Manifest -ComponentTypes $Types -ExplicitComponent $Explicit |
+            ForEach-Object { "$($_.Component)=$($_.Action)/$($_.ScopeReason)" }) -join ',')
+    }
+    $drillPlanZero = & $drillPlanText $drillScopeManifest @() $false
+    $drillPlanOne = & $drillPlanText $drillScopeManifest @('MODEL') $false
+    $drillPlanMany = & $drillPlanText $drillScopeManifest @('MODEL', 'BLOG', 'BRAVOEXCH') $false
+    $drillPlanLegacy = & $drillPlanText $drillScopeLegacyManifest @('MODEL', 'BLOG') $false
+    $drillPlanUnknown = & $drillPlanText $drillScopeOddManifest @('MODEL', 'BRAVOEXCH') $false
+    $drillPlanExplicitSkip = & $drillPlanText $drillScopeManifest @('BLOG') $true
+    $drillPlanExplicitWarn = & $drillPlanText $drillScopeManifest @('BRAVOEXCH') $true
+    $drillPlanNothingLeft = & $drillPlanText $drillScopeManifest @('BLOG', 'BRAVOEXCH') $false
+    $drillPlanNullManifest = & $drillPlanText $null @('MODEL') $false
+    $drillPlanExplicitDetail = [string]@(Resolve-BRAVORestoreDrillComponentPlan -Manifest $drillScopeManifest `
+        -ComponentTypes @('BLOG') -ExplicitComponent $true)[0].Detail
+    Test-BRAVOCondition `
+        -Condition (
+            $drillPlanZero -eq '' -and
+            $drillPlanOne -eq 'MODEL=Verify/' -and
+            $drillPlanMany -eq 'MODEL=Verify/,BLOG=Skip/NotInstalled,BRAVOEXCH=Warn/EmptySource'
+        ) `
+        -Name 'RestoreDrill/PlanSkipsNotInstalledAndWarnsOnEmptySource' `
+        -Failure "план drill (0/1/N): компонент у generation перевіряється, NotInstalled пропускається (SKIPPED), EmptySource дає WARN; отримано: '$drillPlanZero' | '$drillPlanOne' | '$drillPlanMany'"
+    Test-BRAVOCondition `
+        -Condition (
+            $drillPlanLegacy -eq 'MODEL=Verify/,BLOG=Fail/' -and
+            $drillPlanUnknown -eq 'MODEL=Verify/,BRAVOEXCH=Fail/' -and
+            $drillPlanExplicitSkip -eq 'BLOG=Fail/' -and
+            $drillPlanExplicitWarn -eq 'BRAVOEXCH=Fail/' -and
+            $drillPlanExplicitDetail.Contains('-GenerationId') -and $drillPlanExplicitDetail.Contains('NotInstalled') -and
+            $drillPlanNothingLeft -eq 'BLOG=Skip/NotInstalled,BRAVOEXCH=Warn/EmptySource,Generation=Fail/' -and
+            $drillPlanNullManifest -eq 'MODEL=Fail/'
+        ) `
+        -Name 'RestoreDrill/PlanFailsClosedWithoutConfirmedReason' `
+        -Failure "план drill: manifest без componentScope, нерозпізнана причина, явний -Component відсутнього компонента і «не лишилось що перевіряти» — FAIL; отримано: '$drillPlanLegacy' | '$drillPlanUnknown' | '$drillPlanExplicitSkip' | '$drillPlanExplicitWarn' | '$drillPlanNothingLeft' | '$drillPlanNullManifest'"
+
+    $drillResult = { param($Status, $ScopeReason) [pscustomobject]@{ Status = $Status; ScopeReason = $ScopeReason } }
+    $drillVerifiedSkip = Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'SKIPPED' 'NotInstalled'))
+    $drillVerifiedEmpty = Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'WARN' 'EmptySource'))
+    $drillVerifiedOtherWarn = Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'WARN' $null))
+    $drillVerifiedFail = Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'FAIL' $null))
+    $drillVerifiedNoPass = Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'SKIPPED' 'NotInstalled'), (& $drillResult 'WARN' 'EmptySource'))
+    $drillVerifiedNone = Test-BRAVORestoreDrillVerificationSucceeded -Results @()
+    $drillVerifiedLegacyShape = Test-BRAVORestoreDrillVerificationSucceeded -Results @([pscustomobject]@{ Status = 'PASS' }, [pscustomobject]@{ Status = 'WARN' })
+    Test-BRAVOCondition `
+        -Condition (
+            $drillVerifiedSkip -eq $true -and $drillVerifiedEmpty -eq $true -and
+            $drillVerifiedOtherWarn -eq $false -and $drillVerifiedFail -eq $false -and
+            $drillVerifiedNoPass -eq $false -and $drillVerifiedNone -eq $false -and $drillVerifiedLegacyShape -eq $false
+        ) `
+        -Name 'RestoreDrill/VerificationSucceededPolicy' `
+        -Failure "LastVerifiedAt оновлює лише прогін без FAIL, з щонайменше одним PASS і без WARN, крім законно порожнього джерела (EmptySource); отримано: skip=$drillVerifiedSkip empty=$drillVerifiedEmpty otherWarn=$drillVerifiedOtherWarn fail=$drillVerifiedFail noPass=$drillVerifiedNoPass none=$drillVerifiedNone legacy=$drillVerifiedLegacyShape"
+
+    # WARN через порожнє джерело не лишає вічну тривогу Health: стан WARN зі
+    # свіжим LastVerifiedAt — не Issue навіть після тижнів таких прогонів.
+    $drillScopeStateRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DRILL_SCOPE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [void](New-Item -ItemType Directory -Path $drillScopeStateRoot -Force)
+        $drillScopeStatePath = Get-BRAVORestoreVerifyStatePath -StateRoot $drillScopeStateRoot
+        Save-BRAVORestoreVerifyState -Path $drillScopeStatePath -RunAt (Get-Date).AddDays(-30) -Status PASS -ExitCode 0 `
+            -GenerationId '20261101_230000' -VerificationSucceeded $true
+        Save-BRAVORestoreVerifyState -Path $drillScopeStatePath -RunAt (Get-Date).AddHours(-1) -Status WARN -ExitCode 10 `
+            -GenerationId '20261223_230000' `
+            -VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'WARN' 'EmptySource')))
+        $drillScopeHealth = Get-BRAVORestoreVerifyHealthIssue `
+            -StateResult (Get-BRAVORestoreVerifyState -Path $drillScopeStatePath) -MaxVerificationAgeHours 216
+        Save-BRAVORestoreVerifyState -Path $drillScopeStatePath -RunAt (Get-Date) -Status WARN -ExitCode 10 `
+            -GenerationId '20261223_230000' `
+            -VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded -Results @((& $drillResult 'PASS' $null), (& $drillResult 'WARN' $null)))
+        $drillScopeOtherWarnState = Get-BRAVORestoreVerifyState -Path $drillScopeStatePath
+        Test-BRAVOCondition `
+            -Condition (
+                $null -eq $drillScopeHealth.Issue -and
+                -not [string]::IsNullOrWhiteSpace([string]$drillScopeHealth.Detail) -and
+                ([datetime]::Parse([string]$drillScopeOtherWarnState.State.LastVerifiedAt, [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::RoundtripKind) -lt (Get-Date).AddMinutes(-30))
+            ) `
+            -Name 'RestoreDrill/EmptySourceWarnDoesNotAgeHealthIntoError' `
+            -Failure "WARN лише через порожнє джерело має оновлювати LastVerifiedAt (Health без Issue), а звичайний WARN — ні; Issue: '$($drillScopeHealth.Issue)'"
+    } finally {
+        Remove-Item -LiteralPath $drillScopeStateRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    # Дослівний блок BRAVO_RESTORE_TEST.ps1, що застосовує план до обраної
+    # generation: результати SKIPPED/WARN/FAIL і перелік компонентів для циклу.
+    $drillScopeBlockAst = @($drillLoopAst.FindAll({ param($node)
+                $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Extent.Text.Contains('Resolve-BRAVORestoreDrillComponentPlan') -and
+                -not $node.Extent.Text.Contains('Import-BravoConfiguration') }, $true) |
+        Sort-Object { $_.Extent.Text.Length } | Select-Object -First 1)
+    $drillScopeBlockRun = {
+        param($Manifest, [string[]]$EnabledTypes, [string]$RequestedComponent)
+        $events = New-Object System.Collections.Generic.List[string]
+        $left = & {
+            function Add-RestoreDrillResult { param($Status, $Component, $ArchiveName, $DurationSeconds, $FileCount, $DirectoryCount, $Detail, $ScopeReason)
+                $events.Add("$($Status):$($Component):$ScopeReason") }
+            $Component = $RequestedComponent
+            $componentsToCheck = @($EnabledTypes | ForEach-Object { [pscustomobject]@{ Type = $_; NameTemplate = 'x'; Destination = 'x' } })
+            $selectedGeneration = [pscustomobject]@{ Manifest = $Manifest }
+            $restoreDrillScopeResults = @()
+            . ([scriptblock]::Create($drillScopeBlockAst[0].Extent.Text))
+            (@($componentsToCheck | ForEach-Object { [string]$_.Type }) -join '+')
+        }
+        return ("{0}|{1}" -f ($events -join ','), $left)
+    }
+    $drillScopeBlockMany = if ($drillScopeBlockAst.Count -eq 1) { & $drillScopeBlockRun $drillScopeManifest @('MODEL', 'BLOG', 'BRAVOEXCH') 'All' } else { 'блок не знайдено' }
+    $drillScopeBlockLegacy = if ($drillScopeBlockAst.Count -eq 1) { & $drillScopeBlockRun $drillScopeLegacyManifest @('MODEL', 'BLOG') 'All' } else { 'блок не знайдено' }
+    $drillScopeBlockExplicit = if ($drillScopeBlockAst.Count -eq 1) { & $drillScopeBlockRun $drillScopeManifest @('BLOG') 'BLOG' } else { 'блок не знайдено' }
+    Test-BRAVOCondition `
+        -Condition (
+            $drillScopeBlockMany -eq 'SKIPPED:BLOG:NotInstalled,WARN:BRAVOEXCH:EmptySource|MODEL' -and
+            $drillScopeBlockLegacy -eq 'FAIL:BLOG:|MODEL' -and
+            $drillScopeBlockExplicit -eq 'FAIL:BLOG:|' -and
+            $restoreTestTextForVerify.Contains('-VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded -Results @($script:restoreDrillResults))') -and
+            $restoreTestTextForVerify.Contains('[ValidateSet("PASS", "WARN", "FAIL", "SKIPPED")]')
+        ) `
+        -Name 'RestoreTest/DrillChecksCompositionOfSelectedGeneration' `
+        -Failure "BRAVO_RESTORE_TEST.ps1 має перевіряти склад САМЕ обраної generation: NotInstalled -> SKIPPED, EmptySource -> WARN, без причини чи явний -Component -> FAIL, у цикл ідуть лише наявні компоненти; отримано: '$drillScopeBlockMany' | '$drillScopeBlockLegacy' | '$drillScopeBlockExplicit'"

@@ -9,6 +9,12 @@
 # $env:ProgramFiles (поза runtime, запис лише адміністраторам) і лишається, якщо
 # прогін перервано: наступний запуск пояснює стан за нею.
 #
+# Папок завдань може бути дві: де їх зареєстрував встановлений комплект і куди
+# запише інсталятор нового. Перша в переліку - основна: її завдання в стані й
+# позначці названо лише іменем (як у позначці попереднього формату), завдання
+# іншої - повним шляхом \Папка\Ім'я. Однойменні завдання двох папок так не
+# змішуються, а з однією папкою нічого не змінюється.
+#
 # Файл нічого не друкує: повертає повідомлення, а writer обирає викликач.
 # Test-BRAVODeployRuntimeMatchesManifest береться з BRAVO.Deploy.Rollback.ps1.
 
@@ -30,6 +36,42 @@ function ConvertTo-BRAVODeployTaskPath {
     return '\' + $trimmed + '\'
 }
 
+function Get-BRAVODeployTaskFolderList {
+    # Папки завдань без повторів; основна - перша.
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$TaskPath,
+        [AllowNull()][AllowEmptyCollection()][string[]]$OtherTaskPath = @()
+    )
+    $folders = @(ConvertTo-BRAVODeployTaskPath -TaskPath $TaskPath)
+    foreach ($other in @($OtherTaskPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $folder = ConvertTo-BRAVODeployTaskPath -TaskPath $other
+        if ($folders -notcontains $folder) { $folders += $folder }
+    }
+    return $folders
+}
+
+function Resolve-BRAVODeployTaskKey {
+    # Запис стану чи позначки -> папка й ім'я. Запис без '\' - завдання основної папки.
+    param([Parameter(Mandatory = $true)][string]$TaskPath, [Parameter(Mandatory = $true)][string]$Key)
+    $cut = $Key.LastIndexOf('\')
+    if ($cut -lt 0) { return [pscustomobject]@{ TaskPath = $TaskPath; TaskName = $Key } }
+    return [pscustomobject]@{ TaskPath = $Key.Substring(0, $cut + 1); TaskName = $Key.Substring($cut + 1) }
+}
+
+function Get-BRAVODeployTaskKeyText {
+    # Як назвати завдання операторові: з однією папкою - іменем, з двома - повним шляхом.
+    param(
+        [Parameter(Mandatory = $true)][string]$TaskPath,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Key,
+        [switch]$Qualified
+    )
+    foreach ($item in @($Key | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        if (-not $Qualified) { $item; continue }
+        $task = Resolve-BRAVODeployTaskKey -TaskPath $TaskPath -Key $item
+        $task.TaskPath + $task.TaskName
+    }
+}
+
 function Get-BRAVODeployKitTask {
     # Відсутня папка - це "завдань немає"; будь-яка інша помилка читання летить
     # далі, бо без переліку заміняти файли не можна.
@@ -47,6 +89,28 @@ function Get-BRAVODeployKitTask {
     # У корені Планувальника лежать і чужі завдання.
     if ($TaskPath -eq '\') { $tasks = @($tasks | Where-Object { $_.TaskName -like 'BRAVO*' -or @($Names) -contains $_.TaskName }) }
     return $tasks
+}
+
+function Get-BRAVODeployKitTaskEntry {
+    # Завдання комплекту в усіх його папках: Key (запис стану), TaskPath, TaskName, Task.
+    param(
+        [Parameter(Mandatory = $true)][string[]]$TaskPaths,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Names = @()
+    )
+    # У записах стану ім'я може стояти з папкою; фільтр кореня порівнює самі імена.
+    $plain = @($Names | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { ($_ -split '\\')[-1] })
+    foreach ($folder in $TaskPaths) {
+        foreach ($task in @(Get-BRAVODeployKitTask -TaskPath $folder -Names $plain)) {
+            if ($null -eq $task) { continue }
+            $name = [string]$task.TaskName
+            [pscustomobject]@{
+                Key      = $(if ($folder -eq $TaskPaths[0]) { $name } else { $folder + $name })
+                TaskPath = $folder
+                TaskName = $name
+                Task     = $task
+            }
+        }
+    }
 }
 
 function Open-BRAVODeployOperationLock {
@@ -91,7 +155,7 @@ function Test-BRAVODeployOperationLockBusy {
 function Write-BRAVODeployUpdateMarker {
     param([Parameter(Mandatory = $true)]$State)
     $text = [pscustomobject]@{
-        schemaVersion = 1
+        schemaVersion = 2
         stage         = $State.Stage
         runtimeRoot   = $State.RuntimeRoot
         backupRoot    = $State.BackupRoot
@@ -100,6 +164,7 @@ function Write-BRAVODeployUpdateMarker {
         toVersion     = $State.ToVersion
         lockPath      = $State.LockPath
         taskPath      = $State.TaskPath
+        taskPaths     = @($State.TaskPaths)
         enabledTasks  = @($State.EnabledBefore)
         namesBefore   = @($State.NamesBefore)
         managedNames  = @($State.ManagedNames)
@@ -123,17 +188,20 @@ function New-BRAVODeployQuiesce {
         [Parameter(Mandatory = $true)][string]$ToVersion,
         # Імена, якими керує BRAVO_SETUP: їх Enabled вирішує конфігурація.
         [AllowEmptyCollection()][string[]]$ManagedNames = @(),
+        # Папка, куди завдання запише інсталятор нового комплекту, якщо вона інша.
+        [AllowNull()][AllowEmptyCollection()][string[]]$OtherTaskPath = @(),
         # Перевірений staged-комплект цього прогону: за ним наступний запуск
         # зможе точно відновити runtime після переривання.
         [string]$StagedRoot = ''
     )
     $stream = Open-BRAVODeployOperationLock -Path $LockPath
     try {
-        $folder = ConvertTo-BRAVODeployTaskPath -TaskPath $TaskPath
-        $tasks = @(Get-BRAVODeployKitTask -TaskPath $folder -Names $ManagedNames)
+        $folders = @(Get-BRAVODeployTaskFolderList -TaskPath $TaskPath -OtherTaskPath $OtherTaskPath)
+        $tasks = @(Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $ManagedNames)
         $state = [pscustomobject]@{
             Stage          = 'Prepared'
-            TaskPath       = $folder
+            TaskPath       = $folders[0]
+            TaskPaths      = $folders
             LockPath       = $LockPath
             LockStream     = $stream
             MarkerPath     = $MarkerPath
@@ -142,10 +210,10 @@ function New-BRAVODeployQuiesce {
             StagedRoot     = $StagedRoot
             FromVersion    = $FromVersion
             ToVersion      = $ToVersion
-            EnabledBefore  = @($tasks | Where-Object { $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName })
-            DisabledBefore = @($tasks | Where-Object { -not $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName })
+            EnabledBefore  = @($tasks | Where-Object { $_.Task.Settings.Enabled } | ForEach-Object { $_.Key })
+            DisabledBefore = @($tasks | Where-Object { -not $_.Task.Settings.Enabled } | ForEach-Object { $_.Key })
             ManagedNames   = @($ManagedNames)
-            NamesBefore    = @($tasks | ForEach-Object { [string]$_.TaskName })
+            NamesBefore    = @($tasks | ForEach-Object { $_.Key })
             SetupEnabled   = @()
             Completed      = $false
         }
@@ -172,20 +240,26 @@ function Suspend-BRAVODeployKitTask {
         [switch]$AfterSetup
     )
     if ($null -eq $State) { return }
-    $enabled = @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath -Names $State.ManagedNames | Where-Object { $_.Settings.Enabled } |
-        ForEach-Object { [string]$_.TaskName })
+    $enabled = @(Get-BRAVODeployKitTaskEntry -TaskPaths $State.TaskPaths -Names $State.ManagedNames |
+        Where-Object { $_.Task.Settings.Enabled } | ForEach-Object { $_.Key })
     if ($AfterSetup) { $State.SetupEnabled = $enabled }
-    Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $enabled
+    Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $enabled -Qualified:(@($State.TaskPaths).Count -gt 1)
 }
 
 function Disable-BRAVODeployTaskByName {
     # Повертає завдання, які вимкнути не вдалося.
-    param([Parameter(Mandatory = $true)][string]$TaskPath, [AllowNull()][AllowEmptyCollection()][string[]]$Names)
+    param(
+        # Основна папка: записи без папки належать їй.
+        [Parameter(Mandatory = $true)][string]$TaskPath,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Names,
+        [switch]$Qualified
+    )
     foreach ($name in @($Names | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $task = Resolve-BRAVODeployTaskKey -TaskPath $TaskPath -Key $name
         try {
-            [void](Disable-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction Stop)
+            [void](Disable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop)
         } catch {
-            $name + ' (' + $_.Exception.Message + ')'
+            [string](Get-BRAVODeployTaskKeyText -TaskPath $TaskPath -Key $name -Qualified:$Qualified) + ' (' + $_.Exception.Message + ')'
         }
     }
 }
@@ -200,9 +274,10 @@ function Wait-BRAVODeployKitTaskIdle {
     )
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ($true) {
-        $running = @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath -Names $State.ManagedNames |
-            Where-Object { $_.State -eq 'Running' -or $_.State -eq 'Queued' } |
-            ForEach-Object { [string]$_.TaskName })
+        $running = @(Get-BRAVODeployTaskKeyText -TaskPath $State.TaskPath -Qualified:(@($State.TaskPaths).Count -gt 1) -Key @(
+            Get-BRAVODeployKitTaskEntry -TaskPaths $State.TaskPaths -Names $State.ManagedNames |
+                Where-Object { $_.Task.State -eq 'Running' -or $_.Task.State -eq 'Queued' } |
+                ForEach-Object { $_.Key }))
         if ($running.Count -eq 0 -or (Get-Date) -ge $deadline) { return $running }
         Start-Sleep -Seconds $PollSeconds
     }
@@ -210,17 +285,25 @@ function Wait-BRAVODeployKitTaskIdle {
 
 function Enable-BRAVODeployTaskByName {
     # Повертає завдання, які лишилися не увімкненими.
-    param([Parameter(Mandatory = $true)][string]$TaskPath, [AllowNull()][AllowEmptyCollection()][string[]]$Names)
+    param(
+        # Основна папка: записи без папки належать їй.
+        [Parameter(Mandatory = $true)][string]$TaskPath,
+        [AllowNull()][AllowEmptyCollection()][string[]]$Names,
+        [switch]$Qualified
+    )
     foreach ($name in @($Names | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $target = Resolve-BRAVODeployTaskKey -TaskPath $TaskPath -Key $name
+        $label = [string](Get-BRAVODeployTaskKeyText -TaskPath $TaskPath -Key $name -Qualified:$Qualified)
         try {
-            # Імена вже відібрані викликачем, тож фільтр кореня їх не відсіює.
-            $task = @(Get-BRAVODeployKitTask -TaskPath $TaskPath -Names $Names | Where-Object { $_.TaskName -eq $name })
-            if ($task.Count -eq 0) { $name + ' (завдання не знайдено)'; continue }
+            # Ім'я вже відібране викликачем, тож фільтр кореня його не відсіює.
+            $task = @(Get-BRAVODeployKitTask -TaskPath $target.TaskPath -Names @($target.TaskName) |
+                Where-Object { $_.TaskName -eq $target.TaskName })
+            if ($task.Count -eq 0) { $label + ' (завдання не знайдено)'; continue }
             if (-not $task[0].Settings.Enabled) {
-                [void](Enable-ScheduledTask -TaskPath $TaskPath -TaskName $name -ErrorAction Stop)
+                [void](Enable-ScheduledTask -TaskPath $target.TaskPath -TaskName $target.TaskName -ErrorAction Stop)
             }
         } catch {
-            $name + ' (' + $_.Exception.Message + ')'
+            $label + ' (' + $_.Exception.Message + ')'
         }
     }
 }
@@ -232,24 +315,27 @@ function Remove-BRAVODeployNewKitTask {
     param(
         [Parameter(Mandatory = $true)][string]$TaskPath,
         [AllowEmptyCollection()][string[]]$NamesBefore = @(),
-        [AllowEmptyCollection()][string[]]$ManagedNames = @()
+        [AllowEmptyCollection()][string[]]$ManagedNames = @(),
+        [AllowNull()][AllowEmptyCollection()][string[]]$OtherTaskPath = @()
     )
     $removed = New-Object System.Collections.Generic.List[string]
     $failed = New-Object System.Collections.Generic.List[string]
+    $folders = @(Get-BRAVODeployTaskFolderList -TaskPath $TaskPath -OtherTaskPath $OtherTaskPath)
     try {
-        $new = @(Get-BRAVODeployKitTask -TaskPath $TaskPath -Names $ManagedNames | ForEach-Object { [string]$_.TaskName } |
-            Where-Object { $ManagedNames -contains $_ -and $NamesBefore -notcontains $_ })
+        $new = @(Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $ManagedNames |
+            Where-Object { $ManagedNames -contains $_.TaskName -and $NamesBefore -notcontains $_.Key })
     } catch {
         $new = @()
-        $failed.Add('не вдалося прочитати завдання ' + $TaskPath + ' (' + $_.Exception.Message + ')')
+        $failed.Add('не вдалося прочитати завдання ' + ($folders -join ', ') + ' (' + $_.Exception.Message + ')')
     }
-    foreach ($name in $new) {
+    foreach ($entry in $new) {
+        $name = [string](Get-BRAVODeployTaskKeyText -TaskPath $folders[0] -Key $entry.Key -Qualified:($folders.Count -gt 1))
         try {
-            Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $name -Confirm:$false -ErrorAction Stop
+            Unregister-ScheduledTask -TaskPath $entry.TaskPath -TaskName $entry.TaskName -Confirm:$false -ErrorAction Stop
             $removed.Add($name)
         } catch {
             $failed.Add('не прибрано нове завдання ' + $name + ' (' + $_.Exception.Message + '). Приберіть: ' +
-                "Unregister-ScheduledTask -TaskPath '" + $TaskPath + "' -TaskName '" + $name + "' -Confirm:`$false")
+                "Unregister-ScheduledTask -TaskPath '" + $entry.TaskPath + "' -TaskName '" + $entry.TaskName + "' -Confirm:`$false")
         }
     }
     return [pscustomobject]@{ Removed = $removed.ToArray(); Failed = $failed.ToArray() }
@@ -257,7 +343,10 @@ function Remove-BRAVODeployNewKitTask {
 
 function Get-BRAVODeployEnableCommandText {
     param([string]$TaskPath, [string[]]$Names)
-    return (@($Names) | ForEach-Object { "Enable-ScheduledTask -TaskPath '" + $TaskPath + "' -TaskName '" + $_ + "'" }) -join '; '
+    return (@($Names | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | ForEach-Object {
+            $task = Resolve-BRAVODeployTaskKey -TaskPath $TaskPath -Key $_
+            "Enable-ScheduledTask -TaskPath '" + $task.TaskPath + "' -TaskName '" + $task.TaskName + "'"
+        }) -join '; '
 }
 
 function Get-BRAVODeployNewerVersionText {
@@ -294,6 +383,9 @@ function Complete-BRAVODeployQuiesce {
     $hasFailure = $false
     if ($null -ne $State -and -not $State.Completed) {
         $State.Completed = $true
+        $folders = @($State.TaskPaths)
+        $qualified = $folders.Count -gt 1
+        $text = { param($Keys) @(Get-BRAVODeployTaskKeyText -TaskPath $State.TaskPath -Key $Keys -Qualified:$qualified) }
         try {
             if ($KitState -eq 'Replacing' -or $KitState -eq 'VersionBlocked') {
                 $hasFailure = $true
@@ -312,36 +404,45 @@ function Complete-BRAVODeployQuiesce {
                 }
             } else {
                 $names = @($State.ManagedNames) + @($State.EnabledBefore) + @($State.DisabledBefore)
-                $existing = @(Get-BRAVODeployKitTask -TaskPath $State.TaskPath -Names $names | ForEach-Object { [string]$_.TaskName })
+                $existing = @(Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $names | ForEach-Object { $_.Key })
                 $wanted = @($State.EnabledBefore)
                 if ($KitState -eq 'Consistent') {
-                    $own = @($State.EnabledBefore | Where-Object { $State.ManagedNames -notcontains $_ -and $existing -contains $_ })
+                    # Власне - за іменем: однойменне із завданням комплекту в старій папці власним не є.
+                    $own = @($State.EnabledBefore | Where-Object {
+                            $State.ManagedNames -notcontains (Resolve-BRAVODeployTaskKey -TaskPath $State.TaskPath -Key $_).TaskName -and
+                            $existing -contains $_ })
                     $wanted = @(@($State.SetupEnabled) + $own | Select-Object -Unique)
                     $left = @($State.EnabledBefore | Where-Object { $wanted -notcontains $_ })
                     if ($left.Count -gt 0) {
-                        $messages.Add((New-BRAVODeployMessage 'Warning' ('За конфігурацією нового комплекту більше не вмикаються: ' + ($left -join ', '))))
+                        # Завдання комплекту в папці, куди новий комплект нічого не записав,
+                        # працювали б поруч із новими: вони лишаються вимкненими.
+                        $messages.Add((New-BRAVODeployMessage 'Warning' ('За конфігурацією нового комплекту більше не вмикаються: ' +
+                            ((& $text $left) -join ', ') + $(if ($qualified) {
+                                '. Новий комплект реєструє завдання в ' + $folders[-1] +
+                                '; завдання комплекту з іншої папки лишено вимкненими, щоб вони не працювали поруч із новими. Непотрібні видаліть.'
+                            } else { '' }))))
                     }
                 }
                 $kept = @($wanted | Where-Object { $State.DisabledBefore -contains $_ })
                 if ($kept.Count -gt 0) {
                     $wanted = @($wanted | Where-Object { $State.DisabledBefore -notcontains $_ })
-                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Вимкнені до оновлення лишено вимкненими: ' + ($kept -join ', ') +
+                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Вимкнені до оновлення лишено вимкненими: ' + ((& $text $kept) -join ', ') +
                         '. Якщо їх потрібно ввімкнути: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $kept))))
                 }
                 # Відкат міг не дійти до BRAVO_SETUP, а вимкнене оператором - бути увімкненим.
-                $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names @(
-                    Get-BRAVODeployKitTask -TaskPath $State.TaskPath -Names $names |
-                        Where-Object { $_.Settings.Enabled -and $State.DisabledBefore -contains $_.TaskName } |
-                        ForEach-Object { [string]$_.TaskName }))
+                $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Qualified:$qualified -Names @(
+                    Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $names |
+                        Where-Object { $_.Task.Settings.Enabled -and $State.DisabledBefore -contains $_.Key } |
+                        ForEach-Object { $_.Key }))
                 if ($notDisabled.Count -gt 0) {
                     $hasFailure = $true
                     $messages.Add((New-BRAVODeployMessage 'Error' ('Вимкнені до оновлення завдання не вдалося вимкнути знову: ' + ($notDisabled -join '; '))))
                 }
 
-                $failed = @(Enable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $wanted)
+                $failed = @(Enable-BRAVODeployTaskByName -TaskPath $State.TaskPath -Names $wanted -Qualified:$qualified)
                 if ($failed.Count -gt 0) {
                     $hasFailure = $true
-                    $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника в ' + $State.TaskPath + ': ' +
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника в ' + ($folders -join ', ') + ': ' +
                         ($failed -join '; ') + '. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $wanted))))
                 } else {
                     $messages.Add((New-BRAVODeployMessage 'Ok' ('завдання Планувальника повернуто (увімкнено: ' + $wanted.Count + ')')))
@@ -363,7 +464,7 @@ function Complete-BRAVODeployQuiesce {
         } catch {
             $hasFailure = $true
             $messages.Add((New-BRAVODeployMessage 'Error' ('Завершення паузи завдань не виконано: ' + $_.Exception.Message +
-                ' Перевірте завдання в ' + $State.TaskPath + ' вручну; увімкнені до оновлення: ' + (@($State.EnabledBefore) -join ', '))))
+                ' Перевірте завдання в ' + ($folders -join ', ') + ' вручну; увімкнені до оновлення: ' + ((& $text $State.EnabledBefore) -join ', '))))
         } finally {
             if ($null -ne $State.LockStream) { $State.LockStream.Dispose() }
         }
@@ -406,17 +507,22 @@ function Get-BRAVODeployNoBackupWarning {
     param(
         [Parameter(Mandatory = $true)][string]$TaskPath,
         [Parameter(Mandatory = $true)][string]$BackupTaskName,
-        [AllowEmptyCollection()][string[]]$ManagedNames = @()
+        [AllowEmptyCollection()][string[]]$ManagedNames = @(),
+        [AllowNull()][AllowEmptyCollection()][string[]]$OtherTaskPath = @()
     )
+    $folders = @(Get-BRAVODeployTaskFolderList -TaskPath $TaskPath -OtherTaskPath $OtherTaskPath)
     try {
-        $tasks = @(Get-BRAVODeployKitTask -TaskPath $TaskPath -Names (@($ManagedNames) + $BackupTaskName))
+        $tasks = @(Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names (@($ManagedNames) + $BackupTaskName))
     } catch {
-        return ('не вдалося перевірити завдання ' + $TaskPath + ': переконайтеся, що ' + $BackupTaskName + ' увімкнене, інакше копій не буде.')
+        return ('не вдалося перевірити завдання ' + ($folders -join ', ') + ': переконайтеся, що ' + $BackupTaskName + ' увімкнене, інакше копій не буде.')
     }
-    $backupEnabled = @($tasks | Where-Object { $_.TaskName -eq $BackupTaskName -and $_.Settings.Enabled }).Count -gt 0
-    if ($backupEnabled -and @($tasks | Where-Object { $_.Settings.Enabled }).Count -gt 0) { return $null }
-    return ('РЕЗЕРВНІ КОПІЇ НЕ СТВОРЮВАТИМУТЬСЯ, доки завдання не ввімкнуть: ' + $BackupTaskName + ' у ' + $TaskPath +
-        ' не ввімкнене. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $TaskPath @($BackupTaskName)))
+    $backup = @($tasks | Where-Object { $_.TaskName -eq $BackupTaskName })
+    $backupEnabled = @($backup | Where-Object { $_.Task.Settings.Enabled }).Count -gt 0
+    if ($backupEnabled -and @($tasks | Where-Object { $_.Task.Settings.Enabled }).Count -gt 0) { return $null }
+    # Остання папка - та, куди завдання записав новий комплект.
+    $folder = $(if ($backup.Count -gt 0) { $backup[-1].TaskPath } else { $folders[-1] })
+    return ('РЕЗЕРВНІ КОПІЇ НЕ СТВОРЮВАТИМУТЬСЯ, доки завдання не ввімкнуть: ' + $BackupTaskName + ' у ' + $folder +
+        ' не ввімкнене. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $folder @($BackupTaskName)))
 }
 
 function Resolve-BRAVODeployInterruptedUpdate {
@@ -452,6 +558,10 @@ function Resolve-BRAVODeployInterruptedUpdate {
         $backupRoot = [string]$marker.backupRoot
         $lockPath = [string]$marker.lockPath
         $taskPath = ConvertTo-BRAVODeployTaskPath -TaskPath ([string]$marker.taskPath)
+        # Позначка попереднього формату має одну папку, а завдання в ній названо іменами.
+        $folders = @(Get-BRAVODeployTaskFolderList -TaskPath $taskPath -OtherTaskPath $(
+            if ($null -ne $marker.PSObject.Properties['taskPaths']) { @($marker.taskPaths | ForEach-Object { [string]$_ }) } else { @() }))
+        $qualified = $folders.Count -gt 1
         $enabled = @($marker.enabledTasks | ForEach-Object { [string]$_ })
         $fromVersion = [string]$marker.fromVersion
         $toVersion = [string]$marker.toVersion
@@ -474,7 +584,8 @@ function Resolve-BRAVODeployInterruptedUpdate {
 
     $messages.Add((New-BRAVODeployMessage 'Warning' ('Попереднє оновлення ' + [string]$marker.fromVersion + ' -> ' + [string]$marker.toVersion +
         ' не завершено (етап ' + $stage + '). Комплект: ' + $markerRoot + '; backup: ' + $backupRoot +
-        '; увімкнені до нього завдання в ' + $taskPath + ': ' + ($enabled -join ', '))))
+        '; увімкнені до нього завдання в ' + ($folders -join ', ') + ': ' +
+        (@(Get-BRAVODeployTaskKeyText -TaskPath $taskPath -Key $enabled -Qualified:$qualified) -join ', '))))
 
     if (-not [string]::Equals($markerRoot.TrimEnd('\'), $RuntimeRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
         $messages.Add((New-BRAVODeployMessage 'Error' ('Спершу запустіть скрипт із -RuntimeRoot ''' + $markerRoot + '''.')))
@@ -510,12 +621,14 @@ function Resolve-BRAVODeployInterruptedUpdate {
         if ($stage -eq 'Replacing' -and -not $isOldKit) {
             # Перерваний прогін міг лишити завдання увімкненими або запущеними.
             # Чужі завдання не чіпаються; без знімка в позначці - уся тека комплекту.
-            $ours = { -not $hasSnapshot -or $taskNames -contains $_.TaskName }
-            $stopped = @(Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames | Where-Object $ours |
-                Where-Object { $_.Settings.Enabled } | ForEach-Object { [string]$_.TaskName })
-            $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names $stopped)
-            $running = @(Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames | Where-Object $ours |
-                Where-Object { $_.State -eq 'Running' -or $_.State -eq 'Queued' } | ForEach-Object { [string]$_.TaskName })
+            $plainNames = @($taskNames | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { (Resolve-BRAVODeployTaskKey -TaskPath $taskPath -Key $_).TaskName })
+            $ours = { -not $hasSnapshot -or $plainNames -contains $_.TaskName }
+            $stopped = @(Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $taskNames | Where-Object $ours |
+                Where-Object { $_.Task.Settings.Enabled } | ForEach-Object { $_.Key })
+            $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names $stopped -Qualified:$qualified)
+            $running = @(Get-BRAVODeployTaskKeyText -TaskPath $taskPath -Qualified:$qualified -Key @(
+                Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $taskNames | Where-Object $ours |
+                    Where-Object { $_.Task.State -eq 'Running' -or $_.Task.State -eq 'Queued' } | ForEach-Object { $_.Key }))
             if ($notDisabled.Count -gt 0 -or $running.Count -gt 0) {
                 $messages.Add((New-BRAVODeployMessage 'Error' ('Runtime не змінено. ' +
                     $(if ($notDisabled.Count -gt 0) { 'НЕ ВИМКНЕНО завдання, вимкніть вручну: ' + ($notDisabled -join '; ') + '. ' } else { '' }) +
@@ -559,7 +672,8 @@ function Resolve-BRAVODeployInterruptedUpdate {
 
         # Нові завдання перерваного оновлення зайві; повторний прогін створить їх знову.
         if (($isOldKit -or $reason) -and $hasSnapshot) {
-            $removal = Remove-BRAVODeployNewKitTask -TaskPath $taskPath -NamesBefore $namesBefore -ManagedNames $managedNames
+            $removal = Remove-BRAVODeployNewKitTask -TaskPath $taskPath -NamesBefore $namesBefore -ManagedNames $managedNames `
+                -OtherTaskPath $folders
             if ($removal.Removed.Count -gt 0) {
                 $messages.Add((New-BRAVODeployMessage 'Warning' ('прибрано завдання, зареєстровані перерваним оновленням: ' + ($removal.Removed -join ', '))))
             }
@@ -568,7 +682,7 @@ function Resolve-BRAVODeployInterruptedUpdate {
                 return (& $finish $false)
             }
         } elseif ($isOldKit -or $reason) {
-            $messages.Add((New-BRAVODeployMessage 'Warning' ('позначка без переліку попередніх завдань: перевірте в ' + $taskPath +
+            $messages.Add((New-BRAVODeployMessage 'Warning' ('позначка без переліку попередніх завдань: перевірте в ' + ($folders -join ', ') +
                 ', чи не лишилися вимкнені завдання нової версії')))
         }
 
@@ -587,9 +701,9 @@ function Resolve-BRAVODeployInterruptedUpdate {
             $blocked = Get-BRAVODeployNewerVersionText -TaskPath $taskPath -Names $enabled -MarkerPath $MarkerPath
         }
         if ($null -ne $blocked) {
-            $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names @(
-                Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames | Where-Object { $_.Settings.Enabled } |
-                    ForEach-Object { [string]$_.TaskName }))
+            $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Qualified:$qualified -Names @(
+                Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $taskNames | Where-Object { $_.Task.Settings.Enabled } |
+                    ForEach-Object { $_.Key }))
             $messages.Add((New-BRAVODeployMessage 'Error' $(if ($notDisabled.Count -eq 0) { 'Завдання BRAVO вимкнені.' }
                 else { 'НЕ ВИМКНЕНО завдання, вимкніть вручну: ' + ($notDisabled -join '; ') + '.' })))
             $messages.Add((New-BRAVODeployMessage 'Error' $blocked))
@@ -604,16 +718,16 @@ function Resolve-BRAVODeployInterruptedUpdate {
         }
 
         # BRAVO_SETUP цього чи перерваного прогону міг увімкнути вимкнене оператором.
-        $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names @(
-            Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames |
-                Where-Object { $_.Settings.Enabled -and $namesBefore -contains $_.TaskName -and $enabled -notcontains $_.TaskName } |
-                ForEach-Object { [string]$_.TaskName }))
+        $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Qualified:$qualified -Names @(
+            Get-BRAVODeployKitTaskEntry -TaskPaths $folders -Names $taskNames |
+                Where-Object { $_.Task.Settings.Enabled -and $namesBefore -contains $_.Key -and $enabled -notcontains $_.Key } |
+                ForEach-Object { $_.Key }))
         if ($notDisabled.Count -gt 0) {
             $messages.Add((New-BRAVODeployMessage 'Error' ('Вимкнені до оновлення завдання не вдалося вимкнути знову: ' +
                 ($notDisabled -join '; ') + '. Вимкніть їх і повторіть запуск.')))
             return (& $finish $false)
         }
-        $failed = @(Enable-BRAVODeployTaskByName -TaskPath $taskPath -Names $enabled)
+        $failed = @(Enable-BRAVODeployTaskByName -TaskPath $taskPath -Names $enabled -Qualified:$qualified)
         if ($failed.Count -gt 0) {
             $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника: ' + ($failed -join '; ') +
                 '. Увімкніть їх і повторіть запуск.')))

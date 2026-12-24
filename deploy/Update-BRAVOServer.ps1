@@ -130,7 +130,7 @@ function Wait-BRAVODeployUpdaterTask {
 function Remove-BRAVODeployUpdaterNewTask {
     # Повертає те, що прибрати не вдалося.
     if ($null -eq $script:Quiesce) { return }
-    $removal = Remove-BRAVODeployNewKitTask -TaskPath $script:Quiesce.TaskPath `
+    $removal = Remove-BRAVODeployNewKitTask -TaskPath $script:Quiesce.TaskPath -OtherTaskPath $script:Quiesce.TaskPaths `
         -NamesBefore $script:Quiesce.NamesBefore -ManagedNames $script:Quiesce.ManagedNames
     foreach ($name in $removal.Removed) { Write-Note ('прибрано нове завдання, якого попередній комплект не знає: ' + $name) }
     return $removal.Failed
@@ -466,46 +466,16 @@ Write-Step '1. Preflight: поріг вільного місця (пастка �
 
 $configPath = Join-Path $RuntimeRoot 'BRAVO.config'
 
-# Ефективна конфігурація читається в ДОЧІРНЬОМУ powershell.exe, а не тут.
-# Import-BravoConfiguration змінює глобальний стан процесу — зокрема
-# встановлює $global:ScriptVersion зі СТАРОЇ VERSION.json. Далі гейти
-# запускають BRAVO_SETUP у цьому ж процесі, його завантажувач бачить
-# успадкований global і друкує хибне попередження "VERSION.json (нова) і
-# BRAVO.config (стара) містять різні версії пакета" — при повністю
-# коректній конфігурації. Ізоляція дочірнім процесом — та сама конвенція,
-# що вже застосована в self-test репозиторію з тієї самої причини.
-
-$probe = @'
-param([string]$RuntimeRoot, [string]$ConfigPath)
-$ErrorActionPreference = 'Stop'
-. (Join-Path $RuntimeRoot 'BRAVO_CONFIG_LOADER.ps1')
-Import-BravoConfiguration -ConfigRoot $RuntimeRoot -ConfigPath $ConfigPath -RuntimeRoot $RuntimeRoot
-[pscustomobject]@{
-    Floor    = [double]$global:maintenanceSettings.Limits.MinimumFreeSpaceGB
-    Excluded = @($global:maintenanceSettings.Limits.ExcludedDrives)
-    LimsRoot = [string]$global:effectiveLimsRoot
-    TaskPath = [string]$global:schedulerSettings.TaskPath
-    LockPath = [string]$global:operationLockSettings.Path
-    BackupTaskName = [string]$global:schedulerSettings.Backup.TaskName
-    TaskNames = @($global:schedulerSettings.Values | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('TaskName') } |
-        ForEach-Object { [string]$_['TaskName'] })
-} | ConvertTo-Json -Compress
-'@
-
-$probePath = Join-Path $env:TEMP ('BRAVO_UPDATE_PROBE_' + [guid]::NewGuid().ToString('N') + '.ps1')
-try {
-    [System.IO.File]::WriteAllText($probePath, $probe, (New-Object System.Text.UTF8Encoding($true)))
-    $probeOutput = & powershell.exe -NoProfile -NonInteractive -File $probePath `
-        -RuntimeRoot $RuntimeRoot -ConfigPath $configPath
-    if ($LASTEXITCODE -ne 0) {
-        throw ('Не вдалося прочитати ефективну конфігурацію (' + $LASTEXITCODE + '): ' +
-            ($probeOutput -join ' '))
-    }
-} finally {
-    Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue
+# Ефективна конфігурація - та, з якою працюють завдання ВСТАНОВЛЕНОГО комплекту
+# (Get-BRAVODeployInstalledKitConfiguration, BRAVO.Deploy.Version.ps1). Комплект
+# 5.3 сам BRAVO.config не виконує: якщо файл лишився після оновлення з 5.2.x,
+# папку й імена завдань, operation lock і поріг місця з нього брати не можна.
+$installedKitIgnoresLegacyConfig = Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $RuntimeRoot
+$effective = Get-BRAVODeployInstalledKitConfiguration -RuntimeRoot $RuntimeRoot `
+    -IgnoresLegacyConfig $installedKitIgnoresLegacyConfig
+if ($installedKitIgnoresLegacyConfig -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+    Write-Note ('встановлений комплект не читає BRAVO.config: конфігурацію взято з вбудованих значень і BRAVO.local.config')
 }
-
-$effective = ($probeOutput | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1) | ConvertFrom-Json
 $floor = [double]$effective.Floor
 $excluded = @($effective.Excluded)
 $limsRoot = [string]$effective.LimsRoot
@@ -766,6 +736,10 @@ if ($orphans.Count -gt 0) {
 }
 Write-Ok 'сторонніх скриптів у комплекті немає'
 
+# Папка, куди завдання запише інсталятор нового комплекту. Порожньо - та сама,
+# що у встановленого (комплект, який ще постачає BRAVO.config).
+$installerTaskFolder = ''
+
 # --- Перенесення BRAVO.config ------------------------------------------------
 # До backup і першої зміни runtime. Усі перевірки робить код НОВОГО комплекту
 # (його правила й діятимуть), лише після звірки staged-дерева з
@@ -846,6 +820,13 @@ if (-not (Test-Path -LiteralPath (Join-Path $staged 'BRAVO.config') -PathType Le
         throw ('Перехід на новий комплект зупинено до backup, runtime не змінено. Не пройдено перевірок конфігурації: ' +
             $configStopCount + ' (див. рядки вище). Усуньте всі причини й повторіть запуск.')
     }
+
+    # Те саме правило, що в Get-BRAVODeployTaskConfigPathReport: schedulerSettings.TaskPath
+    # з BRAVO.local.config, а без нього - папка за замовчуванням нового комплекту.
+    $installerTaskFolder = $installerTaskPath
+    if ([string]::IsNullOrWhiteSpace($installerTaskFolder)) {
+        $installerTaskFolder = [string]@(Get-BRAVODeployInstallerTaskLiteral -StagedRoot $staged -Key TaskPath)[0]
+    }
 }
 
 # --- 4. Backup копіюванням --------------------------------------------------
@@ -858,8 +839,9 @@ if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
 }
 if (Test-Path -LiteralPath $BackupRoot) { throw ('Каталог backup вже існує: ' + $BackupRoot) }
 
-# Планувальник не має запустити завдання на напівзаміненому комплекті.
-$script:Quiesce = New-BRAVODeployQuiesce -TaskPath $taskPath -LockPath $operationLockPath `
+# Планувальник не має запустити завдання на напівзаміненому комплекті: ні в папці
+# встановленого комплекту, ні в тій, куди завдання запише інсталятор нового.
+$script:Quiesce = New-BRAVODeployQuiesce -TaskPath $taskPath -OtherTaskPath @($installerTaskFolder) -LockPath $operationLockPath `
     -MarkerPath (Get-BRAVODeployUpdateMarkerPath) -RuntimeRoot $RuntimeRoot -BackupRoot $BackupRoot `
     -FromVersion ([string]$currentVersion.packageVersion) -ToVersion $targetVersion `
     -StagedRoot $staged `
@@ -869,6 +851,9 @@ if ($notDisabled.Count -gt 0) {
     throw ('Не вдалося вимкнути завдання Планувальника: ' + ($notDisabled -join '; ') + '. Runtime не змінено.')
 }
 Write-Ok ('завдання BRAVO вимкнено на час оновлення: ' + @($script:Quiesce.EnabledBefore).Count)
+if (@($script:Quiesce.TaskPaths).Count -gt 1) {
+    Write-Note ('папки завдань (встановлений комплект; новий комплект): ' + (@($script:Quiesce.TaskPaths) -join '; '))
+}
 $stillRunning = @(Wait-BRAVODeployKitTaskIdle -State $script:Quiesce)
 if ($stillRunning.Count -gt 0) {
     throw ('Виконуються завдання BRAVO: ' + ($stillRunning -join ', ') + '. Runtime не змінено; повторіть запуск пізніше.')
@@ -1007,8 +992,8 @@ if ($tasksFailed) {
 # Останнім рядком: без увімкненого завдання архівації копій не буде.
 $backupTaskName = [string]$effective.BackupTaskName
 if ([string]::IsNullOrWhiteSpace($backupTaskName)) { $backupTaskName = 'BRAVO_ARCHIV' }
-$noBackup = Get-BRAVODeployNoBackupWarning -TaskPath $script:Quiesce.TaskPath -BackupTaskName $backupTaskName `
-    -ManagedNames $script:Quiesce.ManagedNames
+$noBackup = Get-BRAVODeployNoBackupWarning -TaskPath $script:Quiesce.TaskPath -OtherTaskPath $script:Quiesce.TaskPaths `
+    -BackupTaskName $backupTaskName -ManagedNames $script:Quiesce.ManagedNames
 if ($noBackup) { Write-Warn2 $noBackup }
 if ($tasksFailed) { exit 2 }
 exit 0

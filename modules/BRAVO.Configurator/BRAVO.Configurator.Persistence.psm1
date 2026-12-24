@@ -113,9 +113,25 @@ function Get-BRAVOConfiguratorDefaultConfig {
         ключ кешу або минув TTL.
     #>
     [CmdletBinding()]
-    param([Parameter(Mandatory = $true)][string]$RuntimeRoot)
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        # Override-и сайту: з них беруться ЛИШЕ корені даних, без яких комплект
+        # без служби BRAVO не визначає шляхи. Default цих полів лишається канонічним.
+        [hashtable]$LocalOverrides = @{}
+    )
+
+    $rootOverrides = @{}
+    foreach ($rootPath in @('pathSettings.LIMSRoot', 'pathSettings.BackupRoot')) {
+        $supplied = Resolve-BRAVOConfiguratorSuppliedLeafOverride -LocalOverrides $LocalOverrides -LeafPath $rootPath
+        if ($supplied.Found -and -not [string]::IsNullOrWhiteSpace([string]$supplied.Value)) {
+            $rootOverrides[$rootPath] = [string]$supplied.Value
+        }
+    }
 
     $cacheKey = Get-BRAVOConfiguratorDefaultConfigCacheKey -RuntimeRoot $RuntimeRoot
+    foreach ($rootPath in @($rootOverrides.Keys | Sort-Object)) {
+        $cacheKey = "$cacheKey|$rootPath=$($rootOverrides[$rootPath])"
+    }
     $nowUtc = [DateTime]::UtcNow
     $cached = $script:DefaultConfigCache
     if ($null -eq $cached -or
@@ -123,7 +139,15 @@ function Get-BRAVOConfiguratorDefaultConfig {
         ($nowUtc - $cached.CreatedUtc).TotalSeconds -ge $script:DefaultConfigCacheTtlSeconds -or
         $nowUtc -lt $cached.CreatedUtc) {
         $script:DefaultConfigComputationCount++
-        $computed = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $RuntimeRoot -CandidateOverrides @{}
+        $computed = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $RuntimeRoot -CandidateOverrides $rootOverrides
+        if ($rootOverrides.Count -gt 0) {
+            Import-Module -Name (Join-Path (Split-Path -Path $PSScriptRoot -Parent) 'BRAVO.Configuration\BRAVO.Configuration.psd1') -ErrorAction Stop
+            $canonicalPathSettings = (Get-BRAVODefaultConfiguration).pathSettings
+            foreach ($rootPath in @($rootOverrides.Keys)) {
+                $leaf = $rootPath.Split('.')[1]
+                $computed.pathSettings.$leaf = $canonicalPathSettings[$leaf]
+            }
+        }
         $cached = [pscustomobject]@{
             Key        = $cacheKey
             CreatedUtc = $nowUtc
@@ -308,7 +332,7 @@ function Test-BRAVOConfiguratorCandidateOverrides {
         # DefaultConfig без override-ів береться з кешу модуля (див.
         # Get-BRAVOConfiguratorDefaultConfig): той самий canonical прогін,
         # лише без повторного дочірнього процесу на кожен Apply.
-        $defaultConfig = Get-BRAVOConfiguratorDefaultConfig -RuntimeRoot $RuntimeRoot
+        $defaultConfig = Get-BRAVOConfiguratorDefaultConfig -RuntimeRoot $RuntimeRoot -LocalOverrides $MergedOverrides
         $model = Get-BRAVOConfiguratorModel -SchemaCatalog $SchemaCatalog -DefaultConfig $defaultConfig -LocalOverrides $MergedOverrides
         $model = Update-BRAVOConfiguratorEffective -Model $model -RuntimeRoot $RuntimeRoot -CandidateOverridesOverride $MergedOverrides
         $validation = Invoke-BRAVOConfiguratorValidation -Model $model
@@ -800,6 +824,7 @@ function New-BRAVOConfiguratorSeedLocalConfig {
 }
 
 Export-ModuleMember -Function @(
+    'Get-BRAVOConfiguratorDefaultConfig',
     'Get-BRAVOConfiguratorProductionOverrideState',
     'Merge-BRAVOConfiguratorCandidateOverrides',
     'Test-BRAVOConfiguratorCandidateOverrides',

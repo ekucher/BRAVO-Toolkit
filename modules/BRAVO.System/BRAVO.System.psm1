@@ -245,7 +245,8 @@ function Write-BRAVOStateFileAtomic {
 # Рішення: власник (Maintenance/DataRestore) ПЕРЕД зупинкою пише
 # персистентний маркер зі своїм pid+processStartTime і ТОЧНИМИ resolved
 # іменами служб; при штатному відновленні служб у finally — прибирає.
-# Watchdog (Health, кожні 4 год) стартує служби ЛИШЕ якщо маркер існує,
+# Watchdog (Health, кожні 4 год; маркер Maintenance раніше переймає профіль
+# -RecoverServices) стартує служби ЛИШЕ якщо маркер існує,
 # власник МЕРТВИЙ і restartSuppressed=false. Без маркера (ручна зупинка
 # техпідтримкою) BRAVO не чіпає служби ніколи.
 #
@@ -409,6 +410,25 @@ function Test-BRAVOServiceQuiescenceStateOwnedByCurrentProcess {
     return ([string]$State.processStartTime -eq [string]$currentStartTimeText)
 }
 
+function Sync-BRAVOStateFileToDisk {
+    # Чекає, доки вміст файлу і його поточне ім'я фізично записано на диск
+    # (FlushFileBuffers), а не лише в кеш Windows. Невдача — виняток: викликач
+    # не має права покладатися на незаписаний стан. Повтори — на випадок, коли
+    # файл на мить відкрив антивірус.
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    for ($attempt = 1; ; $attempt++) {
+        try {
+            $stream = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]'ReadWrite, Delete')
+            try { $stream.Flush($true) } finally { $stream.Dispose() }
+            return
+        } catch {
+            if ($attempt -ge 5) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
 function Write-BRAVOServiceQuiescenceState {
     # Пишеться ПЕРЕД першою зупинкою служби. Збій запису має абортувати
     # зупинку у викликача (fail-closed): без маркера аварія знову стала б
@@ -485,6 +505,10 @@ function Write-BRAVOServiceQuiescenceState {
     try {
         $json = $state | ConvertTo-Json -Depth 5
         [IO.File]::WriteAllText($temporaryStatePath, $json, (New-Object Text.UTF8Encoding($false)))
+        # Двічі: вміст — до підміни, щоб після знеструмлення на місці маркера не
+        # лишився порожній файл; ім'я — після, щоб не лишився попередній маркер
+        # без restartSuppressed, коли bravocmd.exe уже змінює модель.
+        Sync-BRAVOStateFileToDisk -Path $temporaryStatePath
         if ([IO.File]::Exists($statePath)) {
             # .NET Framework відхиляє null-backup у Replace — тому явний шлях.
             [IO.File]::Replace($temporaryStatePath, $statePath, $backupStatePath)
@@ -492,6 +516,7 @@ function Write-BRAVOServiceQuiescenceState {
         } else {
             [IO.File]::Move($temporaryStatePath, $statePath)
         }
+        Sync-BRAVOStateFileToDisk -Path $statePath
     } finally {
         if ([IO.File]::Exists($temporaryStatePath)) {
             [IO.File]::Delete($temporaryStatePath)

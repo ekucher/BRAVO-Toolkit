@@ -8171,6 +8171,325 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
 }
 
 # =====================================================================
+# Update-BRAVOServer.ps1: дві папки завдань і конфігурація встановленого комплекту
+# =====================================================================
+# Планувальник фейковий і розрізняє папки: ключ завдання - "папка|ім'я".
+& {
+    $fDeploy = Join-Path $root 'deploy'
+    $fUpdater = [IO.File]::ReadAllText((Join-Path $fDeploy 'Update-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
+    . (Join-Path $fDeploy 'BRAVO.Deploy.Rollback.ps1')
+    . (Join-Path $fDeploy 'BRAVO.Deploy.Staging.ps1')
+    . (Join-Path $fDeploy 'BRAVO.Deploy.Version.ps1')
+    . (Join-Path $fDeploy 'BRAVO.Deploy.Quiesce.ps1')
+
+    $fBox = Join-Path ([IO.Path]::GetTempPath()) ('bravo_folders_' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($fBox)
+    try {
+        $script:FTasks = [ordered]@{}
+        function Get-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath)
+            foreach ($key in @($script:FTasks.Keys)) { if ($script:FTasks[$key].TaskPath -eq $TaskPath) { $script:FTasks[$key] } }
+        }
+        function Disable-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath, [string]$TaskName)
+            $script:FTasks[$TaskPath + '|' + $TaskName].Settings.Enabled = $false
+        }
+        function Enable-ScheduledTask {
+            [CmdletBinding()] param([string]$TaskPath, [string]$TaskName)
+            $script:FTasks[$TaskPath + '|' + $TaskName].Settings.Enabled = $true
+        }
+        function Unregister-ScheduledTask {
+            [CmdletBinding(SupportsShouldProcess = $true)] param([string]$TaskPath, [string]$TaskName)
+            $script:FTasks.Remove($TaskPath + '|' + $TaskName)
+        }
+        $fAdd = {
+            param([string]$Folder, [string]$Name, [bool]$Enabled)
+            $script:FTasks[$Folder + '|' + $Name] = [pscustomobject]@{ TaskPath = $Folder; TaskName = $Name; State = 'Ready'
+                Settings = [pscustomobject]@{ Enabled = $Enabled } }
+        }
+        $fOn = { (@($script:FTasks.Values | Where-Object { $_.Settings.Enabled } | ForEach-Object { $_.TaskPath + $_.TaskName }) -join ',') }
+        $fAll = { (@($script:FTasks.Values | ForEach-Object { $_.TaskPath + $_.TaskName }) -join ',') }
+        $fManaged = @('BRAVO_ARCHIV', 'BRAVO_HEALTH', 'BRAVO_NEW')
+        # 5.2.7: завдання в \OLD\ (папка з BRAVO.config). У \BRAVO\, куди писатиме
+        # інсталятор 5.3, уже лежать однойменні: одне увімкнене, одне вимкнув оператор.
+        $fSeed = {
+            $script:FTasks = [ordered]@{}
+            & $fAdd '\OLD\' 'BRAVO_ARCHIV' $true
+            & $fAdd '\OLD\' 'BRAVO_HEALTH' $true
+            & $fAdd '\OLD\' 'OWN' $true
+            & $fAdd '\OLD\' 'OPOFF' $false
+            & $fAdd '\BRAVO\' 'BRAVO_ARCHIV' $true
+            & $fAdd '\BRAVO\' 'BRAVO_HEALTH' $false
+        }
+        $fSeedOn = '\OLD\BRAVO_ARCHIV,\OLD\BRAVO_HEALTH,\OLD\OWN,\BRAVO\BRAVO_ARCHIV'
+        # BRAVO_SETUP нового комплекту: реєструє свої завдання увімкненими лише в \BRAVO\.
+        $fSetupNew = { foreach ($name in $fManaged) { & $fAdd '\BRAVO\' $name $true } }
+        $fMarker = Join-Path $fBox 'pending.json'
+        $fLock = Join-Path $fBox 'BRAVO_OPERATION.lock'
+        $fRuntime = Join-Path $fBox 'runtime'
+        $fBackup = Join-Path $fBox 'backup'
+        foreach ($dir in @($fRuntime, $fBackup)) {
+            [void][IO.Directory]::CreateDirectory($dir)
+            [IO.File]::WriteAllText((Join-Path $dir 'A.ps1'), 'old')
+            [IO.File]::WriteAllText((Join-Path $dir 'RUNTIME_MANIFEST.json'),
+                (@{ files = @{ 'A.ps1' = (Get-BRAVODeployFileSha256 -Path (Join-Path $dir 'A.ps1')) } } | ConvertTo-Json))
+        }
+        $fBegin = {
+            param([string[]]$Other = @('\BRAVO\'))
+            New-BRAVODeployQuiesce -TaskPath '\OLD\' -OtherTaskPath $Other -LockPath $fLock -MarkerPath $fMarker `
+                -RuntimeRoot $fRuntime -BackupRoot $fBackup -FromVersion '5.2.7' -ToVersion '5.3.0' -ManagedNames $fManaged
+        }
+        # Сценарій, що кидає виняток (зокрема на коді без другої папки), - це провал перевірки, а не suite.
+        $fRun = {
+            param([scriptblock]$Scenario)
+            try { & $Scenario } catch {
+                if (Test-Path -LiteralPath $fMarker) { Remove-Item -LiteralPath $fMarker -Force -ErrorAction SilentlyContinue }
+                [pscustomobject]@{ Error = $_.Exception.Message }
+            }
+        }
+        $fText = { param($Result) $(if ($null -ne $Result.PSObject.Properties['Error']) { 'виняток: ' + $Result.Error } else { ($Result | ConvertTo-Json -Compress -Depth 3) }) }
+
+        # --- 5.2.7 -> 5.3, папки різні: успіх --------------------------------
+        $fSuccess = & $fRun {
+            & $fSeed
+            $q = & $fBegin
+            $notDisabled = @(Suspend-BRAVODeployKitTask -State $q)
+            $during = & $fOn
+            $marker = [IO.File]::ReadAllText($fMarker) | ConvertFrom-Json
+            $script:FTasks['\BRAVO\|BRAVO_ARCHIV'].State = 'Running'
+            $running = @(Wait-BRAVODeployKitTaskIdle -State $q -TimeoutSeconds 0)
+            $script:FTasks['\BRAVO\|BRAVO_ARCHIV'].State = 'Ready'
+            & $fSetupNew
+            $notDisabled += @(Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+            $between = & $fOn
+            $done = Complete-BRAVODeployQuiesce -State $q -KitState Consistent
+            $warnings = @($done.Messages | Where-Object { $_.Severity -eq 'Warning' } | ForEach-Object { $_.Message }) -join ' | '
+            $archiveOn = Get-BRAVODeployNoBackupWarning -TaskPath $q.TaskPath -OtherTaskPath $q.TaskPaths -BackupTaskName 'BRAVO_ARCHIV' -ManagedNames $fManaged
+            $after = & $fOn
+            $script:FTasks['\BRAVO\|BRAVO_ARCHIV'].Settings.Enabled = $false
+            $archiveOff = Get-BRAVODeployNoBackupWarning -TaskPath $q.TaskPath -OtherTaskPath $q.TaskPaths -BackupTaskName 'BRAVO_ARCHIV' -ManagedNames $fManaged
+            [pscustomobject]@{
+                NotDisabled = $notDisabled.Count; During = $during; Between = $between; After = $after
+                Running = ($running -join ','); HasFailure = $done.HasFailure; Warnings = $warnings
+                MarkerPaths = (@($marker.taskPaths) -join ','); MarkerEnabled = (@($marker.enabledTasks) -join ',')
+                MarkerLeft = (Test-Path -LiteralPath $fMarker); ArchiveOn = [string]$archiveOn; ArchiveOff = [string]$archiveOff
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fSuccess.PSObject.Properties['Error'] -and $fSuccess.NotDisabled -eq 0 -and
+                $fSuccess.During -eq '' -and $fSuccess.Between -eq '' -and $fSuccess.Running -eq '\BRAVO\BRAVO_ARCHIV' -and
+                $fSuccess.MarkerPaths -eq '\OLD\,\BRAVO\' -and
+                $fSuccess.MarkerEnabled -eq 'BRAVO_ARCHIV,BRAVO_HEALTH,OWN,\BRAVO\BRAVO_ARCHIV') `
+            -Name 'Deploy/QuiesceCoversInstallerTaskFolder' `
+            -Failure "папка інсталятора нового комплекту відрізняється від папки встановленого: на час заміни вимикаються завдання обох, запущене в будь-якій виявляється, а позначка зберігає папку кожного завдання ($(& $fText $fSuccess))"
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fSuccess.PSObject.Properties['Error'] -and -not $fSuccess.HasFailure -and -not $fSuccess.MarkerLeft -and
+                $fSuccess.After -eq '\OLD\OWN,\BRAVO\BRAVO_ARCHIV,\BRAVO\BRAVO_NEW' -and
+                $fSuccess.Warnings.Contains('\OLD\BRAVO_ARCHIV') -and $fSuccess.Warnings.Contains('\OLD\BRAVO_HEALTH') -and
+                $fSuccess.Warnings.Contains('видаліть') -and $fSuccess.Warnings.Contains("-TaskPath '\BRAVO\' -TaskName 'BRAVO_HEALTH'") -and
+                $fSuccess.ArchiveOn -eq '' -and $fSuccess.ArchiveOff.Contains("-TaskPath '\BRAVO\' -TaskName 'BRAVO_ARCHIV'")) `
+            -Name 'Deploy/OldFolderKitTasksStayDisabledNextToNewOnes' `
+            -Failure "після успіху вмикаються завдання нового комплекту й власні; завдання комплекту зі старої папки лишаються вимкненими з попередженням, однойменне вимкнене оператором у новій папці не вмикається, а попередження про копії дивиться в обидві папки ($(& $fText $fSuccess))"
+
+        # --- 5.2.7 -> 5.3, папки різні: відкат -------------------------------
+        $fRollback = & $fRun {
+            & $fSeed
+            $q = & $fBegin
+            [void](Suspend-BRAVODeployKitTask -State $q)
+            & $fSetupNew
+            [void](Suspend-BRAVODeployKitTask -State $q -AfterSetup)
+            $removal = Remove-BRAVODeployNewKitTask -TaskPath $q.TaskPath -OtherTaskPath $q.TaskPaths `
+                -NamesBefore $q.NamesBefore -ManagedNames $q.ManagedNames
+            $done = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+            [pscustomobject]@{ Removed = ($removal.Removed -join ','); Failed = @($removal.Failed).Count
+                HasFailure = $done.HasFailure; All = (& $fAll); On = (& $fOn); MarkerLeft = (Test-Path -LiteralPath $fMarker) }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fRollback.PSObject.Properties['Error'] -and $fRollback.Removed -eq '\BRAVO\BRAVO_NEW' -and
+                $fRollback.Failed -eq 0 -and -not $fRollback.HasFailure -and -not $fRollback.MarkerLeft -and $fRollback.On -eq $fSeedOn -and
+                $fRollback.All -eq '\OLD\BRAVO_ARCHIV,\OLD\BRAVO_HEALTH,\OLD\OWN,\OLD\OPOFF,\BRAVO\BRAVO_ARCHIV,\BRAVO\BRAVO_HEALTH') `
+            -Name 'Deploy/RollbackAcrossTaskFoldersRestoresEachFolder' `
+            -Failure "відкат прибирає лише нові завдання з папки інсталятора й повертає кожній папці її стан; однойменні завдання двох папок не плутаються ($(& $fText $fRollback))"
+
+        # --- обрив після BRAVO_SETUP і відновлення наступним запуском ---------
+        $fInterrupt = {
+            & $fSeed
+            $q = & $fBegin
+            [void](Suspend-BRAVODeployKitTask -State $q)
+            Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+            & $fSetupNew
+            $q.LockStream.Dispose()
+        }
+        $fResume = & $fRun {
+            # файли вже замінено частково, а зареєстроване новим комплектом завдання виконується
+            & $fInterrupt
+            [IO.File]::WriteAllText((Join-Path $fRuntime 'A.ps1'), 'new-half')
+            $script:FTasks['\BRAVO\|BRAVO_NEW'].State = 'Running'
+            $busy = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $fMarker -RuntimeRoot $fRuntime
+            $busyOn = & $fOn
+            [IO.File]::WriteAllText((Join-Path $fRuntime 'A.ps1'), 'old')
+            # файли старі, але на сервері вже записано вищу версію
+            & $fInterrupt
+            $blocked = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $fMarker -RuntimeRoot $fRuntime -NewerVersionCheck { '5.3.0' }
+            $blockedOn = & $fOn
+            # файли старі: наступний запуск повертає все сам
+            & $fInterrupt
+            $next = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $fMarker -RuntimeRoot $fRuntime
+            [pscustomobject]@{ Busy = (-not $busy.CanContinue); BusyOn = $busyOn
+                BusyText = (@($busy.Messages | ForEach-Object { $_.Message }) -join ' | ')
+                Blocked = (-not $blocked.CanContinue); BlockedOn = $blockedOn
+                BlockedText = (@($blocked.Messages | ForEach-Object { $_.Message }) -join ' | ')
+                CanContinue = $next.CanContinue; All = (& $fAll); On = (& $fOn); MarkerLeft = (Test-Path -LiteralPath $fMarker) }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fResume.PSObject.Properties['Error'] -and
+                $fResume.Busy -and $fResume.BusyOn -eq '' -and $fResume.BusyText.Contains('Виконуються завдання: \BRAVO\BRAVO_NEW') -and
+                $fResume.Blocked -and $fResume.BlockedOn -eq '' -and
+                $fResume.BlockedText.Contains("-TaskPath '\BRAVO\' -TaskName 'BRAVO_ARCHIV'") -and
+                $fResume.BlockedText.Contains("-TaskPath '\OLD\' -TaskName 'BRAVO_ARCHIV'") -and
+                $fResume.CanContinue -and -not $fResume.MarkerLeft -and $fResume.On -eq $fSeedOn -and
+                $fResume.All -eq '\OLD\BRAVO_ARCHIV,\OLD\BRAVO_HEALTH,\OLD\OWN,\OLD\OPOFF,\BRAVO\BRAVO_ARCHIV,\BRAVO\BRAVO_HEALTH') `
+            -Name 'Deploy/InterruptedUpdateAcrossTaskFoldersIsResumed' `
+            -Failure "після обриву наступний запуск за позначкою вимикає завдання обох папок і бачить запущене в будь-якій, прибирає зареєстровані перерваним оновленням і повертає кожній папці її стан ($(& $fText $fResume))"
+
+        # --- позначка попереднього формату (5.3.0-rc.2): одна папка, самі імена --
+        $fLegacy = & $fRun {
+            & $fSeed
+            foreach ($task in @($script:FTasks.Values)) { $task.Settings.Enabled = $false }
+            [IO.File]::WriteAllText($fMarker, (([ordered]@{
+                        schemaVersion = 1; stage = 'Replacing'; runtimeRoot = $fRuntime; backupRoot = $fBackup; stagedRoot = ''
+                        fromVersion = '5.2.7'; toVersion = '5.3.0'; lockPath = $fLock; taskPath = '\OLD\'
+                        enabledTasks = @('BRAVO_ARCHIV', 'BRAVO_HEALTH', 'OWN')
+                        namesBefore = @('BRAVO_ARCHIV', 'BRAVO_HEALTH', 'OWN', 'OPOFF'); managedNames = $fManaged
+                        createdAt = (Get-Date).ToString('o') }) | ConvertTo-Json), (New-Object Text.UTF8Encoding($true)))
+            $next = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $fMarker -RuntimeRoot $fRuntime
+            [pscustomobject]@{ CanContinue = $next.CanContinue; On = (& $fOn); MarkerLeft = (Test-Path -LiteralPath $fMarker)
+                Text = (@($next.Messages | ForEach-Object { $_.Message }) -join ' | ') }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fLegacy.PSObject.Properties['Error'] -and $fLegacy.CanContinue -and -not $fLegacy.MarkerLeft -and
+                $fLegacy.On -eq '\OLD\BRAVO_ARCHIV,\OLD\BRAVO_HEALTH,\OLD\OWN' -and
+                $fLegacy.Text.Contains('завдання в \OLD\: BRAVO_ARCHIV, BRAVO_HEALTH, OWN')) `
+            -Name 'Deploy/InterruptedUpdateReadsPreviousMarkerFormat' `
+            -Failure "позначку без переліку папок читаємо як одну папку з іменами: завдання в ній повертаються, однойменні в іншій папці не чіпаються ($(& $fText $fLegacy))"
+
+        # --- та сама папка: стан, позначка й повідомлення без змін --------------
+        $fSame = & $fRun {
+            & $fSeed
+            $q = & $fBegin @('OLD', '\old\', '')
+            [void](Suspend-BRAVODeployKitTask -State $q)
+            $during = & $fOn
+            $marker = [IO.File]::ReadAllText($fMarker) | ConvertFrom-Json
+            $script:FTasks['\OLD\|OWN'].State = 'Running'
+            $running = @(Wait-BRAVODeployKitTaskIdle -State $q -TimeoutSeconds 0)
+            $script:FTasks['\OLD\|OWN'].State = 'Ready'
+            $done = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+            [pscustomobject]@{ Paths = (@($q.TaskPaths) -join ','); Enabled = (@($q.EnabledBefore) -join ','); Before = (@($q.NamesBefore) -join ',')
+                MarkerPaths = (@($marker.taskPaths) -join ','); MarkerEnabled = (@($marker.enabledTasks) -join ','); MarkerPath = [string]$marker.taskPath
+                During = $during; Running = ($running -join ','); On = (& $fOn); HasFailure = $done.HasFailure
+                Text = (@($done.Messages | ForEach-Object { $_.Message }) -join ' | ') }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fSame.PSObject.Properties['Error'] -and $fSame.Paths -eq '\OLD\' -and $fSame.MarkerPaths -eq '\OLD\' -and
+                $fSame.MarkerPath -eq '\OLD\' -and $fSame.Enabled -eq 'BRAVO_ARCHIV,BRAVO_HEALTH,OWN' -and
+                $fSame.MarkerEnabled -eq $fSame.Enabled -and $fSame.Before -eq 'BRAVO_ARCHIV,BRAVO_HEALTH,OWN,OPOFF' -and
+                $fSame.During -eq '\BRAVO\BRAVO_ARCHIV' -and $fSame.Running -eq 'OWN' -and -not $fSame.HasFailure -and
+                $fSame.On -eq $fSeedOn -and $fSame.Text -eq 'завдання Планувальника повернуто (увімкнено: 3)') `
+            -Name 'Deploy/SameTaskFolderKeepsStateAndMarkerShape' `
+            -Failure "папка інсталятора та сама, що у встановленого комплекту: одна папка, завдання названо іменами, сусідню папку не зачеплено, повідомлення ті самі ($(& $fText $fSame))"
+
+        # --- конфігурація встановленого комплекту ------------------------------
+        # Завантажувач фейковий: повертає, з якими параметрами його викликано й звідки.
+        $fKit = Join-Path $fBox 'kit'
+        [void][IO.Directory]::CreateDirectory($fKit)
+        $fLoader = @'
+function Import-BravoConfiguration {
+    param([string]$ConfigRoot, [string]$ConfigPath, [string]$RuntimeRoot, [switch]$DisallowLegacyPrimaryAutoDetect)
+    if ($env:BRAVO_SELFTEST_PROBE_FAIL -eq '1') { exit 3 }
+    $caller = [string]$MyInvocation.ScriptName
+    $global:maintenanceSettings = @{ Limits = @{ MinimumFreeSpaceGB = 7
+            ExcludedDrives = @($caller, (Get-Acl -LiteralPath (Split-Path -Parent $caller)).Sddl) } }
+    $global:effectiveLimsRoot = (@($PSBoundParameters.Keys | Sort-Object) -join ',')
+    $global:schedulerSettings = @{ TaskPath = $(if ($ConfigPath) { '\FROM_BRAVO_CONFIG\' } else { '\BRAVO\' })
+        Backup = @{ TaskName = 'BRAVO_ARCHIV' }; Health = @{ TaskName = 'BRAVO_HEALTH' } }
+    $global:operationLockSettings = @{ Path = [string]$ConfigPath }
+}
+'@
+        [IO.File]::WriteAllText((Join-Path $fKit 'BRAVO_CONFIG_LOADER.ps1'), $fLoader, (New-Object Text.UTF8Encoding($true)))
+        [IO.File]::WriteAllText((Join-Path $fKit 'BRAVO.config'), '@{}')
+        $fWork = Join-Path $fBox 'work'
+        [void][IO.Directory]::CreateDirectory($fWork)
+        $fProbe = & $fRun {
+            $new = Invoke-BRAVODeployInstalledKitConfigurationProbe -RuntimeRoot $fKit -IgnoresLegacyConfig $true -WorkDirectory $fWork
+            $old = Invoke-BRAVODeployInstalledKitConfigurationProbe -RuntimeRoot $fKit -IgnoresLegacyConfig $false -WorkDirectory $fWork
+            [pscustomobject]@{ NewBound = [string]$new.LimsRoot; NewTaskPath = [string]$new.TaskPath; NewLock = [string]$new.LockPath
+                OldBound = [string]$old.LimsRoot; OldTaskPath = [string]$old.TaskPath; OldLock = [string]$old.LockPath
+                Names = (@($new.TaskNames | Sort-Object) -join ','); Floor = [double]$new.Floor }
+        }
+        Test-BRAVOCondition `
+            -Condition ($null -eq $fProbe.PSObject.Properties['Error'] -and
+                $fProbe.NewBound -eq 'ConfigRoot,DisallowLegacyPrimaryAutoDetect,RuntimeRoot' -and $fProbe.NewTaskPath -eq '\BRAVO\' -and
+                $fProbe.NewLock -eq '' -and $fProbe.OldBound -eq 'ConfigPath,ConfigRoot,RuntimeRoot' -and
+                $fProbe.OldTaskPath -eq '\FROM_BRAVO_CONFIG\' -and $fProbe.OldLock -eq (Join-Path $fKit 'BRAVO.config') -and
+                $fProbe.Names -eq 'BRAVO_ARCHIV,BRAVO_HEALTH' -and $fProbe.Floor -eq 7) `
+            -Name 'Deploy/InstalledKitConfigurationIsReadLikeItsTasks' `
+            -Failure "комплект, що не виконує BRAVO.config, читається без -ConfigPath і з -DisallowLegacyPrimaryAutoDetect (залишений файл не дає папки завдань), старіший - з явним BRAVO.config ($(& $fText $fProbe))"
+
+        $fPrivateBase = Join-Path $env:SystemRoot 'Temp'
+        $fListProbeDirs = { @(Get-ChildItem -LiteralPath $fPrivateBase -Directory -Filter 'BRAVO_UPDATE_PROBE_*' -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+        $fIsElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+        $fPrivate = & $fRun {
+            $before = & $fListProbeDirs
+            $threw = ''
+            $config = $null
+            try { $config = Get-BRAVODeployInstalledKitConfiguration -RuntimeRoot $fKit -IgnoresLegacyConfig $true } catch { $threw = $_.Exception.Message }
+            $failed = ''
+            $env:BRAVO_SELFTEST_PROBE_FAIL = '1'
+            try { [void](Get-BRAVODeployInstalledKitConfiguration -RuntimeRoot $fKit -IgnoresLegacyConfig $true) } catch { $failed = $_.Exception.Message }
+            finally { $env:BRAVO_SELFTEST_PROBE_FAIL = $null }
+            $left = @(& $fListProbeDirs | Where-Object { $before -notcontains $_ })
+            $file = $(if ($null -ne $config) { [string]@($config.Excluded)[0] } else { '' })
+            [pscustomobject]@{ Threw = $threw; Failed = $failed; Left = ($left -join ','); File = $file
+                Sddl = $(if ($null -ne $config) { [string]@($config.Excluded)[1] } else { '' })
+                FileLeft = $(if ($file) { Test-Path -LiteralPath (Split-Path -Parent $file) } else { $false }) }
+        }
+        $fPrivateOk = $null -eq $fPrivate.PSObject.Properties['Error'] -and $fPrivate.Left -eq '' -and $fPrivate.Failed -ne ''
+        if ($fPrivateOk -and $fIsElevated) {
+            $fPrivateOk = $fPrivate.Threw -eq '' -and -not $fPrivate.FileLeft -and
+                [string]::Equals((Split-Path -Parent (Split-Path -Parent $fPrivate.File)), $fPrivateBase, [StringComparison]::OrdinalIgnoreCase) -and
+                (Split-Path -Leaf (Split-Path -Parent $fPrivate.File)) -like 'BRAVO_UPDATE_PROBE_*' -and
+                $fPrivate.Sddl -match '^O:BA.*D:P[A-Z]*\(A;OICI;FA;;;(BA|SY)\)\(A;OICI;FA;;;(BA|SY)\)$'
+        } elseif ($fPrivateOk) {
+            # Без елевації приватний каталог не створити: читання зупиняється, а не пише деінде.
+            $fPrivateOk = $fPrivate.Threw -match '[\u0400-\u04FF]'
+        }
+        Test-BRAVOCondition `
+            -Condition ($fPrivateOk -and @(Get-ChildItem -LiteralPath $fWork -Force).Count -eq 1) `
+            -Name 'Deploy/ConfigurationProbeFileLivesInPrivateDirectory' `
+            -Failure "службовий файл перевірки створюється в приватному каталозі (BRAVO.Deploy.Staging.ps1) і прибирається разом із ним і після успіху, і після збою читання ($(& $fText $fPrivate))"
+
+        # --- зв'язок в оновлювачі ----------------------------------------------
+        $fProbeAt = $fUpdater.IndexOf('$effective = Get-BRAVODeployInstalledKitConfiguration -RuntimeRoot $RuntimeRoot')
+        Test-BRAVOCondition `
+            -Condition ($fProbeAt -gt 0 -and
+                $fUpdater.IndexOf('$installedKitIgnoresLegacyConfig = Test-BRAVODeployInstalledKitIgnoresLegacyConfig -RuntimeRoot $RuntimeRoot') -lt $fProbeAt -and
+                $fUpdater.Contains('-IgnoresLegacyConfig $installedKitIgnoresLegacyConfig') -and
+                $fProbeAt -lt $fUpdater.IndexOf("Write-Step '2. Preflight") -and
+                -not $fUpdater.Contains('$env:TEMP') -and -not $fUpdater.Contains('Import-BravoConfiguration -ConfigRoot') -and
+                $fUpdater.Contains('New-BRAVODeployQuiesce -TaskPath $taskPath -OtherTaskPath @($installerTaskFolder)') -and
+                $fUpdater.IndexOf('$installerTaskFolder = $installerTaskPath') -gt $fUpdater.IndexOf('if ($configStopCount -gt 0) {') -and
+                $fUpdater.Contains('Remove-BRAVODeployNewKitTask -TaskPath $script:Quiesce.TaskPath -OtherTaskPath $script:Quiesce.TaskPaths') -and
+                $fUpdater.Contains('Get-BRAVODeployNoBackupWarning -TaskPath $script:Quiesce.TaskPath -OtherTaskPath $script:Quiesce.TaskPaths')) `
+            -Name 'Deploy/UpdaterUsesInstalledKitConfigurationAndBothTaskFolders' `
+            -Failure 'Update-BRAVOServer.ps1 мусить читати конфігурацію так, як її читає встановлений комплект (до preflight завдань, без файла в %TEMP%), і передавати паузі, прибиранню нових завдань та попередженню про копії папку інсталятора нового комплекту'
+    } finally {
+        $script:FTasks = $null
+        if (Test-Path -LiteralPath $fBox) { Remove-Item -LiteralPath $fBox -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# =====================================================================
 # Приватний staging розкатки (#545, AUD-AG14-001)
 # =====================================================================
 # Раніше Update-BRAVOServer.ps1 і Install-BRAVOServer.ps1 розпаковували комплект

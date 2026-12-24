@@ -424,11 +424,23 @@ function Invoke-BRAVOMaintenanceServiceLogProcessing {
     # WebWwwLogsProcessedCount) у міру обробки. Джерела, каталоги призначення,
     # фільтри, повтори переміщення і $bravoLogRotationLogger — конфігурація
     # прогону з області Invoke-BRAVOMaintenance.
+    #
+    # -TraceBusyIsWarning (лише профіль -RecoverServices; нічний Maintenance
+    # його не передає, і для нього нічого не змінюється): trace-файл, зайнятий
+    # іншим процесом, не робить прогін критичним і не затримує запуск служби.
+    # Замість повторів прогону (до MoveRetryCount спроб із паузою
+    # MoveRetryDelaySeconds на кожен файл) — не більше двох спроб з паузою 1 с;
+    # якщо ВСІ відмови ротації trace — саме «файл зайнятий» (Busy у результаті
+    # Move-BRAVOLogWithSequence), у журнал іде WARNING, а
+    # $script:criticalErrorOccurred не ставиться: файл лишається на місці, його
+    # обробить нічний Maintenance. Будь-яка інша відмова ротації trace лишається
+    # критичною, як і раніше.
     param(
         [Parameter(Mandatory = $true)][object]$ServiceSet,
         [bool]$TraceAllowed = $false,
         [bool]$WebLogsEnabled = $false,
-        [Parameter(Mandatory = $true)][hashtable]$Counters
+        [Parameter(Mandatory = $true)][hashtable]$Counters,
+        [bool]$TraceBusyIsWarning = $false
     )
 
     $BravoServiceName = $ServiceSet.Bravo.Name
@@ -440,6 +452,10 @@ function Invoke-BRAVOMaintenanceServiceLogProcessing {
     $bravoFilePhaseAllowed = $TraceAllowed
     $ApacheEnabled = $WebLogsEnabled
 
+    # Рядки ERROR ротації trace у режимі -TraceBusyIsWarning пишуться після
+    # того, як стане відомо, чи це лише зайняті файли (тоді WARNING) чи
+    # справжній збій (ERROR). Поза цим режимом перелік завжди порожній.
+    $traceDeferredErrors = New-Object System.Collections.Generic.List[string]
     if ($bravoFilePhaseAllowed) {
         try {
             if ($BravoMaintenanceEnabled) {
@@ -459,20 +475,54 @@ function Invoke-BRAVOMaintenanceServiceLogProcessing {
                 if ($traceRotationBravoStatus -notin @('Stopped', 'Paused')) {
                     throw "службу $BravoServiceName запущено після її зупинки (стан: $traceRotationBravoStatus) — trace-файли не переміщено (#360)"
                 }
+                $traceRetryCount = $MoveRetryCount
+                $traceRetryDelaySeconds = $MoveRetryDelaySeconds
+                $traceRotationLogger = $bravoLogRotationLogger
+                if ($TraceBusyIsWarning) {
+                    $traceRetryCount = 2
+                    $traceRetryDelaySeconds = 1
+                    $traceRotationLogger = {
+                        param($Message, $Level)
+                        if ([string]$Level -eq 'ERROR') { $traceDeferredErrors.Add([string]$Message) } else { & $bravoLogRotationLogger $Message $Level }
+                    }
+                }
                 $traceRotationSummary = Invoke-BRAVOTraceRotation `
                     -Sources @($traceOutSources) `
                     -DestinationDirectory $TRACE_DIR `
-                    -RetryCount $MoveRetryCount `
-                    -RetryDelaySeconds $MoveRetryDelaySeconds `
-                    -Logger $bravoLogRotationLogger
+                    -RetryCount $traceRetryCount `
+                    -RetryDelaySeconds $traceRetryDelaySeconds `
+                    -Logger $traceRotationLogger
                 $Counters.TraceOutputProcessedCount = [int]$traceRotationSummary.Moved
                 $Counters.TraceOutputProcessed = ($Counters.TraceOutputProcessedCount -gt 0)
-                if ([int]$traceRotationSummary.Errors -gt 0) {
-                    $script:criticalErrorOccurred = $true
+                $traceBusyNames = @()
+                if ($TraceBusyIsWarning -and [int]$traceRotationSummary.Errors -gt 0) {
+                    $traceResultsProperty = $traceRotationSummary.PSObject.Properties['Results']
+                    $traceErrorResults = @()
+                    if ($null -ne $traceResultsProperty) {
+                        $traceErrorResults = @(@($traceResultsProperty.Value) | Where-Object { $null -ne $_ -and [string]$_.Status -eq 'ERROR' })
+                    }
+                    $traceBusyResults = @($traceErrorResults | Where-Object { $null -ne $_.PSObject.Properties['Busy'] -and [bool]$_.Busy })
+                    if ($traceBusyResults.Count -gt 0 -and $traceBusyResults.Count -eq $traceErrorResults.Count -and
+                        $traceErrorResults.Count -eq [int]$traceRotationSummary.Errors) {
+                        $traceBusyNames = @($traceBusyResults | ForEach-Object { [string]$_.SourceName })
+                    }
+                }
+                if ($traceBusyNames.Count -gt 0) {
+                    foreach ($traceDeferredError in $traceDeferredErrors) { Write-Log -Message $traceDeferredError -Level "WARNING" }
+                    $traceDeferredErrors.Clear()
+                    Write-Log -Message "Trace-файл(и) зайнято іншим процесом, не переміщено: $($traceBusyNames -join ', '). Відновлення служби через це не зупиняється й не вважається невдалим; файл лишився на місці, його обробить нічний Maintenance" -Level "WARNING"
+                } else {
+                    foreach ($traceDeferredError in $traceDeferredErrors) { Write-Log -Message $traceDeferredError -Level "ERROR" }
+                    $traceDeferredErrors.Clear()
+                    if ([int]$traceRotationSummary.Errors -gt 0) {
+                        $script:criticalErrorOccurred = $true
+                    }
                 }
             }
         }
         catch {
+            foreach ($traceDeferredError in $traceDeferredErrors) { Write-Log -Message $traceDeferredError -Level "ERROR" }
+            $traceDeferredErrors.Clear()
             $errorMsg = "Помилка при обробці Trace-файлів: $($_.Exception.Message)"
             Write-Log -Message "ПОМИЛКА: $errorMsg" -Level "ERROR"
             Send-SlackAlert -Message $errorMsg -IsCritical
