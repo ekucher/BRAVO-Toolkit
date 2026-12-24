@@ -124,3 +124,35 @@ function Invoke-BRAVODeployKitScript {
     & $powerShellPath -NoLogo -NoProfile -File $Path @Arguments | Out-Host
     return $LASTEXITCODE
 }
+
+function Get-BRAVODeployInstalledKitDecision {
+    # Чи проходить BRAVO_SETUP -ValidateOnly встановленого комплекту ще ДО оновлення.
+    # Якщо ні, ту саму помилку дали б і гейти, і відкат. Нічого не змінює.
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        # Записана на сервері версія, вища за встановлену: тоді перевірка старого
+        # комплекту провалюється завжди, і саме оновлення це виправляє.
+        [AllowNull()][AllowEmptyString()][string]$NewerRecordedVersion,
+        [switch]$Force
+    )
+    $decide = {
+        param([bool]$Allowed, [string]$Severity, [string]$Message)
+        [pscustomobject]@{ Allowed = $Allowed; Severity = $Severity; Message = $Message }
+    }
+    if ($NewerRecordedVersion) {
+        return (& $decide $true 'Warning' ('встановлений комплект не перевіряється: на сервері записано вищу версію ' +
+            $NewerRecordedVersion + ', і оновлення повертає комплект, не нижчий за неї'))
+    }
+    $code = Invoke-BRAVODeployKitScript -Path (Join-Path $RuntimeRoot 'BRAVO_SETUP.ps1') -Arguments @('-ValidateOnly', '-NoPause')
+    $verdict = Get-BRAVODeploySetupExitVerdict -ExitCode $code
+    if ($verdict -eq 'PASS') { return (& $decide $true 'Ok' 'BRAVO_SETUP -ValidateOnly встановленого комплекту: exit 0') }
+    if ($verdict -eq 'PASS_WITH_WARNING') {
+        return (& $decide $true 'Warning' 'BRAVO_SETUP -ValidateOnly встановленого комплекту: exit 10 (успіх із попередженнями)')
+    }
+    $failed = 'BRAVO_SETUP -ValidateOnly ВСТАНОВЛЕНОГО комплекту не пройшов (код ' + $code + ', причини - рядки [FAIL] вище). '
+    if ($Force) {
+        return (& $decide $true 'Warning' ($failed + 'Оновлення триває за -Force: якщо причина лишиться, гейти після заміни не пройдуть і буде відкат.'))
+    }
+    return (& $decide $false 'Error' ($failed + 'Runtime і завдання не змінено. Усуньте причину й повторіть запуск; зокрема, запускайте ' +
+        'від облікового запису, для якого налаштовано облікові дані BRAVO. Якщо оновлення саме має виправити цю помилку, додайте -Force.'))
+}

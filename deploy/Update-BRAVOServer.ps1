@@ -127,18 +127,36 @@ function Wait-BRAVODeployUpdaterTask {
     if ($null -ne $script:Quiesce) { Wait-BRAVODeployKitTaskIdle -State $script:Quiesce }
 }
 
+function Remove-BRAVODeployUpdaterNewTask {
+    # Повертає те, що прибрати не вдалося.
+    if ($null -eq $script:Quiesce) { return }
+    $removal = Remove-BRAVODeployNewKitTask -TaskPath $script:Quiesce.TaskPath `
+        -NamesBefore $script:Quiesce.NamesBefore -ManagedNames $script:Quiesce.ManagedNames
+    foreach ($name in $removal.Removed) { Write-Note ('прибрано нове завдання, якого попередній комплект не знає: ' + $name) }
+    return $removal.Failed
+}
+
 function Get-BRAVODeployUpdaterNewerVersion {
     # Порівняння бере guard нового комплекту: старий міг не знати -dev.N/-rc.N.
-    param([Parameter(Mandatory = $true)][string]$Version)
+    param(
+        [Parameter(Mandatory = $true)][string]$Version,
+        # Staged-комплект перерваного прогону (з позначки).
+        [string]$StagedRoot = ''
+    )
+    if (-not $StagedRoot) { $StagedRoot = $staged }
+    # Guard встановленого комплекту - останній: коли скопійовано лише deploy\.
     Get-BRAVODeployNewerRecordedVersion -Version $Version -RuntimeRoot $RuntimeRoot `
-        -GuardPaths (@((Join-Path (Split-Path -Parent $PSScriptRoot) 'BRAVO_RUNTIME_GUARD.ps1')) +
-            @(if ($staged) { Join-Path $staged 'BRAVO_RUNTIME_GUARD.ps1' })) `
+        -GuardPaths (@((Join-Path $script:KitRoot 'BRAVO_RUNTIME_GUARD.ps1')) +
+            @(if ($StagedRoot) { Join-Path $StagedRoot 'BRAVO_RUNTIME_GUARD.ps1' }) +
+            @((Join-Path $RuntimeRoot 'BRAVO_RUNTIME_GUARD.ps1'))) `
         -StatePath (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BRAVO\State\BRAVO_VERSION_STATE.json') `
         -MachineAllowDowngrade ([Environment]::GetEnvironmentVariable('BRAVO_ALLOW_DOWNGRADE', 'Machine'))
 }
 
 function Get-BRAVODeployUpdaterKitState {
     if ($script:VersionBlocked) { return 'VersionBlocked' }
+    # Комплект тотожний попередньому: повертається все, як було, позначка не потрібна.
+    if ($script:RollbackKitRestored -and -not $script:NewTaskRemovalFailed) { return 'Untouched' }
     if (@($script:RollbackProblems).Count -gt 0) { return 'Broken' }
     return 'Consistent'
 }
@@ -164,6 +182,10 @@ function Invoke-BRAVODeployUpdaterRollback {
     # Будь-який збій = exit 2 ("ВІДКАТ НЕ ВДАВСЯ"), а не exit 1 — інакше
     # частково відкочений комплект виглядав би як успішний відкат.
     $rollbackProblems = New-Object System.Collections.Generic.List[string]
+    $script:RollbackKitRestored = $false
+    $script:NewTaskRemovalFailed = $false
+    $filesRestored = $false
+    $removalFailures = @()
     try {
         # BRAVO_SETUP нового комплекту вже міг увімкнути завдання.
         foreach ($t in @(Suspend-BRAVODeployUpdaterTask)) { [void]$rollbackProblems.Add('не вимкнено завдання ' + $t) }
@@ -190,6 +212,13 @@ function Invoke-BRAVODeployUpdaterRollback {
             [void]$rollbackProblems.Add('VERSION.json після відкату = ' + $restoredVersion.packageVersion +
                 ', очікувалось ' + $currentVersion.packageVersion)
         }
+
+        $filesRestored = ($rollbackProblems.Count -eq 0)
+
+        # Завдання, які вперше зареєстрував BRAVO_SETUP нового комплекту.
+        $removalFailures = @(Remove-BRAVODeployUpdaterNewTask)
+        $script:NewTaskRemovalFailed = ($removalFailures.Count -gt 0)
+        foreach ($failure in $removalFailures) { [void]$rollbackProblems.Add($failure) }
 
         # Якщо нову версію вже хтось запускав, старий комплект дав би код 35 і на
         # guard, і на кожному завданні: далі відкат не автоматичний.
@@ -222,6 +251,10 @@ function Invoke-BRAVODeployUpdaterRollback {
     # Через змінну скрипта, а не return: вивід дочірніх скриптів гейтів потрапляє
     # у конвеєр функції і зіпсував би повернуте значення.
     $script:RollbackProblems = @($rollbackProblems.ToArray())
+    # Файли повернуто й підтверджено; не пройшли лише перевірки BRAVO_SETUP чи
+    # прибирання нових завдань.
+    $script:RollbackKitRestored = ($filesRestored -and $rollbackProblems.Count -gt 0 -and
+        @($rollbackProblems | Where-Object { $_ -notlike 'BRAVO_SETUP *' -and $removalFailures -notcontains $_ }).Count -eq 0)
 }
 
 $script:DeployStarted = $false
@@ -229,7 +262,11 @@ $script:DeployStarted = $false
 $script:Quiesce = $null
 $script:KitState = 'Untouched'
 $script:VersionBlocked = $false
+$script:RollbackKitRestored = $false
+$script:NewTaskRemovalFailed = $false
 $staged = $null
+# Корінь комплекту, з якого запущено скрипт.
+$script:KitRoot = Split-Path -Parent $PSScriptRoot
 $script:RollbackProblems = @()
 $script:RollbackFailed = $false
 $script:Blockers = New-Object System.Collections.Generic.List[string]
@@ -377,9 +414,10 @@ Write-Ok 'запущено з піднятими правами'
 # Позначка попереднього прогону читається першою: перерване оновлення могло
 # лишити комплект частково заміненим, а завдання вимкненими.
 $interrupted = Resolve-BRAVODeployInterruptedUpdate -MarkerPath (Get-BRAVODeployUpdateMarkerPath) `
-    -RuntimeRoot $RuntimeRoot -ExcludeDirs $excludeDirs -ReadOnly:$PreflightOnly -NewerVersionCheck {
-        Get-BRAVODeployUpdaterNewerVersion -Version ([string](Get-Content -LiteralPath (Join-Path $RuntimeRoot 'VERSION.json') `
-            -Raw -Encoding UTF8 | ConvertFrom-Json).packageVersion)
+    -RuntimeRoot $RuntimeRoot -ExcludeDirs $excludeDirs -ExcludeFiles $excludeFiles -ReadOnly:$PreflightOnly `
+    -KitRoot $script:KitRoot -ScriptPath $PSCommandPath -NewerVersionCheck {
+        param($Version, $StagedRoot)
+        Get-BRAVODeployUpdaterNewerVersion -Version $Version -StagedRoot $StagedRoot
     }
 Write-BRAVODeployMessageList $interrupted.Messages
 if (-not $interrupted.CanContinue) { exit 2 }
@@ -437,6 +475,7 @@ Import-BravoConfiguration -ConfigRoot $RuntimeRoot -ConfigPath $ConfigPath -Runt
     LimsRoot = [string]$global:effectiveLimsRoot
     TaskPath = [string]$global:schedulerSettings.TaskPath
     LockPath = [string]$global:operationLockSettings.Path
+    BackupTaskName = [string]$global:schedulerSettings.Backup.TaskName
     TaskNames = @($global:schedulerSettings.Values | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('TaskName') } |
         ForEach-Object { [string]$_['TaskName'] })
 } | ConvertTo-Json -Compress
@@ -539,6 +578,19 @@ if ($null -eq $installedMatch -or -not $installedMatch.IsMatch) {
 if (Test-BRAVODeployOperationLockBusy -Path $operationLockPath) {
     Add-Blocker ('Операція BRAVO виконується (запущена вручну або за розкладом): зайнятий ' + $operationLockPath +
         '. Дочекайтеся її завершення.')
+}
+
+# Лише коли решта preflight пройдена: перевірка триває довше за них усі.
+if ($script:Blockers.Count -eq 0) {
+    Write-Note 'перевірка встановленого комплекту: BRAVO_SETUP.ps1 -ValidateOnly'
+    $newerRecorded = Get-BRAVODeployNewerRecordedVersion -Version ([string]$currentVersion.packageVersion) -RuntimeRoot $RuntimeRoot `
+        -GuardPaths @((Join-Path (Split-Path -Parent $PSScriptRoot) 'BRAVO_RUNTIME_GUARD.ps1'),
+                      (Join-Path $RuntimeRoot 'BRAVO_RUNTIME_GUARD.ps1')) `
+        -StatePath (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'BRAVO\State\BRAVO_VERSION_STATE.json')
+    $installedCheck = Get-BRAVODeployInstalledKitDecision -RuntimeRoot $RuntimeRoot -NewerRecordedVersion $newerRecorded -Force:$Force
+    if (-not $installedCheck.Allowed) { Add-Blocker $installedCheck.Message }
+    elseif ($installedCheck.Severity -eq 'Warning') { Write-Warn2 $installedCheck.Message }
+    else { Write-Ok $installedCheck.Message }
 }
 
 if ($script:Blockers.Count -gt 0) {
@@ -799,6 +851,7 @@ if (Test-Path -LiteralPath $BackupRoot) { throw ('Каталог backup вже �
 $script:Quiesce = New-BRAVODeployQuiesce -TaskPath $taskPath -LockPath $operationLockPath `
     -MarkerPath (Get-BRAVODeployUpdateMarkerPath) -RuntimeRoot $RuntimeRoot -BackupRoot $BackupRoot `
     -FromVersion ([string]$currentVersion.packageVersion) -ToVersion $targetVersion `
+    -StagedRoot $staged `
     -ManagedNames (@($effective.TaskNames) + @(Get-BRAVODeployInstallerTaskLiteral -StagedRoot $staged -Key TaskName))
 $notDisabled = @(Suspend-BRAVODeployUpdaterTask)
 if ($notDisabled.Count -gt 0) {
@@ -905,7 +958,9 @@ if ($gateFailures.Count -gt 0) {
     $script:DeployStarted = $false
     $tasksFailed = Complete-BRAVODeployUpdaterTask
     if ($rollbackProblems.Count -gt 0) {
-        Write-Bad 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.'
+        Write-Bad $(if ($script:RollbackKitRestored) {
+            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми. Усуньте причину й повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
+        } else { 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.' })
         foreach ($p in $rollbackProblems) { Write-Bad $p }
         Write-Bad ('Backup лишається тут: ' + $BackupRoot)
         exit 2
@@ -937,8 +992,14 @@ try {
 }
 if ($tasksFailed) {
     Write-Bad 'Комплект оновлено, але завдання Планувальника повернуто не повністю (див. рядки вище).'
-    exit 2
 }
+# Останнім рядком: без увімкненого завдання архівації копій не буде.
+$backupTaskName = [string]$effective.BackupTaskName
+if ([string]::IsNullOrWhiteSpace($backupTaskName)) { $backupTaskName = 'BRAVO_ARCHIV' }
+$noBackup = Get-BRAVODeployNoBackupWarning -TaskPath $script:Quiesce.TaskPath -BackupTaskName $backupTaskName `
+    -ManagedNames $script:Quiesce.ManagedNames
+if ($noBackup) { Write-Warn2 $noBackup }
+if ($tasksFailed) { exit 2 }
 exit 0
 } catch {
     Write-Host ''
@@ -953,7 +1014,9 @@ exit 0
         $catchProblems = @($script:RollbackProblems)
         $script:KitState = Get-BRAVODeployUpdaterKitState
         if ($catchProblems.Count -gt 0) {
-            Write-Bad 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.'
+            Write-Bad $(if ($script:RollbackKitRestored) {
+            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми. Усуньте причину й повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
+        } else { 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.' })
             foreach ($p in $catchProblems) { Write-Bad $p }
             Write-Bad ('Backup лишається тут: ' + $BackupRoot)
             $script:RollbackFailed = $true
