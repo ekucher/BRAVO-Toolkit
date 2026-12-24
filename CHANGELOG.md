@@ -23,6 +23,17 @@
   (`deploy/README.md`). Код `2` тепер означає будь-яку потребу ручного втручання. Беріть `deploy\` цілком.
   Self-test: `Deploy/TargetVersionOrderHonoursPrerelease`, `Deploy/QuiesceRestoresOnlyEnabledAndKeepsSetupDecision`,
   `Deploy/InterruptedReplaceKeepsTasksDisabled`.
+- **Fix: щотижнева перевірка відновлюваності (`BRAVO_RESTORE_VERIFY`) більше не може заповнити системний диск.** Перед
+  розпакуванням кожного компонента визначається його розпакований розмір: після розпакування на диску
+  має лишитися не менше `maintenanceSettings.Limits.MinimumFreeSpaceGB`. Коли на диску `%ProgramData%` не вміщується,
+  компонент розпаковується в `<BackupRoot>\RESTORE_DRILL` (лише локальний фіксований диск). Якщо не вміщується ніде
+  або розмір не визначено, компонент перевіряється лише `7za t`, результат — `WARN` (код 10) з тим, скільки треба і скільки є,
+  а дата останньої успішної перевірки не оновлюється. Self-test: `RestoreDrill/*`.
+- **Fix: видно, коли сервер працює на вбудованих дефолтах замість своїх налаштувань.** Якщо поруч лежить
+  `BRAVO.config`, а `BRAVO.local.config` немає, Archive, Maintenance і Health пишуть `WARNING` у журнал з дією, а
+  звіт чи алерт Health містить це попередження (Health завершується кодом 10, якщо немає тяжчого). Код завершення
+  Archive й Maintenance не змінюється. Self-test: `ConfigLoader/IgnoredLegacyConfigWarningOnlyWithoutLocalConfig`,
+  `Health/IgnoredLegacyConfigIsReported`.
 - **Fix: Scheduler: на сервері робочого часу (`HoldServices`) BRAVO Web теж стартує із затримкою.** Вона залежить від
   BRAVO, тому Windows піднімала BRAVO одразу після старту, раніше за `BRAVO_RESTORE_RECOVERY`, і користувачі могли
   зайти в програму до реставрації. `Disabled` і `Manual` не змінюються; на серверах 24/7 тип запуску BRAVO Web не
