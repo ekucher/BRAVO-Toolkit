@@ -2063,6 +2063,13 @@ function Import-BravoConfiguration {
         # "файлу взагалі нема", хоча він є, просто проігнорований навмисно.
         PrimaryConfigPresentOnDisk = $legacyConfigFileExistsOnDisk
         PrimaryConfigAutoDetectBlocked = $legacyPrimaryAutoDetectBlocked
+        # Проігнорований BRAVO.config без BRAVO.local.config = сервер працює на
+        # вбудованих дефолтах. Текст для журналів і звіту Health ($null = ні).
+        LegacyConfigIgnoredWarning = if ($legacyPrimaryAutoDetectBlocked -and $null -eq $localOverrideState) {
+            "BRAVO.config ('$resolvedConfigPath') проігноровано, а BRAVO.local.config відсутній: сервер працює на " +
+            'вбудованих дефолтах, а не на своїх налаштуваннях. Перенесіть налаштування в BRAVO.local.config ' +
+            '(інструкція: docs\BRAVO_526_TO_530_UPGRADE_NOTES.md, розділ 1); BRAVO.config залиште для відкату.'
+        } else { $null }
         LocalConfigPath = if ($null -ne $localOverrideState) { [string]$localOverrideState.Path } else { $null }
         LocalConfigPresent = ($null -ne $localOverrideState)
         # Ключі з BRAVO.local.config, реально застосовані цим завантаженням

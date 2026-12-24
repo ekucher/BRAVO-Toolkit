@@ -19,6 +19,11 @@
 
 Set-StrictMode -Version 2.0
 
+# Канонічний поріг вільного місця (Get-BRAVODiskSpaceEffectiveFloorGB): модуль
+# має власний session state, тому імпорт у викликача тут не гарантований.
+$diskSpaceManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.DiskSpace\BRAVO.DiskSpace.psd1'
+Import-Module -Name $diskSpaceManifest -ErrorAction Stop
+
 $script:RestoreVerifyStateSchemaVersion = 1
 
 function Get-BRAVORestoreVerifyStatePath {
@@ -130,6 +135,144 @@ function Save-BRAVORestoreVerifyState {
             Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Test-BRAVORestoreDrillFreeSpace {
+    # Перевірка місця ПЕРЕД розпакуванням компонента restore drill: після
+    # розпакування на томі drill мусить лишатися не менше канонічного порога.
+    # Listing — результат Get-BRAVOSevenZipArchiveEntries (BRAVO.Compatibility).
+    # Fail-closed: невідомий розмір, поріг чи вільне місце = не розпаковувати.
+    # -Drives — лише для self-test (той самий контракт, що в BRAVO.DiskSpace).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object]$Listing,
+        [Parameter(Mandatory = $true)][string]$DrillRoot,
+        [AllowNull()]$MinimumFreeSpaceGB,
+        [object[]]$Drives
+    )
+
+    $action = 'Звільніть місце на цьому диску і повторіть BRAVO_RESTORE_TEST.ps1; відновлюваність цього компонента не підтверджена.'
+    $volume = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DrillRoot))
+    $unknown = { param($Reason) [pscustomobject]@{ Sufficient = $false; Detail = "розпакування пропущено (диск $volume): $Reason" } }
+
+    if (-not [bool]$Listing.Success) {
+        return (& $unknown "не вдалося визначити розпакований розмір архіву ($([string]$Listing.Error)). Перевірте архів і повторіть BRAVO_RESTORE_TEST.ps1.")
+    }
+    $minimumGB = [double]0
+    if ($null -eq $MinimumFreeSpaceGB -or
+        -not [double]::TryParse([string]$MinimumFreeSpaceGB, [ref]$minimumGB) -or
+        [double]::IsNaN($minimumGB) -or [double]::IsInfinity($minimumGB) -or $minimumGB -lt 0) {
+        return (& $unknown "некоректний maintenanceSettings.Limits.MinimumFreeSpaceGB ('$MinimumFreeSpaceGB'). Виправте BRAVO.local.config.")
+    }
+
+    try {
+        if ($PSBoundParameters.ContainsKey('Drives')) {
+            $driveInfo = @($Drives | Where-Object { ([string]$_.Drive).TrimEnd('\') -eq $volume.TrimEnd('\') })[0]
+        } else {
+            $driveInfo = New-Object System.IO.DriveInfo($volume)
+        }
+        $availableBytes = [long]$driveInfo.AvailableFreeSpace
+        $totalGB = [double]$driveInfo.TotalSize / 1GB
+    } catch {
+        return (& $unknown "не вдалося визначити вільне місце ($($_.Exception.Message)). Перевірте диск і повторіть BRAVO_RESTORE_TEST.ps1.")
+    }
+
+    $requiredBytes = [long]0
+    foreach ($entry in @($Listing.Entries)) {
+        if (-not [bool]$entry.IsDirectory) { $requiredBytes += [long]$entry.Size }
+    }
+    $floorGB = Get-BRAVODiskSpaceEffectiveFloorGB -MinimumGB $minimumGB -TotalGB $totalGB
+    if (($availableBytes - $requiredBytes) -ge [long]($floorGB * 1GB)) {
+        return [pscustomobject]@{ Sufficient = $true; Detail = $null }
+    }
+    return [pscustomobject]@{
+        Sufficient = $false
+        Detail = ("розпакування пропущено: на диску {0} бракує місця — для розпакування треба {1:N2} GB і ще {2:N2} GB резерву, вільно {3:N2} GB. {4}" -f
+            $volume, ($requiredBytes / 1GB), $floorGB, ($availableBytes / 1GB), $action)
+    }
+}
+
+function Test-BRAVORestoreDrillReparseOnPath {
+    # Junction чи точка монтування на шляху або в предку означає, що літера
+    # диска не показує фактичний том. Fail-closed: помилка читання = $true.
+    # Та сама політика, що Test-BRAVODataRestorePathHasReparseAncestor у
+    # BRAVO.DataRestore (runtime-скрипт, не модуль).
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $current = New-Object System.IO.DirectoryInfo([IO.Path]::GetFullPath($Path))
+        while ($null -ne $current) {
+            if ((Test-Path -LiteralPath $current.FullName -ErrorAction Stop) -and
+                ((Get-Item -LiteralPath $current.FullName -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                return $true
+            }
+            $current = $current.Parent
+        }
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function Select-BRAVORestoreDrillRoot {
+    # Каталог для розпакування компонента: системний, а коли там не вміщується —
+    # <BackupRoot>\RESTORE_DRILL, лише на локальному фіксованому диску й за тим
+    # самим правилом порога. Retention, Health і пошук generation читають тільки
+    # каталоги компонентів, MANIFESTS і файли в корені BackupRoot, тому цей
+    # підкаталог копією не вважається. Root = $null — не вміщується ніде.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][object]$Listing,
+        [Parameter(Mandatory = $true)][string]$SystemDrillRoot,
+        [AllowNull()][AllowEmptyString()][string]$BackupRoot,
+        [AllowNull()]$MinimumFreeSpaceGB,
+        [object[]]$Drives
+    )
+
+    $check = @{ Listing = $Listing; MinimumFreeSpaceGB = $MinimumFreeSpaceGB }
+    if ($PSBoundParameters.ContainsKey('Drives')) { $check.Drives = $Drives }
+    $system = if (Test-BRAVORestoreDrillReparseOnPath -Path $SystemDrillRoot) {
+        [pscustomobject]@{ Sufficient = $false; Detail = "розпакування пропущено: місце в $SystemDrillRoot не підтверджено — на шляху є посилання (junction чи точка монтування) або його не вдалося перевірити." }
+    } else {
+        Test-BRAVORestoreDrillFreeSpace -DrillRoot $SystemDrillRoot @check
+    }
+    if ($system.Sufficient) {
+        return [pscustomobject]@{ Root = $SystemDrillRoot; Fallback = $false; Detail = $null }
+    }
+    $none = { param($Detail) [pscustomobject]@{ Root = $null; Fallback = $false; Detail = $Detail } }
+    if (-not [bool]$Listing.Success) { return (& $none $system.Detail) }
+
+    $rejected = $null
+    $backupDrillRoot = $null
+    try {
+        if ([string]::IsNullOrWhiteSpace($BackupRoot)) {
+            $rejected = 'BackupRoot не визначено'
+        } elseif ($BackupRoot.StartsWith('\\')) {
+            $rejected = "BackupRoot мережевий ($BackupRoot)"
+        } else {
+            $backupDrillRoot = [IO.Path]::Combine($BackupRoot, 'RESTORE_DRILL')
+            $volume = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($backupDrillRoot))
+            $driveType = if ($PSBoundParameters.ContainsKey('Drives')) {
+                [string]@($Drives | Where-Object { ([string]$_.Drive).TrimEnd('\') -eq $volume.TrimEnd('\') })[0].DriveType
+            } else {
+                [string](New-Object System.IO.DriveInfo($volume)).DriveType
+            }
+            if ($driveType -ne 'Fixed') {
+                $rejected = "том $volume з BackupRoot не є локальним фіксованим диском ($driveType)"
+            } elseif (Test-BRAVORestoreDrillReparseOnPath -Path $backupDrillRoot) {
+                $rejected = "на шляху $backupDrillRoot є посилання (junction чи точка монтування) або його не вдалося перевірити"
+            }
+        }
+    } catch {
+        $rejected = "BackupRoot не перевірено: $($_.Exception.Message)"
+    }
+    if ($rejected) { return (& $none "$($system.Detail) Резервний каталог drill не використано: $rejected.") }
+
+    $fallback = Test-BRAVORestoreDrillFreeSpace -DrillRoot $backupDrillRoot @check
+    if ($fallback.Sufficient) {
+        return [pscustomobject]@{ Root = $backupDrillRoot; Fallback = $true; Detail = $null }
+    }
+    return (& $none "$($system.Detail) Резервний каталог $($backupDrillRoot): $($fallback.Detail)")
 }
 
 function Get-BRAVORestoreVerifyHealthIssue {

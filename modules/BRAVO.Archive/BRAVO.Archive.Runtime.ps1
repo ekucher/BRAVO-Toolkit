@@ -9217,6 +9217,12 @@ function Main {
     # тут навмисно не використовується (раніше присвоювалось у змінну,
     # яку ніхто не читав).
     [void](Test-Compatibility)
+    # Environmental: видно в журналі, код завершення Archive не змінюється.
+    $configurationMetadata = Get-Variable -Name BravoConfigurationMetadata -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $configurationMetadata -and $null -ne $configurationMetadata.PSObject.Properties['LegacyConfigIgnoredWarning'] -and
+        $configurationMetadata.LegacyConfigIgnoredWarning) {
+        Write-BRAVOLog -Component 'STARTUP' -Message $configurationMetadata.LegacyConfigIgnoredWarning -Level 'WARNING' -Environmental
+    }
 
     if ($SyncBAZA) {
         # componentSettings.SFTP.Enabled=false (5.2.2): -SyncBAZA — це

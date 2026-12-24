@@ -106,10 +106,12 @@ function Get-BRAVOHealthCleanRunNotificationPlan {
         [bool]$ForceNotification,
         [bool]$NoSlack,
         [string]$NotificationMode,
-        [int]$EmptySourceWarningCount
+        [int]$EmptySourceWarningCount,
+        # Проігнорований BRAVO.config без BRAVO.local.config — той самий WARNING-маршрут.
+        [bool]$LegacyConfigIgnored
     )
 
-    $warned = $EmptySourceWarningCount -gt 0
+    $warned = $EmptySourceWarningCount -gt 0 -or $LegacyConfigIgnored
     $send = (-not $NoSlack) -and (
         (($NotifyOnSuccess -or $ForceNotification) -and $NotificationMode -eq 'all') -or
         ($warned -and @('all', 'errors_only') -contains $NotificationMode)
@@ -5078,6 +5080,8 @@ function New-SlackAlertMessage {
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
         $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }
+    $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
 
     if ($serviceIssues.Count -gt 0) {
         $resultLines.Add("")
@@ -5341,7 +5345,11 @@ function New-SlackSuccessMessage {
     # #301: порожній каталог, що мав дані, - звіт з попередженням, а не
     # «ВСЕ СПРАВНО» (код завершення 10). Авто-архівування BAZA — теж
     # попередження у звіті, але код завершення лишається 0.
+    $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
+
     $reportActions = @(
+        if ($legacyConfigWarning) { "перенести налаштування з BRAVO.config у BRAVO.local.config (docs\BRAVO_526_TO_530_UPGRADE_NOTES.md, розділ 1)" }
         if ($emptySourceWarningComponents.Count -gt 0) { "перевірити порожній каталог джерела або підтвердити новий baseline (BRAVO_SETUP.ps1 -Action Test -ValidateOnly -ConfirmDiscoveryBaseline)" }
         if ($BazaAutoArchiveEvents.Count -gt 0) { $BazaAutoArchiveEvents[0].ActionText }
     )
@@ -5596,11 +5604,14 @@ function Get-BRAVOHealthSuccessFingerprint {
         [array]$ArchiveIdentities = @(),
         # #301: порожні каталоги, що мали дані. Рядок додається лише коли
         # список непорожній, тож відбиток без них не змінився.
-        [string[]]$EmptySourceWarningComponents = @()
+        [string[]]$EmptySourceWarningComponents = @(),
+        # Так само: без проігнорованого BRAVO.config відбиток не змінюється.
+        [bool]$LegacyConfigIgnored
     )
 
     $canonicalLines = New-Object System.Collections.Generic.List[string]
     $canonicalLines.Add('schema=1')
+    if ($LegacyConfigIgnored) { $canonicalLines.Add('legacyConfigIgnored=True') }
     $canonicalLines.Add("localVerified=$([bool]$DestinationSummary.LocalVerified)")
     $canonicalLines.Add("sftpVerified=$([bool]$DestinationSummary.SftpVerified)")
     $canonicalLines.Add("smbVerified=$([bool]$DestinationSummary.SmbVerified)")
@@ -6495,6 +6506,17 @@ function Write-BRAVOHealthCloudFilesWarnings {
     return $warnings
 }
 
+# Без -Environmental: як інші попередження Health (код 10, WARNING-звіт).
+# Присвоюється щоразу: модуль живе довше за один прогін.
+$script:healthLegacyConfigWarning = $null
+$configurationMetadata = Get-Variable -Name BravoConfigurationMetadata -ValueOnly -ErrorAction SilentlyContinue
+if ($null -ne $configurationMetadata -and $null -ne $configurationMetadata.PSObject.Properties['LegacyConfigIgnoredWarning']) {
+    $script:healthLegacyConfigWarning = $configurationMetadata.LegacyConfigIgnoredWarning
+}
+if ($script:healthLegacyConfigWarning) {
+    Write-HealthLog $script:healthLegacyConfigWarning -Level WARNING
+}
+
 try {
     [void](Write-BRAVOHealthCloudFilesWarnings -ArchiveDefinitions @(Get-BRAVOHealthExpectedArchiveDefinitions))
 } catch {
@@ -6725,7 +6747,8 @@ if ($healthIssues.Count -eq 0) {
         -ForceNotification ([bool]$ForceNotification) `
         -NoSlack ([bool]$NoSlack) `
         -NotificationMode ([string]$NotificationMode) `
-        -EmptySourceWarningCount @($script:healthEmptySourceWarningComponents).Count
+        -EmptySourceWarningCount @($script:healthEmptySourceWarningComponents).Count `
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
     $sendSuccessNotification = [bool]$successNotificationPlan.Send
     $successNotificationSeverity = [string]$successNotificationPlan.Severity
     # 5.2.1: semantic + recovery-aware дедуплікація зелених звітів.
@@ -6762,7 +6785,8 @@ if ($healthIssues.Count -eq 0) {
         -SftpDeferred ([bool]$script:BRAVOHealthSftpCheckDeferredByBusyWinSCP) `
         -EnabledCheckNames $successEnabledCheckNames `
         -ArchiveIdentities $successArchiveIdentities `
-        -EmptySourceWarningComponents @($script:healthEmptySourceWarningComponents)
+        -EmptySourceWarningComponents @($script:healthEmptySourceWarningComponents) `
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
 
     # Operations: НАВМИСНО ПОЗА $sendSuccessNotification/success-dedup
     # гейтингом нижче (review finding) — healthy-подія на dashboard не

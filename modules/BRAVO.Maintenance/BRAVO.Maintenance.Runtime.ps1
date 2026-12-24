@@ -9666,6 +9666,11 @@ Write-Log -Message "Сумісність: Windows $($BRAVOCompatibility.WindowsV
 if ($BRAVOPowerShellUpdate.IsUpdateRecommended) {
     Write-Log -Message $BRAVOPowerShellUpdate.Message -Level "WARNING" -Environmental
 }
+$configurationMetadata = Get-Variable -Name BravoConfigurationMetadata -ValueOnly -ErrorAction SilentlyContinue
+if ($null -ne $configurationMetadata -and $null -ne $configurationMetadata.PSObject.Properties['LegacyConfigIgnoredWarning'] -and
+    $configurationMetadata.LegacyConfigIgnoredWarning) {
+    Write-Log -Message $configurationMetadata.LegacyConfigIgnoredWarning -Level "WARNING" -Environmental
+}
 $script:BRAVOOSSupportTier = Get-BRAVOOSSupportTier
 Write-Log -Message "Підтримка ОС: $($script:BRAVOOSSupportTier.Tier) — Windows $($script:BRAVOOSSupportTier.OperatingSystem) ($($script:BRAVOOSSupportTier.OperatingSystemVersion), build $($script:BRAVOOSSupportTier.Build)); PowerShell $($script:BRAVOOSSupportTier.PowerShellVersion); .NET release $($script:BRAVOOSSupportTier.DotNetRelease)" -NoTimestamp
 if ($script:BRAVOOSSupportTier.Tier -eq "LegacyBestEffort") {
