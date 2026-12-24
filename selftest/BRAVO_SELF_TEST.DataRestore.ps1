@@ -154,6 +154,7 @@ function Stop-Process {
             'Test-BRAVODataRestoreFullyQualifiedWindowsPath',
             'ConvertTo-BRAVODataRestoreElevationArgument',
             'Get-BRAVODataRestoreComponentSelection',
+            'Get-BRAVODataRestoreOmittedComponentLines',
             'Get-BRAVODataRestoreLiveSourceMap',
             'Test-BRAVODataRestoreStagingSafe',
             'Get-BRAVODataRestoreStagingAdvice',
@@ -230,6 +231,74 @@ function Stop-Process {
         ) `
         -Name "DataRestore/ComponentSelectionRejectsDisabled" `
         -Failure "Get-BRAVODataRestoreComponentSelection має повертати лише увімкнені компоненти в канонічному порядку, а явно запитаний вимкнений компонент — відхиляти помилкою, а не мовчазним пропуском"
+
+    # --- 2a. -Component All: увімкнені компоненти, яких немає в generation ---
+    # У 5.3 generation буває COMPLETE без увімкненого компонента; «відновити
+    # все» не має мовчки лишати його невідновленим (0 / 1 / N, manifest до 5.3).
+    Import-Module -Name (Join-Path $root "modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1") -ErrorAction Stop
+    $omittedDefinitions = @(
+        @{ Type = 'MODEL'; Enabled = $true },
+        @{ Type = 'BLOG'; Enabled = $true },
+        @{ Type = 'BRAVOEXCH'; Enabled = $true }
+    )
+    $omittedInvoke = {
+        param([string]$ManifestJson, [string]$Requested, [object[]]$Definitions)
+        return @(& $dataRestoreModule {
+            param($m, $requested, $definitions)
+            $selected = @(Get-BRAVODataRestoreComponentSelection -Manifest $m -RequestedComponent $requested)
+            @(Get-BRAVODataRestoreOmittedComponentLines -Manifest $m -RequestedComponent $requested `
+                -SelectedComponentTypes $selected -ArchiveDefinitions $definitions)
+        } (ConvertFrom-Json $ManifestJson) $Requested $Definitions)
+    }
+    $omittedComponentJson = '{"Enabled":true,"CreateSuccess":true,"IntegritySuccess":true,"HashSuccess":true}'
+    $omittedNone = @(& $omittedInvoke ('{"generationId":"20261223_230000","components":{"MODEL":' + $omittedComponentJson + ',"BLOG":' +
+        $omittedComponentJson + ',"BRAVOEXCH":' + $omittedComponentJson + '}}') 'All' $omittedDefinitions)
+    $omittedOne = @(& $omittedInvoke ('{"generationId":"20261223_230000","components":{"MODEL":' + $omittedComponentJson + ',"BLOG":' +
+        $omittedComponentJson + '},"componentScope":{"MODEL":"Planned","BLOG":"Planned","BRAVOEXCH":"NotInstalled"}}') 'All' $omittedDefinitions)
+    $omittedMany = @(& $omittedInvoke ('{"generationId":"20261223_230000","components":{"MODEL":' + $omittedComponentJson +
+        '},"componentScope":{"MODEL":"Planned","BLOG":"EmptySource","BRAVOEXCH":"NotInstalled"}}') 'All' $omittedDefinitions)
+    $omittedLegacy = @(& $omittedInvoke ('{"generationId":"20260101_230000","components":{"MODEL":' + $omittedComponentJson + '}}') 'All' $omittedDefinitions)
+    $omittedExplicit = @(& $omittedInvoke ('{"generationId":"20261223_230000","components":{"MODEL":' + $omittedComponentJson +
+        '},"componentScope":{"BLOG":"EmptySource"}}') 'MODEL' $omittedDefinitions)
+    $omittedDisabledInConfig = @(& $omittedInvoke ('{"generationId":"20261223_230000","components":{"MODEL":' + $omittedComponentJson + '}}') 'All' @(
+        @{ Type = 'MODEL'; Enabled = $true }, @{ Type = 'BLOG'; Enabled = $false }, @{ Type = 'BRAVOEXCH'; Enabled = $false }))
+    $dataRestoreRuntimeTextForOmitted = [IO.File]::ReadAllText(
+        (Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1'), [Text.Encoding]::UTF8)
+    $omittedPlanIndex = $dataRestoreRuntimeTextForOmitted.IndexOf("Write-BRAVOResultSection -Title 'План відновлення'")
+    $omittedConfirmIndex = $dataRestoreRuntimeTextForOmitted.IndexOf('if (-not (Request-BRAVODataRestoreConfirmation')
+    $omittedPlanWindow = if ($omittedPlanIndex -ge 0 -and $omittedConfirmIndex -gt $omittedPlanIndex) {
+        $dataRestoreRuntimeTextForOmitted.Substring($omittedPlanIndex, $omittedConfirmIndex - $omittedPlanIndex)
+    } else { '' }
+    Test-BRAVOCondition `
+        -Condition (
+            $omittedNone.Count -eq 0 -and
+            $omittedOne.Count -eq 2 -and
+            ([string]$omittedOne[0]).Contains('20261223_230000') -and
+            ([string]$omittedOne[0]).Contains('BRAVOEXCH') -and ([string]$omittedOne[0]).Contains('NotInstalled') -and
+            -not ([string]$omittedOne[0]).Contains('BLOG') -and
+            ([string]$omittedOne[1]).Contains('-GenerationId') -and
+            $omittedMany.Count -eq 2 -and
+            ([string]$omittedMany[0]).Contains('BLOG') -and ([string]$omittedMany[0]).Contains('EmptySource') -and
+            ([string]$omittedMany[0]).Contains('BRAVOEXCH') -and ([string]$omittedMany[0]).Contains('NotInstalled') -and
+            $omittedLegacy.Count -eq 2 -and
+            ([string]$omittedLegacy[0]).Contains('BLOG') -and ([string]$omittedLegacy[0]).Contains('BRAVOEXCH') -and
+            ([string]$omittedLegacy[0]).Contains('причину manifest не фіксує') -and
+            $omittedExplicit.Count -eq 0 -and
+            $omittedDisabledInConfig.Count -eq 0
+        ) `
+        -Name "DataRestore/ComponentAllWarnsAboutEnabledComponentsMissingFromGeneration" `
+        -Failure "-Component All має видимо попереджати, які увімкнені компоненти не входять до generation і чому (NotInstalled / EmptySource / без причини для manifest до 5.3), з порадою -GenerationId; без пропусків, для явного -Component і для вимкнених у конфігурації — жодного рядка. Отримано: none=$($omittedNone.Count) one='$($omittedOne -join ' | ')' many='$($omittedMany -join ' | ')' legacy='$($omittedLegacy -join ' | ')' explicit=$($omittedExplicit.Count) disabled=$($omittedDisabledInConfig.Count)"
+    Test-BRAVOCondition `
+        -Condition (
+            $omittedPlanWindow.Contains('$script:dataRestoreOmittedComponentLines') -and
+            $dataRestoreRuntimeTextForOmitted.Contains('Write-DataRestoreLog -Message $omittedComponentLine -Level ''WARNING'' -Console') -and
+            $dataRestoreRuntimeTextForOmitted.Contains('$notificationLines += @($script:dataRestoreOmittedComponentLines)') -and
+            [regex]::Matches($dataRestoreRuntimeTextForOmitted, 'foreach \(\$omittedComponentLine in @?\(?\$script:dataRestoreOmittedComponentLines').Count -eq 3 -and
+            -not [regex]::IsMatch($dataRestoreRuntimeTextForOmitted,
+                'omittedComponentLine[^\r\n]*\r?\n[^\r\n]*dataRestoreWarningCount\+\+')
+        ) `
+        -Name "DataRestore/OmittedComponentWarningIsInPlanLogSummaryAndNotification" `
+        -Failure "попередження про увімкнені компоненти поза generation має бути в плані ДО підтвердження, у журналі (WARNING), підсумку і сповіщенні, і не збільшувати лічильник попереджень (код завершення не змінюється)"
 
     # --- 3. План цілей: захищені розташування і непорожня ціль ---
     $planTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DATA_RESTORE_PLAN_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))

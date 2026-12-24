@@ -3923,3 +3923,242 @@ Test-BRAVOCondition -Condition (
     ) -Name 'Archive/OperationsEventCarriesComponentReasons' `
       -Failure ("фінальна подія Operations має нести класифіковані причини компонентів (componentReasons), а крок архівації — код причини в Details; компоненти без коду не потрапляють у перелік (#560). reasons=$($cfReasons.Count)")
 }
+
+# ============================================================
+# Retention: останні копії компонента, якого немає в новіших generation
+# (5.3: COMPLETE без компонента — #282 NotInstalled, #301 EmptySource).
+# Реальна Remove-BRAVOExpiredBackupGenerations на тимчасовому дереві;
+# лог і SHA512 — заглушки. Нічого поза тимчасовим каталогом не чіпається.
+# ============================================================
+$componentGuardStub = @'
+function Write-BRAVOLog {
+    param(
+        [AllowEmptyString()][string]$Message,
+        [string]$Level = 'INFO',
+        [string]$Component = 'GENERAL',
+        [switch]$Console,
+        [switch]$NoConsole,
+        [switch]$Environmental,
+        [switch]$Secondary
+    )
+    [void]$global:BRAVOComponentGuardTestLog.Add(('{0}|{1}' -f $Level, $Message))
+}
+function Get-BRAVOFileHash {
+    param([string]$Path, [string]$Algorithm)
+    [void]$global:BRAVOComponentGuardHashPaths.Add([IO.Path]::GetFileName([string]$Path))
+    $sha = [System.Security.Cryptography.SHA512]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose(); $sha.Dispose() }
+    return [pscustomobject]@{ Hash = ([BitConverter]::ToString($bytes) -replace '-', '') }
+}
+'@
+$componentGuardModule = New-BRAVOSelfTestRuntimeModule `
+    -SourceText ($archiveScriptText + [Environment]::NewLine + $componentGuardStub) `
+    -FunctionNames @(
+        'Remove-BRAVOExpiredBackupGenerations',
+        'Resolve-BRAVORetentionGenerationManifest',
+        'Get-BRAVORetentionUnresolvedComponentTypes',
+        'Get-BRAVOGenerationManifestArtifactProblems',
+        'Get-BRAVOUnreferencedBackupArchives',
+        'Get-BRAVOGenerationManifestComponents',
+        'Test-BRAVOGenerationManifestVerified',
+        'Show-ArchiveCleanupSection',
+        'Show-ScriptProgress',
+        'Test-BRAVOBackupArtifactPathSafe',
+        'Write-BRAVOLog',
+        'Get-BRAVOFileHash'
+    ) `
+    -PreferLastDefinitionOnDuplicate
+Import-Module -Name (Join-Path $root 'modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1') -ErrorAction Stop
+
+function New-BRAVOComponentGuardGeneration {
+    # Одна COMPLETE generation: архів + .sha512 на кожен компонент і manifest.
+    param(
+        [string]$Root,
+        [string]$GenerationId,
+        [int]$AgeDays,
+        [string[]]$Components,
+        # Буквальний JSON для componentScope; порожньо — manifest до 5.3.
+        [string]$ComponentScopeJson,
+        # Змінює байти архіву без зміни розміру (видно лише по SHA512).
+        [string[]]$BitRotComponents = @()
+    )
+    $componentsJson = @()
+    foreach ($component in $Components) {
+        $directory = Join-Path $Root $component
+        [void][IO.Directory]::CreateDirectory($directory)
+        $archiveName = "{0}_{1}.mdz" -f $component, $GenerationId
+        $archivePath = Join-Path $directory $archiveName
+        $payload = "payload-{0}-{1}" -f $component, $GenerationId
+        [IO.File]::WriteAllText($archivePath, $payload)
+        $sha = [System.Security.Cryptography.SHA512]::Create()
+        try { $hash = ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($archivePath))) -replace '-', '') } finally { $sha.Dispose() }
+        [IO.File]::WriteAllText($archivePath + '.sha512', ("{0} *{1}" -f $hash.ToLowerInvariant(), $archiveName))
+        if ($BitRotComponents -contains $component) {
+            [IO.File]::WriteAllText($archivePath, ('X' * $payload.Length))
+        }
+        $componentsJson += (
+            '"{0}":{{"Enabled":true,"CreateSuccess":true,"IntegritySuccess":true,"HashSuccess":true,' +
+            '"ArchiveSize":{3},"ArchivePath":"{1}","HashPath":"{2}"}}'
+        ) -f $component, $archivePath.Replace('\', '\\'), ($archivePath + '.sha512').Replace('\', '\\'), $payload.Length
+    }
+    $manifestsDirectory = Join-Path $Root 'MANIFESTS'
+    [void][IO.Directory]::CreateDirectory($manifestsDirectory)
+    $scopeJson = if ([string]::IsNullOrWhiteSpace($ComponentScopeJson)) { '' } else { ',"componentScope":' + $ComponentScopeJson }
+    [IO.File]::WriteAllText((Join-Path $manifestsDirectory ("BRAVO_BACKUP_{0}.json" -f $GenerationId)), (
+        '{{"generationId":"{0}","status":"COMPLETE","startedAt":"{1}","components":{{{2}}}{3}}}' -f
+        $GenerationId, (Get-Date).AddDays(-$AgeDays).ToString('yyyy-MM-ddTHH:mm:ss'), ($componentsJson -join ','), $scopeJson
+    ))
+}
+
+function Invoke-BRAVOComponentGuardRetention {
+    # Повертає ідентифікатори generation, що лишились після retention.
+    param([string]$Root, [string]$CurrentGenerationId, [object[]]$ArchiveDefinitions)
+    $global:BRAVOComponentGuardTestLog = New-Object System.Collections.ArrayList
+    $global:BRAVOComponentGuardHashPaths = New-Object System.Collections.ArrayList
+    $sectionShown = $false
+    $succeeded = & $componentGuardModule {
+        param($BackupRoot, $CurrentId, $Definitions, $SectionShownRef)
+        Set-StrictMode -Version 2.0
+        $archiveFileFilter = '*.mdz'
+        $progressSettings = @{ Enabled = $false; ShowOverallProgress = $false }
+        Remove-BRAVOExpiredBackupGenerations `
+            -BackupRoot $BackupRoot `
+            -CurrentGenerationId $CurrentId `
+            -RetentionDays 183 `
+            -CleanupSectionShown $SectionShownRef `
+            -ArchiveDefinitions $Definitions
+    } $Root $CurrentGenerationId $ArchiveDefinitions ([ref]$sectionShown)
+    $remaining = @(Get-ChildItem -LiteralPath (Join-Path $Root 'MANIFESTS') -Filter 'BRAVO_BACKUP_*.json' |
+        ForEach-Object { $_.BaseName -replace '^BRAVO_BACKUP_', '' } | Sort-Object)
+    return [pscustomobject]@{ Succeeded = [bool]$succeeded; Remaining = ($remaining -join ',') }
+}
+
+function Get-BRAVOComponentGuardDefinitions {
+    param([string]$Root, [bool]$BlogEnabled = $true)
+    return @(
+        @{ Type = 'MODEL'; Enabled = $true; Destination = (Join-Path $Root 'MODEL'); NameTemplate = '{0}_{1}.mdz' },
+        @{ Type = 'BLOG'; Enabled = $BlogEnabled; Destination = (Join-Path $Root 'BLOG'); NameTemplate = '{0}_{1}.mdz' }
+    )
+}
+
+$componentGuardRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_COMPONENT_GUARD_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+$componentGuardGlobalNames = @('enableArchiveDeletion', 'enableFailedArchiveDeletion', 'failedArchiveRetentionDays',
+    'minimumRetainedVerifiedBackups', 'progressSettings', 'archiveFileFilter')
+$componentGuardGlobalsBefore = @{}
+foreach ($componentGuardGlobalName in $componentGuardGlobalNames) {
+    $componentGuardGlobalsBefore[$componentGuardGlobalName] = Get-Variable -Name $componentGuardGlobalName -Scope Global -ErrorAction SilentlyContinue
+}
+try {
+    $global:enableArchiveDeletion = $true
+    $global:enableFailedArchiveDeletion = $true
+    $global:failedArchiveRetentionDays = 30
+    $global:minimumRetainedVerifiedBackups = 2
+    $global:progressSettings = $null
+    $global:archiveFileFilter = '*.mdz'
+    $emptyScope = '{"MODEL":"Planned","BLOG":"EmptySource"}'
+
+    # N: BLOG зник (EmptySource). Три старі прострочені generation ще містять
+    # BLOG. N=2 захищених (найновіші) його не мають -> зберігаються ДВІ
+    # найновіші копії з BLOG, найстаріша й прострочена без BLOG видаляються.
+    $guardManyRoot = Join-Path $componentGuardRoot 'many'
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20250101_230000' -AgeDays 400 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20250401_230000' -AgeDays 300 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20250601_230000' -AgeDays 250 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20250801_230000' -AgeDays 200 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20261222_230000' -AgeDays 1 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    New-BRAVOComponentGuardGeneration -Root $guardManyRoot -GenerationId '20261223_230000' -AgeDays 0 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    $guardMany = Invoke-BRAVOComponentGuardRetention -Root $guardManyRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardManyRoot)
+    $guardManyLog = @($global:BRAVOComponentGuardTestLog)
+    $guardManyHashes = @($global:BRAVOComponentGuardHashPaths)
+    Test-BRAVOCondition `
+        -Condition (
+            $guardMany.Succeeded -and
+            $guardMany.Remaining -eq '20250401_230000,20250601_230000,20261222_230000,20261223_230000' -and
+            (Test-Path -LiteralPath (Join-Path $guardManyRoot 'BLOG\BLOG_20250601_230000.mdz') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $guardManyRoot 'BLOG\BLOG_20250401_230000.mdz') -PathType Leaf) -and
+            -not (Test-Path -LiteralPath (Join-Path $guardManyRoot 'BLOG\BLOG_20250101_230000.mdz')) -and
+            @($guardManyLog | Where-Object { $_.StartsWith('INFO|') -and $_.Contains('20250601_230000') -and
+                $_.Contains('BLOG (EmptySource)') -and $_.Contains('Retention її не чіпає') }).Count -eq 1 -and
+            # Хешується лише архів зниклого компонента, не весь комплект.
+            @($guardManyHashes | Where-Object { $_ -like 'MODEL_2025*' }).Count -eq 0 -and
+            @($guardManyHashes | Where-Object { $_ -like 'BLOG_*' }).Count -eq 2
+        ) `
+        -Name 'Retention/KeepsNewestVerifiedCopiesOfVanishedComponent' `
+        -Failure "retention не має видаляти N=2 найновіші перевірені generation з компонентом, якого немає в новіших захищених копіях; решта прострочених видаляється, хешується лише архів цього компонента; лишилось: $($guardMany.Remaining); hash: $($guardManyHashes -join ','); лог: $($guardManyLog -join ' || ')"
+
+    # Повтор на тому самому дереві: стан стабільний, нічого зайвого не видалено.
+    $guardManyAgain = Invoke-BRAVOComponentGuardRetention -Root $guardManyRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardManyRoot)
+    Test-BRAVOCondition `
+        -Condition ($guardManyAgain.Succeeded -and $guardManyAgain.Remaining -eq $guardMany.Remaining) `
+        -Name 'Retention/VanishedComponentGuardIsStableAcrossRuns' `
+        -Failure "повторний прогін retention не має видаляти збережені копії компонента; лишилось: $($guardManyAgain.Remaining)"
+
+    # 1: єдина стара копія з BLOG, manifest-и до 5.3 (без componentScope), а
+    # новіша копія BLOG пошкоджена (SHA512). Зберігається єдина ціла.
+    $guardOneRoot = Join-Path $componentGuardRoot 'one'
+    New-BRAVOComponentGuardGeneration -Root $guardOneRoot -GenerationId '20250101_230000' -AgeDays 400 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardOneRoot -GenerationId '20250601_230000' -AgeDays 250 -Components @('MODEL', 'BLOG') -BitRotComponents @('BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardOneRoot -GenerationId '20261222_230000' -AgeDays 1 -Components @('MODEL')
+    New-BRAVOComponentGuardGeneration -Root $guardOneRoot -GenerationId '20261223_230000' -AgeDays 0 -Components @('MODEL')
+    $guardOne = Invoke-BRAVOComponentGuardRetention -Root $guardOneRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardOneRoot)
+    $guardOneLog = @($global:BRAVOComponentGuardTestLog)
+    Test-BRAVOCondition `
+        -Condition (
+            $guardOne.Succeeded -and
+            $guardOne.Remaining -eq '20250101_230000,20261222_230000,20261223_230000' -and
+            @($guardOneLog | Where-Object { $_.StartsWith('INFO|') -and $_.Contains('20250101_230000') -and
+                $_.Contains('BLOG (причину manifest не фіксує)') }).Count -eq 1 -and
+            @($guardOneLog | Where-Object { $_.StartsWith('WARNING|') -and $_.Contains('20250601_230000') -and
+                $_.Contains('BLOG') -and $_.Contains('SHA512') }).Count -eq 1
+        ) `
+        -Name 'Retention/KeepsOnlyIntactCopyOfVanishedComponentLegacyManifest' `
+        -Failure "єдина ціла копія зниклого компонента має лишитись і за manifest-ів без componentScope, а пошкоджена копія не рахується; лишилось: $($guardOne.Remaining); лог: $($guardOneLog -join ' || ')"
+
+    # 0: компонента немає в жодній generation (каталог порожній від початку)
+    # -> retention працює як раніше, диск не росте, зайвого SHA512 немає.
+    $guardNoneRoot = Join-Path $componentGuardRoot 'none'
+    New-BRAVOComponentGuardGeneration -Root $guardNoneRoot -GenerationId '20250101_230000' -AgeDays 400 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    New-BRAVOComponentGuardGeneration -Root $guardNoneRoot -GenerationId '20250601_230000' -AgeDays 250 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    New-BRAVOComponentGuardGeneration -Root $guardNoneRoot -GenerationId '20261222_230000' -AgeDays 1 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    New-BRAVOComponentGuardGeneration -Root $guardNoneRoot -GenerationId '20261223_230000' -AgeDays 0 -Components @('MODEL') -ComponentScopeJson $emptyScope
+    $guardNone = Invoke-BRAVOComponentGuardRetention -Root $guardNoneRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardNoneRoot)
+    $guardNoneHashes = @($global:BRAVOComponentGuardHashPaths)
+    # Компонент є всюди: захист не втручається.
+    $guardFullRoot = Join-Path $componentGuardRoot 'full'
+    New-BRAVOComponentGuardGeneration -Root $guardFullRoot -GenerationId '20250101_230000' -AgeDays 400 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardFullRoot -GenerationId '20261222_230000' -AgeDays 1 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardFullRoot -GenerationId '20261223_230000' -AgeDays 0 -Components @('MODEL', 'BLOG')
+    $guardFull = Invoke-BRAVOComponentGuardRetention -Root $guardFullRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardFullRoot)
+    # Компонент вимкнено в конфігурації: старі копії зникають за строком.
+    $guardDisabledRoot = Join-Path $componentGuardRoot 'disabled'
+    New-BRAVOComponentGuardGeneration -Root $guardDisabledRoot -GenerationId '20250101_230000' -AgeDays 400 -Components @('MODEL', 'BLOG')
+    New-BRAVOComponentGuardGeneration -Root $guardDisabledRoot -GenerationId '20261222_230000' -AgeDays 1 -Components @('MODEL')
+    New-BRAVOComponentGuardGeneration -Root $guardDisabledRoot -GenerationId '20261223_230000' -AgeDays 0 -Components @('MODEL')
+    $guardDisabled = Invoke-BRAVOComponentGuardRetention -Root $guardDisabledRoot -CurrentGenerationId '20261223_230000' `
+        -ArchiveDefinitions (Get-BRAVOComponentGuardDefinitions -Root $guardDisabledRoot -BlogEnabled $false)
+    Test-BRAVOCondition `
+        -Condition (
+            $guardNone.Succeeded -and $guardNone.Remaining -eq '20261222_230000,20261223_230000' -and
+            @($guardNoneHashes | Where-Object { $_ -like '*_2025*' }).Count -eq 0 -and
+            $guardFull.Succeeded -and $guardFull.Remaining -eq '20261222_230000,20261223_230000' -and
+            $guardDisabled.Succeeded -and $guardDisabled.Remaining -eq '20261222_230000,20261223_230000'
+        ) `
+        -Name 'Retention/VanishedComponentGuardDoesNotGrowDisk' `
+        -Failure "без копій компонента (0), коли компонент є в захищених копіях, або коли його вимкнено, retention видаляє прострочені як раніше і не хешує зайвого; лишилось: none=$($guardNone.Remaining) full=$($guardFull.Remaining) disabled=$($guardDisabled.Remaining); hash(none): $($guardNoneHashes -join ',')"
+} finally {
+    foreach ($componentGuardGlobalName in $componentGuardGlobalNames) {
+        $componentGuardGlobalBefore = $componentGuardGlobalsBefore[$componentGuardGlobalName]
+        if ($null -ne $componentGuardGlobalBefore) { Set-Variable -Name $componentGuardGlobalName -Scope Global -Value $componentGuardGlobalBefore.Value }
+        else { Remove-Variable -Name $componentGuardGlobalName -Scope Global -ErrorAction SilentlyContinue }
+    }
+    Remove-Variable -Name BRAVOComponentGuardTestLog, BRAVOComponentGuardHashPaths -Scope Global -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $componentGuardRoot) {
+        Remove-Item -LiteralPath $componentGuardRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

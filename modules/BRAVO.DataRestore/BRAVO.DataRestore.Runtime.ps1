@@ -327,6 +327,10 @@ $script:dataRestoreWarningCount = 0
 # generation (нечитабельний / identity mismatch). Кожен — попередження
 # (код щонайменше 10) і рядок у ЄДИНОМУ фінальному сповіщенні прогону.
 $script:dataRestoreSkippedManifestLines = New-Object 'System.Collections.Generic.List[string]'
+# -Component All: увімкнені компоненти, яких немає в обраній generation
+# (Get-BRAVODataRestoreOmittedComponentLines). Лише видиме попередження в
+# плані, журналі, підсумку і сповіщенні: код завершення не змінюється.
+$script:dataRestoreOmittedComponentLines = @()
 # T006: імена архівів, відкритих (7z t / 7z x) лише через legacy
 # BOM-у-паролі fallback (колектор Register-BRAVOLegacyBomPasswordFallback,
 # BRAVO.ArchiveHelpers). Непорожній -> код щонайменше 10 і перелік у
@@ -1091,6 +1095,57 @@ function Get-BRAVODataRestoreComponentSelection {
         throw 'у generation немає жодного увімкненого archive-компонента'
     }
     return @($enabledTypes)
+}
+
+function Get-BRAVODataRestoreOmittedComponentLines {
+    # -Component All відновлює лише те, що є в manifest обраної generation.
+    # У 5.3 generation буває COMPLETE без увімкненого компонента (не
+    # встановлений або порожнє джерело), тож «відновити все» може мовчки
+    # лишити компонент невідновленим. Функція повертає рядки попередження
+    # (порожній масив — попереджати нема про що); вибір generation, перелік
+    # компонентів і код завершення вона не змінює.
+    param(
+        [Parameter(Mandatory = $true)][object]$Manifest,
+        [Parameter(Mandatory = $true)][string]$RequestedComponent,
+        [string[]]$SelectedComponentTypes = @(),
+        [object[]]$ArchiveDefinitions = @()
+    )
+
+    if ($RequestedComponent -ne 'All') { return @() }
+    $omitted = @()
+    foreach ($canonicalType in @('MODEL', 'BLOG', 'BRAVOEXCH')) {
+        $definition = @($ArchiveDefinitions | Where-Object {
+            $null -ne $_ -and [string]::Equals([string]$_.Type, $canonicalType, [StringComparison]::OrdinalIgnoreCase)
+        } | Select-Object -First 1)
+        if ($definition.Count -eq 0) { continue }
+        # Enabled читається без припущень про тип (hashtable у production):
+        # явне $false — компонент вимкнено; без прапорця — вважається увімкненим.
+        $definitionEnabled = $null
+        if ($definition[0] -is [System.Collections.IDictionary]) {
+            if ($definition[0].Contains('Enabled')) { $definitionEnabled = $definition[0]['Enabled'] }
+        } elseif ($null -ne $definition[0].PSObject.Properties['Enabled']) {
+            $definitionEnabled = $definition[0].PSObject.Properties['Enabled'].Value
+        }
+        if ($null -ne $definitionEnabled -and -not [bool]$definitionEnabled) { continue }
+        if (@($SelectedComponentTypes) -contains $canonicalType) { continue }
+        $presence = Get-BRAVOGenerationComponentPresence -Manifest $Manifest -Component $canonicalType
+        $reasonText = if ($presence.Present) {
+            'у manifest він позначений як вимкнений'
+        } elseif ($presence.AbsenceReason -ceq 'NotInstalled') {
+            'на момент копії не був встановлений на сервері (NotInstalled)'
+        } elseif ($presence.AbsenceReason -ceq 'EmptySource') {
+            'на момент копії каталог джерела був порожній (EmptySource)'
+        } else {
+            'причину manifest не фіксує'
+        }
+        $omitted += ("{0} — {1}" -f $canonicalType, $reasonText)
+    }
+    if ($omitted.Count -eq 0) { return @() }
+    return @(
+        ("УВАГА: generation {0} не містить увімкнених компонентів, і вони НЕ будуть відновлені: {1}" -f
+            [string]$Manifest.generationId, ($omitted -join '; ')),
+        'Щоб відновити їх, оберіть старішу generation, де вони є: -GenerationId <id> (перелік — -ListGenerations).'
+    )
 }
 
 function Get-BRAVODataRestoreLiveSourceMap {
@@ -3618,6 +3673,14 @@ try {
         foreach ($componentType in $componentTypes) {
             Add-BRAVODataRestoreComponentResult -ComponentType $componentType -Status 'NOT_RUN' -Detail 'очікує'
         }
+        $script:dataRestoreOmittedComponentLines = @(Get-BRAVODataRestoreOmittedComponentLines `
+            -Manifest $selectedManifest `
+            -RequestedComponent $Component `
+            -SelectedComponentTypes $componentTypes `
+            -ArchiveDefinitions @($global:archiveDefinitions))
+        foreach ($omittedComponentLine in $script:dataRestoreOmittedComponentLines) {
+            Write-DataRestoreLog -Message $omittedComponentLine -Level 'WARNING' -Console
+        }
 
         # --- 3. План цілей ---
         $restorePlan = Get-BRAVODataRestorePlan `
@@ -3866,6 +3929,9 @@ try {
             if (-not [string]::IsNullOrWhiteSpace([string]$planComponent.PrerestoreDirectory)) {
                 Write-BRAVOResultNote -Text ("      поточні дані -> {0}" -f $planComponent.PrerestoreDirectory)
             }
+        }
+        foreach ($omittedComponentLine in $script:dataRestoreOmittedComponentLines) {
+            Write-BRAVOResultNote -Text ("  {0}" -f $omittedComponentLine)
         }
 
         if ($Mode -eq 'InPlace') {
@@ -4671,6 +4737,9 @@ if (@($script:dataRestoreComponentResults).Count -gt 0) {
         Write-BRAVOResultNote -Text $componentLine
     }
 }
+foreach ($omittedComponentLine in @($script:dataRestoreOmittedComponentLines)) {
+    Write-BRAVOResultNote -Text ("  {0}" -f $omittedComponentLine)
+}
 # Успішно відкочені компоненти сюди НЕ потрапляють: їхню prerestore-копію
 # вже повернуто на оригінальне ім'я, і надрукований шлях більше не існує.
 # ROLLBACK_FAILED, навпаки, лишається: копія на місці й саме вона потрібна
@@ -4717,6 +4786,7 @@ if ($notificationMode -ne 'none') {
     }
     # #294: пропущені під час вибору generation manifest-и — у те саме сповіщення.
     $notificationLines += @($script:dataRestoreSkippedManifestLines)
+    $notificationLines += @($script:dataRestoreOmittedComponentLines)
     # T006: перелік legacy BOM-архівів іде в ТЕ САМЕ одне сповіщення прогону.
     $notificationLines += @(Get-BRAVOLegacyBomFallbackNotificationLines -ArchiveNames @($script:dataRestoreLegacyBomFallbackArchives))
     if ($dataRestoreExitCode -ge 20) {

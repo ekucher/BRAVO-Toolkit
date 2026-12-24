@@ -152,14 +152,19 @@ $script:restoreDrillResults = New-Object System.Collections.ArrayList
 
 function Add-RestoreDrillResult {
     param(
-        [ValidateSet("PASS", "WARN", "FAIL")]
+        # SKIPPED — компонента законно немає в обраній generation
+        # (componentScope: NotInstalled); на код завершення не впливає.
+        [ValidateSet("PASS", "WARN", "FAIL", "SKIPPED")]
         [string]$Status,
         [string]$Component,
         [string]$ArchiveName,
         [Nullable[double]]$DurationSeconds,
         [int]$ExtractedFileCount = 0,
         [int]$ExtractedDirectoryCount = 0,
-        [string]$Detail
+        [string]$Detail,
+        # Причина з componentScope manifest (NotInstalled / EmptySource), коли
+        # результат описує законно відсутній у generation компонент.
+        [string]$ScopeReason
     )
 
     [void]$script:restoreDrillResults.Add([pscustomobject]@{
@@ -170,6 +175,7 @@ function Add-RestoreDrillResult {
         ExtractedFileCount = $ExtractedFileCount
         ExtractedDirectoryCount = $ExtractedDirectoryCount
         Detail = $Detail
+        ScopeReason = $(if ([string]::IsNullOrWhiteSpace($ScopeReason)) { $null } else { $ScopeReason })
         GenerationId = $script:selectedRestoreGenerationId
         CheckedAt = (Get-Date).ToString("o")
     })
@@ -391,6 +397,34 @@ try {
         $componentsToCheck = @()
     }
 
+    # Склад САМЕ обраної generation: у 5.3 вона буває COMPLETE без увімкненого
+    # компонента (не встановлений або порожнє джерело). Рішення по кожному
+    # компоненту — Resolve-BRAVORestoreDrillComponentPlan (BRAVO.RestoreVerify);
+    # у цикл перевірки нижче йдуть лише компоненти, які в generation є.
+    $restoreDrillScopeResults = @()
+    if ($componentsToCheck.Count -gt 0 -and $null -ne $selectedGeneration) {
+        $restoreDrillPlan = @(Resolve-BRAVORestoreDrillComponentPlan `
+            -Manifest $selectedGeneration.Manifest `
+            -ComponentTypes @($componentsToCheck | ForEach-Object { [string]$_.Type }) `
+            -ExplicitComponent ($Component -ne 'All'))
+        foreach ($planEntry in @($restoreDrillPlan | Where-Object { $_.Action -ne 'Verify' })) {
+            $planStatus = switch ([string]$planEntry.Action) {
+                'Skip' { 'SKIPPED' }
+                'Warn' { 'WARN' }
+                default { 'FAIL' }
+            }
+            Add-RestoreDrillResult $planStatus ([string]$planEntry.Component) $null $null 0 0 ([string]$planEntry.Detail) `
+                -ScopeReason ([string]$planEntry.ScopeReason)
+            $restoreDrillScopeResults += [pscustomobject]@{
+                Status = $planStatus
+                Component = [string]$planEntry.Component
+                Detail = [string]$planEntry.Detail
+            }
+        }
+        $restoreDrillVerifyTypes = @($restoreDrillPlan | Where-Object { $_.Action -eq 'Verify' } | ForEach-Object { [string]$_.Component })
+        $componentsToCheck = @($componentsToCheck | Where-Object { $restoreDrillVerifyTypes -contains [string]$_.Type })
+    }
+
     # Post-round-7 follow-up (P2, review 4945879933): та сама rebasing-
     # політика, яку BRAVO_DATA_RESTORE застосовує до Local-джерела ДО
     # строгого gate (Get-BRAVOVerifiedGenerationArchive нижче) — інакше
@@ -424,6 +458,12 @@ try {
             -Institution ([string]$bravoSettings.InstitutionName) `
             -InstitutionCode ([string]$bravoSettings.InstitutionCode) `
             -Mode $(if ($NoPause) { 'SCHEDULED / READ-ONLY / ISOLATED RESTORE' } else { 'READ-ONLY / ISOLATED RESTORE' })
+        foreach ($scopeResult in $restoreDrillScopeResults) {
+            Write-BRAVOConsoleDetail `
+                -Message ("[{0}] {1}: {2}" -f $scopeResult.Status, $scopeResult.Component, $scopeResult.Detail) `
+                -Color $(switch ($scopeResult.Status) { 'FAIL' { [ConsoleColor]::Red } 'WARN' { [ConsoleColor]::Yellow } default { [ConsoleColor]::DarkGray } })
+        }
+        if ($restoreDrillScopeResults.Count -gt 0) { Write-BRAVOResultBlankLine }
     }
 
     if ($componentsToCheck.Count -eq 0 -and $script:restoreDrillResults.Count -eq 0) {
@@ -627,9 +667,11 @@ try {
 
     # Стан верифікації (P1.1) пишеться ЗАВЖДИ — і scheduled, і ручний
     # прогін є валідною верифікацією. LastVerifiedAt оновлюється лише
-    # повністю чистим прогоном (0 FAIL і 0 WARN) — політика в
-    # Save-BRAVORestoreVerifyState (BRAVO.RestoreVerify). Помилка запису
-    # стану — WARN (drill фактично відбувся), не FAIL.
+    # прогоном, що перевірив усе, що є в generation (0 FAIL, щонайменше один
+    # PASS, жодного WARN, крім законно відсутнього через порожнє джерело
+    # компонента) — політика в Test-BRAVORestoreDrillVerificationSucceeded
+    # (BRAVO.RestoreVerify). Помилка запису стану — WARN (drill фактично
+    # відбувся), не FAIL.
     $drillFailCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "FAIL" }).Count
     $drillWarnCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "WARN" }).Count
     $drillOverallStatus = if ($drillFailCount -gt 0) { 'FAIL' } elseif ($drillWarnCount -gt 0) { 'WARN' } else { 'PASS' }
@@ -643,7 +685,7 @@ try {
             -Status $drillOverallStatus `
             -ExitCode $drillExitCodeForState `
             -GenerationId ([string]$script:selectedRestoreGenerationId) `
-            -VerificationSucceeded ($drillFailCount -eq 0 -and $drillWarnCount -eq 0)
+            -VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded -Results @($script:restoreDrillResults))
     } catch {
         Add-RestoreDrillResult WARN "Стан верифікації" $null $null 0 0 (
             "не вдалося записати BRAVO_RESTORE_VERIFY_STATE.json: $($_.Exception.Message)")
@@ -766,6 +808,8 @@ try {
     $failureCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "FAIL" }).Count
     $warningCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "WARN" }).Count
     $passCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "PASS" }).Count
+    $skippedCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "SKIPPED" }).Count
+    $scopeWarningCount = @($script:restoreDrillResults | Where-Object { $_.Status -eq "WARN" -and $_.ScopeReason -eq 'EmptySource' }).Count
     $exitCode = Resolve-BRAVOExitCode `
         -IntegrityTestFailed:($failureCount -gt 0) `
         -HasWarnings:($warningCount -gt 0 -and $failureCount -eq 0)
@@ -790,9 +834,14 @@ try {
         Write-BRAVOResultField -Label 'PASS' -Value ([string]$passCount)
         Write-BRAVOResultField -Label 'WARN' -Value ([string]$warningCount)
         Write-BRAVOResultField -Label 'FAIL' -Value ([string]$failureCount)
+        if ($skippedCount -gt 0) {
+            Write-BRAVOResultField -Label 'SKIPPED' -Value ([string]$skippedCount)
+        }
         Write-BRAVOResultBlankLine
         if ($failureCount -gt 0) {
             Write-BRAVOResultNote -Text ("Restore test виявив проблеми з відновленням {0} з {1} компонентів." -f $failureCount, $totalChecked)
+        } elseif ($warningCount -gt 0 -and $scopeWarningCount -eq $warningCount) {
+            Write-BRAVOResultNote -Text 'Усе, що є в generation, розпаковується, але частини увімкнених компонентів у ній немає: джерело було порожнім (див. WARN вище).'
         } elseif ($warningCount -gt 0) {
             Write-BRAVOResultNote -Text 'Restore test не зміг перевірити частину компонентів (немає верифікованого backup).'
         } else {

@@ -1331,6 +1331,68 @@ function Get-BRAVOVerifiedGenerationArchive {
     return $archive
 }
 
+function Get-BRAVOGenerationComponentPresence {
+    # Чи входить компонент до generation і, якщо ні, чи підтверджує сам
+    # manifest законну причину (#282 NotInstalled, #301 EmptySource: generation
+    # COMPLETE без увімкненого компонента). Один власник для restore drill,
+    # BRAVO_DATA_RESTORE і retention, щоб усі троє читали componentScope
+    # однаково.
+    #
+    # Fail-closed: AbsenceReason заповнюється ЛИШЕ коли компонента немає в
+    # components, а componentScope містить для нього точне (з урахуванням
+    # регістру) значення 'NotInstalled' або 'EmptySource'. Manifest без
+    # componentScope (до 5.3), інше значення (Missing/Unknown/Planned/...),
+    # значення не-рядок чи нечитабельна структура дають AbsenceReason = $null:
+    # викликач трактує таку відсутність як непояснену.
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$Manifest,
+        [Parameter(Mandatory = $true)][string]$Component
+    )
+
+    $present = $false
+    $complete = $false
+    $scopeValue = $null
+    if ($null -ne $Manifest) {
+        $componentsProperty = $Manifest.PSObject.Properties['components']
+        if ($null -ne $componentsProperty -and $null -ne $componentsProperty.Value) {
+            $componentProperty = @($componentsProperty.Value.PSObject.Properties | Where-Object {
+                [string]::Equals($_.Name, $Component, [StringComparison]::OrdinalIgnoreCase)
+            } | Select-Object -First 1)
+            if ($componentProperty.Count -gt 0 -and $null -ne $componentProperty[0].Value) {
+                $present = $true
+                $complete = $true
+                foreach ($flagName in @('CreateSuccess', 'IntegritySuccess', 'HashSuccess')) {
+                    $flag = $componentProperty[0].Value.PSObject.Properties[$flagName]
+                    if ($null -eq $flag -or -not ($flag.Value -is [bool]) -or -not $flag.Value) {
+                        $complete = $false
+                    }
+                }
+            }
+        }
+        $scopeProperty = $Manifest.PSObject.Properties['componentScope']
+        if ($null -ne $scopeProperty -and $scopeProperty.Value -is [System.Management.Automation.PSCustomObject]) {
+            $scopeEntries = @($scopeProperty.Value.PSObject.Properties | Where-Object {
+                [string]::Equals($_.Name, $Component, [StringComparison]::OrdinalIgnoreCase)
+            })
+            if ($scopeEntries.Count -eq 1 -and $scopeEntries[0].Value -is [string]) {
+                $scopeValue = [string]$scopeEntries[0].Value
+            }
+        }
+    }
+    $absenceReason = $null
+    if (-not $present -and ($scopeValue -ceq 'NotInstalled' -or $scopeValue -ceq 'EmptySource')) {
+        $absenceReason = $scopeValue
+    }
+    return [pscustomobject]@{
+        Component = $Component
+        Present = $present
+        Complete = $complete
+        ScopeValue = $scopeValue
+        AbsenceReason = $absenceReason
+    }
+}
+
 function Get-BRAVOVerifiedArtifactLeafName {
     # Витягує ІМ'Я файлу з недовіреного manifest-шляху і підтверджує, що
     # воно безпечне для Join-Path з канонічним каталогом компонента: САМЕ
