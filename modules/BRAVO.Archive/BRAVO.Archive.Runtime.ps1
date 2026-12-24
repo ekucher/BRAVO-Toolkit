@@ -11916,6 +11916,11 @@ function Send-BRAVOArchiveFinalOperationsEvent {
         }
         $finalDetails['exitCode'] = $finalExitCode
         $finalDetails['exitCodeName'] = [string]$finalExitCodeName
+        # Кожен шлях -SyncBAZA, зокрема ранні виходи без зведення: інакше
+        # помилка синхронізації виглядає на дашборді як збій бекапу.
+        if ((Test-Path variable:SyncBAZA) -and $SyncBAZA) {
+            $finalDetails['syncBaza'] = $true
+        }
 
         Send-BRAVOOperationsEventSafely `
             -OperationsReportingSettings $finalOperationsSettings `

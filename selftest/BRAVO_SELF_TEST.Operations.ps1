@@ -28,6 +28,197 @@
 # бо виклики між функціями одного psm1 резолвляться в межах module
 # session state, а не глобальної сесії.
 
+    if (Enter-BRAVOSelfTestSection -Name 'Operations/ImportChainAndHeartbeatTask') { try {
+    # Чистий процес і той самий ланцюжок імпорту, що в production: entrypoint
+    # -> модуль домену -> runtime .ps1, який імпортує перелік модулів БЕЗ
+    # -Global. Перелік береться з самих runtime-файлів.
+    $opsChainRoot = Join-Path ([IO.Path]::GetTempPath()) ("bravo_ops_chain_" + [guid]::NewGuid().ToString('N'))
+    try {
+        [void][IO.Directory]::CreateDirectory($opsChainRoot)
+        $opsChainBom = New-Object System.Text.UTF8Encoding($true)
+        $opsSourceAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $root 'modules\BRAVO.Operations\BRAVO.Operations.psm1'), [ref]$null, [ref]$null)
+        $opsLocalNames = @($opsSourceAst.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) | ForEach-Object { $_.Name })
+        $opsExternalNames = @($opsSourceAst.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] }, $true) |
+                ForEach-Object { $_.GetCommandName() } |
+                Where-Object { $_ -match '-BRAVO' -and $opsLocalNames -notcontains $_ } | Sort-Object -Unique)
+        [IO.File]::WriteAllText((Join-Path $opsChainRoot 'runtime.ps1'), @'
+param([string]$Root, [string]$Modules, [string]$Commands)
+foreach ($name in $Modules.Split(',')) { Import-Module -Name (Join-Path $Root "modules\$name\$name.psd1") -ErrorAction Stop }
+& (Get-Module -Name 'BRAVO.Operations') {
+    param($list)
+    foreach ($command in $list.Split(',')) { if (-not (Get-Command -Name $command -ErrorAction SilentlyContinue)) { "MISSING:$command" } }
+    'DONE'
+} $Commands
+'@, $opsChainBom)
+        [IO.File]::WriteAllText((Join-Path $opsChainRoot 'Host.psm1'), @'
+function Invoke-ChainProbe { param($Root, $Modules, $Commands) & (Join-Path $PSScriptRoot 'runtime.ps1') -Root $Root -Modules $Modules -Commands $Commands }
+'@, $opsChainBom)
+        [IO.File]::WriteAllText((Join-Path $opsChainRoot 'child.ps1'), @'
+param([string]$Root, [string]$Modules, [string]$Commands)
+$ErrorActionPreference = 'Stop'
+Import-Module -Name (Join-Path $PSScriptRoot 'Host.psm1')
+Invoke-ChainProbe -Root $Root -Modules $Modules -Commands $Commands
+'@, $opsChainBom)
+        foreach ($opsChainDomain in @('Archive', 'Health', 'Maintenance')) {
+            $opsChainRuntimeText = [IO.File]::ReadAllText((Join-Path $root "modules\BRAVO.$opsChainDomain\BRAVO.$opsChainDomain.Runtime.ps1"), [Text.Encoding]::UTF8)
+            $opsChainList = [regex]::Match($opsChainRuntimeText, "foreach \(\`$moduleName in @\(([^)]*'BRAVO\.Operations'[^)]*)\)\)").Groups[1].Value
+            $opsChainModules = (@([regex]::Matches($opsChainList, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value }) -join ',')
+            $opsChainOutput = @(& (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+                    -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File (Join-Path $opsChainRoot 'child.ps1') `
+                    -Root $root -Modules $opsChainModules -Commands ($opsExternalNames -join ',') 2>&1 | ForEach-Object { [string]$_ })
+            Test-BRAVOCondition -Condition (
+                $opsExternalNames -contains 'Get-BRAVOCredentialSecret' -and
+                $opsChainModules.Contains('BRAVO.Operations') -and
+                ($opsChainOutput -join ';') -eq 'DONE'
+            ) -Name "Operations/ImportChain${opsChainDomain}SeesDependencies" `
+              -Failure "BRAVO.Operations під вкладеним імпортом мусить бачити всі потрібні команди; модулі=$opsChainModules; вивід: $($opsChainOutput -join ' | ')"
+        }
+    } finally {
+        Remove-Item -LiteralPath $opsChainRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $opsLeafImports = @(@('Compatibility', 'Credentials', 'Logging') | Where-Object {
+            [IO.File]::ReadAllText((Join-Path $root "modules\BRAVO.$_\BRAVO.$_.psm1"), [Text.Encoding]::UTF8) -match '(?m)^\s*Import-Module\b'
+        })
+    Test-BRAVOCondition -Condition ($opsLeafImports.Count -eq 0) -Name 'Operations/DependenciesAreLeafModules' `
+        -Failure "модулі, які імпортує BRAVO.Operations, не повинні мати власних імпортів (цикл): $($opsLeafImports -join ', ')"
+
+    # Визначення завдання heartbeat: справжній COM NewTask(0) лише в пам'яті,
+    # нічого не реєструється.
+    Import-Module -Name (Join-Path $root 'modules\BRAVO.System\BRAVO.System.psd1') -ErrorAction Stop
+    $opsInstallerAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $root 'BRAVO_TASKS_INSTALL.ps1'), [ref]$null, [ref]$null)
+    $opsInstallerFunctions = @($opsInstallerAst.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+            Where-Object { @('New-BRAVOTaskDefinition', 'ConvertTo-ScheduleTime', 'ConvertTo-BRAVOMultipleInstancesPolicy') -contains $_.Name } |
+            ForEach-Object { $_.Extent.Text }) -join "`r`n"
+    $opsTaskService = New-Object -ComObject 'Schedule.Service'
+    $opsTaskService.Connect()
+    $opsTaskInfo = & {
+        . ([scriptblock]::Create($opsInstallerFunctions))
+        $schedulerSettings = @{
+            MultipleInstances = 'Parallel'; StartWhenAvailable = $false; WakeToRun = $false; Hidden = $true
+            AllowStartIfOnBatteries = $true; DontStopIfGoingOnBatteries = $true; RestartCount = 0; RestartIntervalMinutes = 15
+            RunAsUser = 'SYSTEM'; LogonType = 'ServiceAccount'; WindowStyle = 'Hidden'
+            PowerShellExecutable = (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+        }
+        $built = New-BRAVOTaskDefinition -TaskService $opsTaskService -TaskType 'OperationsHeartbeat' `
+            -ResolvedConfigPath 'unused' -ConfigPathWasExplicit $false -TaskSettings @{
+                Description = 'x'; StartAt = '00:00'; RepeatEveryMinutes = 30; ExecutionTimeLimitHours = 0.25
+                ScriptPath = (Join-Path $root 'BRAVO_OPERATIONS_HEARTBEAT.ps1')
+            }
+        $trigger = @($built.Definition.Triggers)[0]
+        [pscustomobject]@{
+            Summary = '{0}|{1}|{2}|{3}|{4}|{5}' -f $built.Definition.Triggers.Count, $trigger.Repetition.Interval,
+                $built.Definition.Settings.ExecutionTimeLimit, $built.Definition.Settings.MultipleInstances,
+                $built.UserId, @($built.Definition.Actions)[0].Arguments.EndsWith('BRAVO_OPERATIONS_HEARTBEAT.ps1" -NoPause')
+        }
+    }
+    Test-BRAVOCondition -Condition ($opsTaskInfo.Summary -eq '1|PT30M|PT15M|2|SYSTEM|True') `
+        -Name 'Operations/HeartbeatTaskDefinition' `
+        -Failure "завдання heartbeat: один тригер, повтор PT30M, ліміт PT15M, IgnoreNew(2), SYSTEM, -NoPause; отримано $($opsTaskInfo.Summary)"
+    } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Operations/ImportChainAndHeartbeatTask' } }
+
+    if (Enter-BRAVOSelfTestSection -Name 'Operations/EventShapeAdditiveFields') { try {
+    Import-Module -Name (Join-Path $root 'modules\BRAVO.ExitCodes\BRAVO.ExitCodes.psd1') -ErrorAction Stop
+    function Get-BRAVOOpsSelfTestFunctionText {
+        param([string]$RelativePath, [string[]]$Name)
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $RelativePath), [ref]$null, [ref]$null)
+        return (@($ast.FindAll({ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+                    Where-Object { $Name -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`r`n")
+    }
+
+    # Archive: -SyncBAZA без контексту зведення (ранній вихід) і звичайний backup.
+    $opsFinalText = Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1' -Name 'Send-BRAVOArchiveFinalOperationsEvent'
+    $opsArchiveShape = @(foreach ($opsSync in @($true, $false)) {
+            & {
+                param($Sync)
+                . ([scriptblock]::Create($opsFinalText))
+                function Send-BRAVOOperationsEventSafely { param($Details) $Details }
+                $SyncBAZA = $Sync
+                $operationsReportingSettings = @{ Enabled = $true }
+                $credentialSettings = @{ Targets = @{} }
+                $backupMonitoring = @{ InstitutionCode = 'X' }
+                $script:processExitCode = 50
+                $script:archiveFinalOperationsEventContext = $null
+                $script:archiveFinalOperationsEventSent = $false
+                Send-BRAVOArchiveFinalOperationsEvent
+            } $opsSync
+        })
+    Test-BRAVOCondition -Condition (
+        $opsArchiveShape.Count -eq 2 -and
+        $opsArchiveShape[0]['syncBaza'] -eq $true -and $opsArchiveShape[0]['exitCode'] -eq 50 -and
+        -not $opsArchiveShape[1].ContainsKey('syncBaza')
+    ) -Name 'Operations/SyncBazaEarlyExitEventIsMarked' `
+      -Failure "подія раннього виходу -SyncBAZA мусить нести syncBaza=true, звичайний backup — ні: $($opsArchiveShape | ConvertTo-Json -Compress)"
+
+    # Maintenance: exitCode як в Archive.
+    $opsMaintText = Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1' -Name 'Send-BRAVOMaintenanceOperationsEvent'
+    $opsMaintDetails = & {
+        . ([scriptblock]::Create($opsMaintText))
+        function Send-BRAVOOperationsEventSafely { param($Details) $Details }
+        $operationsReportingSettings = @{ Enabled = $true }
+        $credentialSettings = @{ Targets = @{} }
+        $bravoSettings = @{ InstitutionCode = 'X' }
+        $script:BRAVOMaintenanceStepLog = @()
+        $script:BRAVOMaintenanceStepOkCount = 0
+        $script:BRAVOMaintenanceStepWarnCount = 0
+        $script:BRAVOMaintenanceStepSkippedCount = 0
+        $script:BRAVOMaintenanceStepFailCount = 0
+        Send-BRAVOMaintenanceOperationsEvent -ExitCode 60 -ElapsedTime ([timespan]::FromSeconds(1))
+    }
+    Test-BRAVOCondition -Condition ($opsMaintDetails['exitCode'] -eq 60 -and -not [string]::IsNullOrWhiteSpace([string]$opsMaintDetails['exitCodeName'])) `
+        -Name 'Operations/MaintenanceEventCarriesExitCode' -Failure "Maintenance-подія мусить нести exitCode/exitCodeName: $($opsMaintDetails | ConvertTo-Json -Compress -Depth 4)"
+
+    # Health: exitCode події проблем збігається з Complete-BRAVOHealthResult.
+    $opsHealthText = Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1' `
+        -Name 'Get-BRAVOHealthProblemExitCode', 'Get-BRAVOHealthCleanRunOperationsVerdict', 'Get-BRAVOManagedServiceStatusSnapshot'
+    $opsHealthCodes = & {
+        . ([scriptblock]::Create($opsHealthText))
+        '{0},{1},{2},{3},{4}' -f (Get-BRAVOHealthProblemExitCode -SftpHostKeyRejected $false -ToolIntegrityShouldBlock $false),
+            (Get-BRAVOHealthProblemExitCode -SftpHostKeyRejected $true -ToolIntegrityShouldBlock $false),
+            (Get-BRAVOHealthProblemExitCode -SftpHostKeyRejected $true -ToolIntegrityShouldBlock $true),
+            (Get-BRAVOHealthCleanRunOperationsVerdict -ToolIntegrityShouldBlock $false -LogWarningCount 0).ExitCode,
+            (Get-BRAVOHealthCleanRunOperationsVerdict -ToolIntegrityShouldBlock $false -LogWarningCount 1).ExitCode
+    }
+    $opsExpectedCodes = '{0},{1},{2},0,{3}' -f (Resolve-BRAVOExitCode -HealthCritical), (Resolve-BRAVOExitCode -InvalidConfiguration),
+        (Resolve-BRAVOExitCode -ToolIntegrityViolation), (Resolve-BRAVOExitCode -HasWarnings)
+    Test-BRAVOCondition -Condition ($opsHealthCodes -eq $opsExpectedCodes) -Name 'Operations/HealthEventExitCodes' `
+        -Failure "exitCode Health-подій: очікувалося $opsExpectedCodes, отримано $opsHealthCodes"
+
+    # Знімок служб: ключі в нижньому регістрі та startMode.
+    Add-Type -AssemblyName System.ServiceProcess
+    $opsHealthText += "`r`n" + (Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1' -Name 'Get-ManagedServiceHealthIssues')
+    $opsSnapshotResult = & {
+        . ([scriptblock]::Create($opsHealthText))
+        function Get-Service {
+            param($Name, $DisplayName)
+            if ($Name -eq 'SvcA') { [pscustomobject]@{ Name = 'SvcA'; Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } }
+            if ($Name -eq 'SvcP') { [pscustomobject]@{ Name = 'SvcP'; Status = [System.ServiceProcess.ServiceControllerStatus]::Paused } }
+        }
+        function Get-BRAVOServiceStartMode { param($Service) [pscustomobject]@{ StartMode = 'Disabled' } }
+        function Test-BRAVOSettingEnabled { param($Value) [bool]$Value }
+        function Get-BRAVOWmiInstance { param($ClassName) }
+        function Read-BRAVOServiceQuiescenceState { }
+        function Write-HealthLog { param($Message, $Level) }
+        $maintenanceSettings = @{ Services = @{ BravoName = 'SvcA'; ExchangeApiName = 'SvcB'; BravoWebEnabled = $true; BravoWebCandidates = @('SvcP') } }
+        $snapshot = @(Get-BRAVOManagedServiceStatusSnapshot)
+        # Та сама відсутня служба для Health: не проблема.
+        $backupMonitoring = @{}
+        $maintenanceSettings = @{ Services = @{ BravoName = 'SvcB'; ExchangeApiName = ''; BravoWebEnabled = $false } }
+        [pscustomobject]@{
+            Json = (ConvertTo-Json -InputObject $snapshot -Compress)
+            AbsentIssues = @(Get-ManagedServiceHealthIssues).Count
+        }
+    }
+    Test-BRAVOCondition -Condition (
+        $opsSnapshotResult.Json -ceq '[{"name":"SvcA","status":"stopped","startMode":"Disabled"},{"name":"SvcP","status":"unknown","startMode":"Disabled"}]'
+    ) -Name 'Operations/ServiceSnapshotShape' -Failure "встановлені служби (зокрема зі станом unknown) є у знімку, не встановленої немає: $($opsSnapshotResult.Json)"
+    Test-BRAVOCondition -Condition ($opsSnapshotResult.AbsentIssues -eq 0) `
+        -Name 'Operations/AbsentServiceIsNotHealthIssue' `
+        -Failure "знімок опускає не встановлену службу лише доти, доки Health не вважає це проблемою; issue: $($opsSnapshotResult.AbsentIssues)"
+    Remove-Item -Path function:Get-BRAVOOpsSelfTestFunctionText -Force -ErrorAction SilentlyContinue
+    } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Operations/EventShapeAdditiveFields' } }
+
     if (Enter-BRAVOSelfTestSection -Name 'Operations/UrlNormalizationTrailingSlashInvariant') { try {
     Import-Module -Name (Join-Path $root "modules\BRAVO.Logging\BRAVO.Logging.psd1") -Force -ErrorAction Stop
     Import-Module -Name (Join-Path $root "modules\BRAVO.Compatibility\BRAVO.Compatibility.psd1") -Force -ErrorAction Stop
@@ -119,18 +310,22 @@
         function Invoke-WebRequest {
             param(
                 [string]$Uri, [string]$Method, [hashtable]$Headers, $Body,
-                [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$ErrorAction, [string]$ContentType
+                [int]$TimeoutSec, [switch]$UseBasicParsing, [string]$ErrorAction, [string]$ContentType,
+                [int]$MaximumRedirection = -1
             )
             $bodyText = $null
             if ($null -ne $Body) {
                 try { $bodyText = [Text.Encoding]::UTF8.GetString($Body) } catch { $bodyText = [string]$Body }
             }
-            [void]$global:BRAVOOpsSelfTestHttpCalls.Add([pscustomobject]@{ Uri = $Uri; Method = $Method; Headers = $Headers; BodyText = $bodyText })
+            [void]$global:BRAVOOpsSelfTestHttpCalls.Add([pscustomobject]@{ Uri = $Uri; Method = $Method; Headers = $Headers; BodyText = $bodyText; MaximumRedirection = $MaximumRedirection })
 
             if ($global:BRAVOOpsSelfTestHttpQueue.Count -eq 0) {
                 throw "Operations self-test: жодної замокованої HTTP-відповіді в черзі для $Method $Uri"
             }
             $next = $global:BRAVOOpsSelfTestHttpQueue.Dequeue()
+            if ($next.Type -eq 'Redirect') {
+                return [pscustomobject]@{ StatusCode = 307; Content = '' }
+            }
             if ($next.Type -eq 'Success') {
                 return [pscustomobject]@{ Content = $next.Content }
             }
@@ -146,6 +341,23 @@
             throw (New-Object Exception('simulated network failure'))
         }
     })
+
+    # BRAVO.Operations сам імпортує BRAVO.Credentials, тож глобальні заглушки
+    # вище він не бачить: їх треба покласти в його module scope, інакше тести
+    # читали б і писали справжній Credential Manager. Повторювати після
+    # кожного повторного імпорту модуля.
+    function Set-BRAVOOpsSelfTestModuleMock {
+        & (Get-Module -Name 'BRAVO.Operations') {
+            Set-Item -Path function:script:Get-BRAVOCredentialSecret -Value ${function:global:Get-BRAVOCredentialSecret}
+            Set-Item -Path function:script:Set-BRAVOCredential -Value ${function:global:Set-BRAVOCredential}
+            Set-Item -Path function:script:Remove-BRAVOCredential -Value ${function:global:Remove-BRAVOCredential}
+        }
+        $resolved = & (Get-Module -Name 'BRAVO.Operations') { (Get-Command -Name Get-BRAVOCredentialSecret).ScriptBlock.ToString() }
+        if (-not $resolved.Contains('BRAVOOpsSelfTestCredentialStore')) {
+            throw 'Operations self-test: заглушка Credential Manager не діє в модулі — тести зупинено'
+        }
+    }
+    Set-BRAVOOpsSelfTestModuleMock
 
     function Enqueue-BRAVOOpsSelfTestHttpSuccess {
         param([hashtable]$ContentObject = @{})
@@ -298,6 +510,7 @@
     Remove-Module -Name 'BRAVO.Operations' -Force -ErrorAction SilentlyContinue
     Import-Module -Name (Join-Path $root "modules\BRAVO.Operations\BRAVO.Operations.psd1") -Force -ErrorAction Stop
     $opsSelfTestModule = Get-Module -Name 'BRAVO.Operations'
+    Set-BRAVOOpsSelfTestModuleMock
     Set-BRAVOOpsSelfTestStateDirectory -Directory $outboxDir
 
     $outboxItemsAfterRestart = @(Get-ChildItem -LiteralPath (Join-Path $outboxDir 'Outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue)
@@ -791,9 +1004,9 @@
     # =====================================================================
     # PR #225 thread @ line 870 (reveal window vs poll cadence): TTL-
     # expired (approved БЕЗ apiKey) WARNING має нести КОНКРЕТНУ, дієву
-    # діагностику -- причину (5-хвилинне вікно видачі вичерпано), потрібну
+    # діагностику -- причину (вікно видачі вичерпано), потрібну
     # дію (ручне admin reissue в Operations UI) і негайний наступний крок
-    # (вручну запустити BRAVO_OPERATIONS_HEARTBEAT.ps1) -- НЕ generic
+    # (heartbeat BRAVO_OPERATIONS_HEARTBEAT) -- НЕ generic
     # помилку і НЕ мовчазне залишення pending-стану назавжди. Return-
     # контракт ($null, never-throw) уже покритий
     # Operations/ApprovedWithoutApiKeyMeansTtlExpiredReturnsNullNoThrow
@@ -831,11 +1044,11 @@
     Test-BRAVOCondition -Condition (
         $global:BRAVOOpsSelfTestTtlExpiredWarnings.Count -ge 1 -and
         $ttlWarningText -match '(?i)approved' -and
-        $ttlWarningText -match '5-хвилинне вікно' -and
+        $ttlWarningText -match 'вікно видачі вичерпано' -and
         $ttlWarningText -match '(?i)admin reissue' -and
-        $ttlWarningText -match 'BRAVO_OPERATIONS_HEARTBEAT\.ps1'
+        $ttlWarningText -match 'BRAVO_OPERATIONS_HEARTBEAT'
     ) -Name 'Operations/TtlExpiredWarningIsActionableNotGeneric' `
-      -Failure "TTL-expired WARNING (approved без apiKey) має явно називати причину (5-хвилинне вікно), потрібну дію (admin reissue в Operations UI) і негайний наступний крок (запустити BRAVO_OPERATIONS_HEARTBEAT.ps1) -- не generic помилку; отримано ($($global:BRAVOOpsSelfTestTtlExpiredWarnings.Count) WARNING(-и)): '$ttlWarningText'"
+      -Failure "TTL-expired WARNING (approved без apiKey) має явно називати причину (вікно видачі вичерпано), потрібну дію (admin reissue в Operations UI) і наступний крок (BRAVO_OPERATIONS_HEARTBEAT) -- не generic помилку; отримано ($($global:BRAVOOpsSelfTestTtlExpiredWarnings.Count) WARNING(-и)): '$ttlWarningText'"
 
     Remove-Variable -Name BRAVOOpsSelfTestTtlExpiredWarnings -Scope Global -Force -ErrorAction SilentlyContinue
 
@@ -1961,12 +2174,7 @@
     }
 
     # ---------------------------------------------------------------------
-    # Review PR #225: heartbeat під час недоступного enrollment. Шлях подій
-    # уже буферизувався (тест вище), а heartbeat під ТОЮ САМОЮ умовою просто
-    # зникав разом зі своїм eventId/occurredAt -- контракт durability
-    # виконувався лише наполовину. Та сама асиметрія була і в межах самої
-    # Send-BRAVOOperationsHeartbeat: на 'transient' від дренажу heartbeat у
-    # outbox ставився, а на відсутній ключ -- ні.
+    # Heartbeat без ключа (pending) у чергу не ставиться, на відміну від подій.
     # ---------------------------------------------------------------------
     $heartbeatPendingDir = Join-Path $opsSelfTestRoot 'PendingEnrollmentHeartbeatLoss'
     Set-BRAVOOpsSelfTestStateDirectory -Directory $heartbeatPendingDir
@@ -1982,22 +2190,9 @@
     }
 
     $heartbeatPendingItems = @(Get-ChildItem -LiteralPath (Join-Path $heartbeatPendingDir 'Outbox') -Filter '*.json' -File -ErrorAction SilentlyContinue)
-    Test-BRAVOCondition -Condition (-not $heartbeatPendingThrew -and $global:BRAVOOpsSelfTestHttpCalls.Count -eq 0 -and $heartbeatPendingItems.Count -eq 1) `
-        -Name 'Operations/HeartbeatDuringPendingEnrollmentIsBufferedToOutboxNotDropped' `
-        -Failure "heartbeat під час pending enrollment має буферизуватись у durable Outbox (як подія), без винятку і без мережевої спроби; threw=$heartbeatPendingThrew httpCalls=$($global:BRAVOOpsSelfTestHttpCalls.Count) items=$($heartbeatPendingItems.Count)"
-
-    if ($heartbeatPendingItems.Count -eq 1) {
-        $heartbeatPendingRaw = ([IO.File]::ReadAllText($heartbeatPendingItems[0].FullName, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json)
-        Test-BRAVOCondition -Condition (
-            [string]$heartbeatPendingRaw.Kind -eq 'heartbeat' -and
-            [string]$heartbeatPendingRaw.ApiPath -eq '/api/v1/heartbeat' -and
-            [string]$heartbeatPendingRaw.RequestBody.bravoVersion -eq '5.3.0-test' -and
-            [string]$heartbeatPendingRaw.RequestBody.eventId -eq [string]$heartbeatPendingRaw.EventId -and
-            [string]$heartbeatPendingRaw.RequestBody.occurredAt -eq [string]$heartbeatPendingRaw.OccurredAtUtc -and
-            [int]$heartbeatPendingRaw.AttemptCount -eq 0
-        ) -Name 'Operations/BufferedHeartbeatKeepsOriginalEnvelopeAndVersion' `
-          -Failure "буферизований heartbeat має нести ОРИГІНАЛЬНІ eventId/occurredAt цього heartbeat (E4/E7, а не час майбутнього дренажу), bravoVersion і AttemptCount=0; отримано $($heartbeatPendingRaw | ConvertTo-Json -Compress -Depth 6)"
-    }
+    Test-BRAVOCondition -Condition (-not $heartbeatPendingThrew -and $global:BRAVOOpsSelfTestHttpCalls.Count -eq 0 -and $heartbeatPendingItems.Count -eq 0) `
+        -Name 'Operations/HeartbeatDuringPendingEnrollmentIsNotQueued' `
+        -Failure "heartbeat під час pending enrollment не ставиться в Outbox і не кидає винятку; threw=$heartbeatPendingThrew httpCalls=$($global:BRAVOOpsSelfTestHttpCalls.Count) items=$($heartbeatPendingItems.Count)"
 
     # ---------------------------------------------------------------------
     # Review PR #225 (P1): Operations -- ДРУГОРЯДНИЙ канал звітності. Його
@@ -2244,6 +2439,220 @@
     Unregister-BRAVOEgressSecretSource
 
     # ---------------------------------------------------------------
+    # bravoVersion у конверті події; елемент черги без нього (записаний
+    # раніше) надсилається далі; адреса API у вигляді IP проходить перевірки,
+    # а перевірка сертифіката ніде не вимикається.
+    # ---------------------------------------------------------------
+    $versionDir = Join-Path $opsSelfTestRoot 'EventVersion'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $versionDir
+    $ipSettings = @{ Enabled = $true; ApiBaseUrl = 'https://192.0.2.10'; ProductType = 'LIMS'; RequestTimeoutSeconds = 5 }
+    $scriptVersionBefore = Get-Variable -Name ScriptVersion -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    try {
+        $global:ScriptVersion = '9.9.9-selftest'
+        # Без ключа: подія лягає в чергу; з неї прибираємо bravoVersion.
+        $global:BRAVOOpsSelfTestCredentialStore = @{}
+        $global:BRAVOOpsSelfTestHttpQueue.Clear()
+        Send-BRAVOOperationsEvent -OperationsReportingSettings $ipSettings -CredentialTargets $opsCredentialTargets `
+            -InstitutionCode 'INST1' -Category 'health' -Severity 'WARNING' -Message 'old queued item'
+        $versionQueued = @(Get-ChildItem -LiteralPath (Join-Path $versionDir 'Outbox') -Filter '*.json' -File)
+        $versionItem = [IO.File]::ReadAllText($versionQueued[0].FullName, (New-Object Text.UTF8Encoding($false))) | ConvertFrom-Json
+        $queuedVersion = [string]$versionItem.RequestBody.bravoVersion
+        $versionItem.RequestBody.PSObject.Properties.Remove('bravoVersion')
+        [IO.File]::WriteAllText($versionQueued[0].FullName, ($versionItem | ConvertTo-Json -Depth 8), (New-Object Text.UTF8Encoding($false)))
+
+        $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+        $global:BRAVOOpsSelfTestHttpCalls.Clear()
+        Enqueue-BRAVOOpsSelfTestHttpSuccess -ContentObject @{ status = 'accepted' }
+        Enqueue-BRAVOOpsSelfTestHttpSuccess -ContentObject @{ status = 'accepted' }
+        Send-BRAVOOperationsEvent -OperationsReportingSettings $ipSettings -CredentialTargets $opsCredentialTargets `
+            -InstitutionCode 'INST1' -Category 'health' -Severity 'SUCCESS' -Message 'new event'
+    } finally {
+        $global:ScriptVersion = $scriptVersionBefore
+    }
+    $versionBodies = @(foreach ($versionCall in $global:BRAVOOpsSelfTestHttpCalls.ToArray()) { ConvertFrom-Json -InputObject $versionCall.BodyText })
+    Test-BRAVOCondition -Condition (
+        $queuedVersion -eq '9.9.9-selftest' -and $versionBodies.Count -eq 2 -and
+        $versionBodies[0].payload.message -eq 'old queued item' -and
+        $versionBodies[0].PSObject.Properties.Name -notcontains 'bravoVersion' -and
+        $versionBodies[1].bravoVersion -eq '9.9.9-selftest' -and
+        @(Get-ChildItem -LiteralPath (Join-Path $versionDir 'Outbox') -Filter '*.json' -File).Count -eq 0
+    ) -Name 'Operations/EventEnvelopeCarriesVersionAndOldItemsStillDrain' `
+      -Failure "bravoVersion у кожній новій події; старий item без нього доставляється: $($versionBodies | ConvertTo-Json -Compress -Depth 5)"
+    $opsModuleSource = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Operations\BRAVO.Operations.psm1'), [Text.Encoding]::UTF8)
+    Test-BRAVOCondition -Condition (
+        @($global:BRAVOOpsSelfTestHttpCalls | Where-Object { $_.Uri -eq 'https://192.0.2.10/api/v1/events' }).Count -eq 2 -and
+        $opsModuleSource -notmatch 'ServerCertificateValidationCallback|CertificatePolicy|SkipCertificateCheck'
+    ) -Name 'Operations/IpApiBaseUrlAcceptedAndCertificateValidationKept' `
+      -Failure 'https://<IP> має прийматися, а перевірка сертифіката не повинна вимикатися'
+
+    # serverProfile: проєкція BootRestoreMode у heartbeat і події; без значення
+    # поле не надсилається.
+    $maintenanceSettingsBefore = Get-Variable -Name maintenanceSettings -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    $profileSeen = @(try {
+            foreach ($profileMode in @('HoldServices', 'None', $null, 'Weekend')) {
+                Set-BRAVOOpsSelfTestStateDirectory -Directory (Join-Path $opsSelfTestRoot ('Profile_' + [string]$profileMode))
+                $global:maintenanceSettings = if ($null -eq $profileMode) { @{} } else { @{ Restore = @{ BootRestoreMode = $profileMode } } }
+                $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+                $global:BRAVOOpsSelfTestHttpQueue.Clear()
+                $global:BRAVOOpsSelfTestHttpCalls.Clear()
+                Enqueue-BRAVOOpsSelfTestHttpSuccess -ContentObject @{ status = 'accepted' }
+                Enqueue-BRAVOOpsSelfTestHttpSuccess -ContentObject @{ status = 'accepted' }
+                Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+                Send-BRAVOOperationsEvent -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets `
+                    -InstitutionCode 'INST1' -Category 'health' -Severity 'SUCCESS' -Message 'profile'
+                $profileValues = foreach ($profileCall in $global:BRAVOOpsSelfTestHttpCalls.ToArray()) {
+                    $body = ConvertFrom-Json -InputObject $profileCall.BodyText
+                    if ($body.PSObject.Properties.Name -contains 'serverProfile') { [string]$body.serverProfile } else { '-' }
+                }
+                ($profileValues -join '+')
+            }
+        } finally {
+            $global:maintenanceSettings = $maintenanceSettingsBefore
+        }) -join ','
+    Test-BRAVOCondition -Condition ($profileSeen -eq 'working-hours+working-hours,always-on+always-on,-+-,-+-') `
+        -Name 'Operations/ServerProfileFollowsBootRestoreMode' `
+        -Failure "serverProfile: HoldServices/None/відсутнє/невідоме; отримано $profileSeen"
+
+    # Heartbeat ніколи не лишається в черзі: pending, мережевий збій, 401, 400.
+    $noQueueDir = Join-Path $opsSelfTestRoot 'HeartbeatNeverQueued'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $noQueueDir
+    $global:BRAVOOpsSelfTestHttpQueue.Clear()
+    $global:BRAVOOpsSelfTestCredentialStore = @{}
+    Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+    foreach ($noQueueStatus in @(0, 401, 400)) {
+        $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+        if ($noQueueStatus -eq 0) { Enqueue-BRAVOOpsSelfTestHttpNetworkError } else { Enqueue-BRAVOOpsSelfTestHttpError -StatusCode $noQueueStatus }
+        Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+    }
+    $noQueueFiles = @(Get-ChildItem -LiteralPath $noQueueDir -Filter '*.json' -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.DirectoryName -like '*Outbox*' })
+    Test-BRAVOCondition -Condition ($noQueueFiles.Count -eq 0) -Name 'Operations/HeartbeatIsNeverQueued' `
+        -Failure "heartbeat не повинен потрапляти в outbox/dead-letter; файлів: $($noQueueFiles.Count)"
+
+    # Редирект — помилка без запиту за іншою адресою; подія лишається в черзі.
+    $redirectDir = Join-Path $opsSelfTestRoot 'Redirect'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $redirectDir
+    $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+    $global:BRAVOOpsSelfTestHttpQueue.Clear()
+    $global:BRAVOOpsSelfTestHttpCalls.Clear()
+    $global:BRAVOOpsSelfTestHttpQueue.Enqueue([pscustomobject]@{ Type = 'Redirect' })
+    Send-BRAVOOperationsEvent -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets `
+        -InstitutionCode 'INST1' -Category 'health' -Severity 'WARNING' -Message 'redirect'
+    $redirectCalls = $global:BRAVOOpsSelfTestHttpCalls.ToArray()
+    Test-BRAVOCondition -Condition (
+        $redirectCalls.Count -eq 1 -and $redirectCalls[0].MaximumRedirection -eq 0 -and
+        @(Get-ChildItem -LiteralPath (Join-Path $redirectDir 'Outbox') -Filter '*.json' -File).Count -eq 1
+    ) -Name 'Operations/RedirectIsNotFollowed' `
+      -Failure "редирект: рівно один запит з -MaximumRedirection 0, подія в черзі; запитів: $($redirectCalls.Count)"
+
+    # Ключ, записаний іншим процесом, поки чекали на лок: жодного запиту. Поки
+    # лок тримає інший потік, GET не виконується взагалі.
+    $keyLockDir = Join-Path $opsSelfTestRoot 'ApiKeyLock'
+    Set-BRAVOOpsSelfTestStateDirectory -Directory $keyLockDir
+    $global:BRAVOOpsSelfTestHttpQueue.Clear()
+    $global:BRAVOOpsSelfTestHttpCalls.Clear()
+    $global:BRAVOOpsSelfTestKeyReads = 0
+    $rereadKey = & (Get-Module -Name 'BRAVO.Operations') {
+        param($settings, $targets)
+        $original = ${function:Get-BRAVOCredentialSecret}
+        Set-Item -Path function:script:Get-BRAVOCredentialSecret -Value {
+            param([string]$Target)
+            $global:BRAVOOpsSelfTestKeyReads++
+            if ($global:BRAVOOpsSelfTestKeyReads -gt 1) { return 'key-from-other-process' }
+            return $null
+        }
+        try { Invoke-BRAVOOperationsEnrollment -OperationsReportingSettings $settings -CredentialTargets $targets -InstitutionCode 'INST1' }
+        finally { Set-Item -Path function:script:Get-BRAVOCredentialSecret -Value $original }
+    } $opsSettings $opsCredentialTargets
+
+    $lockPath = Join-Path $keyLockDir 'BRAVO_OPERATIONS_API_KEY'
+    $holderReady = New-Object Threading.ManualResetEvent($false)
+    $holderRelease = New-Object Threading.ManualResetEvent($false)
+    $holder = [PowerShell]::Create()
+    [void]$holder.AddScript({
+            param($EnterText, $Path, $Ready, $Release)
+            $mutex = & ([scriptblock]::Create($EnterText)) -Path $Path
+            [void]$Ready.Set()
+            [void]$Release.WaitOne(60000)
+            $mutex.ReleaseMutex(); $mutex.Dispose()
+        }).AddArgument((& (Get-Module -Name 'BRAVO.Operations') { ${function:Enter-BRAVOOperationsEnrollmentClaimLock}.ToString() })).AddArgument($lockPath).AddArgument($holderReady).AddArgument($holderRelease)
+    $holderHandle = $holder.BeginInvoke()
+    try {
+        [void]$holderReady.WaitOne(30000)
+        $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestBootstrap' = 'fleet-bootstrap-secret' }
+        $lockedKey = Invoke-BRAVOOperationsEnrollment -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1' `
+            -OperationsReportingSettings @{ Enabled = $true; ApiBaseUrl = 'https://ops.example.invalid'; ProductType = 'LIMS'; RequestTimeoutSeconds = 1 }
+    } finally {
+        [void]$holderRelease.Set()
+        [void]$holder.EndInvoke($holderHandle)
+        $holder.Dispose()
+    }
+    Test-BRAVOCondition -Condition (
+        $rereadKey -eq 'key-from-other-process' -and $null -eq $lockedKey -and $global:BRAVOOpsSelfTestHttpCalls.Count -eq 0
+    ) -Name 'Operations/ApiKeyFetchIsSerialized' `
+      -Failure "під локом сховище перечитується, а без локу GET не виконується: reread=$rereadKey locked=$lockedKey запитів=$($global:BRAVOOpsSelfTestHttpCalls.Count)"
+    Remove-Variable -Name BRAVOOpsSelfTestKeyReads -Scope Global -Force -ErrorAction SilentlyContinue
+
+    # Прогін heartbeat без надсилання лишає рядок у журналі щоразу.
+    Set-BRAVOOpsSelfTestStateDirectory -Directory (Join-Path $opsSelfTestRoot 'HeartbeatExplainsSkip')
+    $global:BRAVOOpsSelfTestHttpQueue.Clear()
+    $global:BRAVOOpsSelfTestCredentialStore = @{}
+    $skipLog = Start-BRAVOOpsSelfTestLogCapture
+    foreach ($skipRun in 1, 2) {
+        Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+    }
+    $skipNoKey = @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $skipLog -Level 'INFO' | Where-Object { $_ -like '*Heartbeat не надіслано: API-ключа*' }).Count
+    $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+    Send-BRAVOOperationsEvent -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets `
+        -InstitutionCode 'INST1' -Category 'health' -Severity 'WARNING' -Message 'queued'
+    $skipDrain = 0
+    foreach ($skipStatus in @(0, 401)) {
+        $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+        $global:BRAVOOpsSelfTestHttpQueue.Clear()
+        if ($skipStatus -eq 0) { Enqueue-BRAVOOpsSelfTestHttpNetworkError } else { Enqueue-BRAVOOpsSelfTestHttpError -StatusCode $skipStatus }
+        Get-ChildItem -LiteralPath (Join-Path $opsSelfTestRoot 'HeartbeatExplainsSkip\Outbox') -Filter '*.json' -File | ForEach-Object {
+            $skipItem = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($_.FullName))
+            $skipItem.NextRetryAtUtc = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o')
+            [IO.File]::WriteAllText($_.FullName, (ConvertTo-Json -InputObject $skipItem -Depth 8), (New-Object Text.UTF8Encoding($false)))
+        }
+        $skipLog = Start-BRAVOOpsSelfTestLogCapture
+        Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+        $skipDrain += @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $skipLog -Level 'INFO' | Where-Object { $_ -like '*Heartbeat не надіслано: відправлення черги*' }).Count
+    }
+    Test-BRAVOCondition -Condition ($skipNoKey -eq 2 -and $skipDrain -eq 2) -Name 'Operations/HeartbeatSkipIsAlwaysLogged' `
+        -Failure "рядок на кожен прогін без надсилання: без ключа $skipNoKey з 2, transient/unauthorized дренаж $skipDrain з 2"
+
+    # Дія heartbeat-завдання для діагностики й оновлювача не "Unknown". Окремий
+    # runspace: перевірку ACL шляху тут підмінено, щоб читався param() скрипта.
+    $taskScan = [PowerShell]::Create()
+    try {
+        [void]$taskScan.AddScript({
+                param($Root)
+                $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + (Join-Path $Root 'BRAVO_OPERATIONS_HEARTBEAT.ps1') + '" -NoPause'
+                $task = [pscustomobject]@{ Path = '\BRAVO\BRAVO_OPERATIONS_HEARTBEAT'; Xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>' +
+                        [Security.SecurityElement]::Escape($exe) + '</Command><Arguments>' + [Security.SecurityElement]::Escape($arguments) + '</Arguments></Exec></Actions></Task>' }
+                $folder = [pscustomobject]@{ Path = '\BRAVO'; Tasks = @($task) }
+                Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value { param($flags) , @($this.Tasks) }
+                Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @() }
+
+                . (Join-Path $Root 'deploy\BRAVO.Deploy.ReleaseGate.ps1')
+                $deploy = Get-BRAVODeployTaskConfigPathReport -StagedRoot $Root -RuntimeRoot $Root -TaskPath '\BRAVO\' -RootFolder $folder
+                'deploy=' + (@($deploy.Items | ForEach-Object { $_.Kind }) -join '+') + ';problems=' + @($deploy.Problems).Count
+
+                $module = Import-Module -Name (Join-Path $Root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1') -PassThru
+                & $module { Set-Item -Path function:script:Test-BRAVOTaskLocalPathSafe -Value { param($Path, $TrustedRoot) [pscustomobject]@{ Safe = $true; Reason = $null } } }
+                $report = Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $folder -LegacyConfigurationValidator { } -TrustedRuntimeRoot $Root
+                'diagnose=' + (@($report.Findings | ForEach-Object { $_.Status }) -join '+')
+            }).AddArgument($root)
+        $taskScanResult = @($taskScan.Invoke()) -join ';'
+    } finally {
+        $taskScan.Dispose()
+    }
+    Test-BRAVOCondition -Condition ($taskScanResult -eq 'deploy=None;problems=0;diagnose=NoConfigPath') `
+        -Name 'Operations/HeartbeatTaskConfigPathIsClassified' -Failure "heartbeat-завдання: $taskScanResult"
+
+    # ---------------------------------------------------------------
     # Прибирання: зняти всі self-test overrides з function:-drive (той
     # самий клас cleanup, що Clear-BRAVOSelfTestOwnedRuntimeModules робить
     # централізовано для New-BRAVOSelfTestRuntimeModule-виходів; тут -- ручні
@@ -2255,6 +2664,7 @@
     Remove-Item -Path function:Set-BRAVOCredential -Force -ErrorAction SilentlyContinue
     Remove-Item -Path function:Remove-BRAVOCredential -Force -ErrorAction SilentlyContinue
     Remove-Item -Path function:Set-BRAVOOpsSelfTestStateDirectory -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path function:Set-BRAVOOpsSelfTestModuleMock -Force -ErrorAction SilentlyContinue
     Remove-Item -Path function:Start-BRAVOOpsSelfTestLogCapture -Force -ErrorAction SilentlyContinue
     Remove-Item -Path function:Get-BRAVOOpsSelfTestCapturedMessage -Force -ErrorAction SilentlyContinue
     Remove-Item -Path function:New-BRAVOOpsSelfTestFakeHttpError -Force -ErrorAction SilentlyContinue

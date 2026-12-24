@@ -3090,6 +3090,69 @@ Get-ScheduledTask -TaskPath "\BRAVO\*" | Disable-ScheduledTask
 
 ---
 
+## BSYSTEM Operations: звітність і heartbeat на дашборд
+
+Типово вимкнено: `operationsReportingSettings.Enabled = $false`. Увімкнений
+сервер надсилає події Archive, Health і Maintenance та регулярний heartbeat.
+Недоступність дашборду не змінює результат операцій і не дає сповіщень у
+Slack/Discord: невідправлені події чекають в `%ProgramData%\BRAVO\State\Outbox`;
+heartbeat у чергу не ставиться (запізнілий нічого не означає). Редиректи API
+не виконуються.
+
+**Увімкнути** (по одному серверу):
+
+1. У `BRAVO.local.config`:
+
+   ```powershell
+   'operationsReportingSettings.Enabled' = $true
+   'operationsReportingSettings.ApiBaseUrl' = 'https://<адреса API без /api>'
+   'operationsReportingSettings.ProductType' = 'LIMS'   # або 'VETOFFICE'
+   # 'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes' = 30   # 5..60
+   ```
+
+2. Збережіть bootstrap-секрет, виданий адміністратором Operations (запис
+   `BRAVO_OPERATIONS_BOOTSTRAP_SECRET`):
+
+   ```powershell
+   .\BRAVO_CREDENTIALS_SETUP.ps1 -Action Set -Component Operations -StoreFor ScheduledTaskAccount
+   ```
+
+   Саме `ScheduledTaskAccount`: ручний запуск від адміністратора з власним
+   секретом забрав би новий ключ і скасував ключ завдань SYSTEM.
+
+   Запис `BRAVO_OPERATIONS_API_KEY` вручну не створюють: його зберігає
+   runtime після підтвердження сервера.
+
+3. `.\BRAVO_TASKS_INSTALL.ps1` — створить `\BRAVO\BRAVO_OPERATIONS_HEARTBEAT`
+   (SYSTEM, ліміт 15 хв, без накладання запусків).
+4. Запустіть завдання (`schtasks /Run /TN "\BRAVO\BRAVO_OPERATIONS_HEARTBEAT"`)
+   і підтвердьте сервер («Pending») в Operations. Ключ сервер забере сам із
+   черговим heartbeat (вікно після підтвердження — 24 години) і збереже в
+   Credential Manager SYSTEM, де його читають інші завдання.
+
+Кожна подія й heartbeat несуть версію комплекту та профіль сервера
+(`working-hours` при `Restore.BootRestoreMode = 'HoldServices'`, `always-on`
+при `'None'`): сервер робочого часу, вимкнений на ніч, — не аварія.
+
+Адреса API може бути IP (`https://<IP>`): сертифікат має бути виданий на цю
+IP (SAN), а кореневий сертифікат внутрішнього CA — лежати в
+`LocalMachine\Root`. Перевірку сертифіката BRAVO не вимикає.
+
+**Перевірити:**
+
+- `.\BRAVO_TASKS_DIAGNOSE.ps1 -InspectOnly` — визначення завдання;
+- `LOGS\HELPERS\BRAVO_OPERATIONS_HEARTBEAT_<дата>.log` — рядок
+  «Heartbeat відправлено в Operations» або причина, чому ні;
+- в Operations сервер онлайн.
+
+Ручний запуск `BRAVO_OPERATIONS_HEARTBEAT.ps1` від адміністратора читає
+Credential Manager цього користувача, а не SYSTEM; перевіряйте через завдання.
+
+**Вимкнути:** `'operationsReportingSettings.Enabled' = $false`, потім
+`.\BRAVO_TASKS_INSTALL.ps1` — завдання буде вимкнене.
+
+---
+
 ## Machine-readable статус останніх прогонів (`STATUS\`, 5.3.0)
 
 Кожна з чотирьох основних операцій після обчислення коду завершення
