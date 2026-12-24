@@ -4319,6 +4319,68 @@ if (Enter-BRAVOSelfTestSection -Name 'Configurator/Merge' -DependsOn 'Configurat
         "backupMonitoring.SFTP.BAZA.MutationPolicy мусить лишитись задокументованим (schema-повнота — тепер має Configurator-дескриптор), але з явним NON-OVERRIDABLE-маркером поруч"
 }
 
+# ===== StringArray: 0/1/N елементів зберігають тип наскрізно
+# Model -> Merge -> серіалізація -> canonical loader. =====
+$arrayCatalog = @(Get-BRAVOConfiguratorSchemaCatalog)
+$arrayPaths = @($arrayCatalog | Where-Object { $_.Type -eq 'StringArray' -and -not [bool]$_.ReadOnly } | ForEach-Object { [string]$_.Path })
+$arrayDefaultConfig = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $configuratorFixtureRuntimeRoot -CandidateOverrides @{}
+foreach ($arrayCardinality in @(0, 1, 2)) {
+    $arrayOverrides = @{}
+    foreach ($arrayPath in $arrayPaths) {
+        $arrayItems = @('F:\', 'G:\')
+        if ($arrayPath -like '*Exclusions*') { $arrayItems = @('*.tmp', '*.bak') }
+        $arrayOverrides[$arrayPath] = [object[]]@($arrayItems | Select-Object -First $arrayCardinality)
+    }
+    $arrayProblems = New-Object System.Collections.Generic.List[string]
+    try {
+        $arrayModel = Get-BRAVOConfiguratorModel -SchemaCatalog $arrayCatalog -DefaultConfig $arrayDefaultConfig -LocalOverrides $arrayOverrides
+        $arrayMerged = Merge-BRAVOConfiguratorCandidateOverrides -ExistingOverrides @{} -Model $arrayModel -SchemaCatalog $arrayCatalog
+        $arrayText = ConvertTo-BRAVOConfiguratorLocalConfigText -MergedOverrides $arrayMerged
+        foreach ($arrayPath in $arrayPaths) {
+            $arraySetting = @($arrayModel | Where-Object { $_.Path -eq $arrayPath })[0]
+            if ($arraySetting.OverrideValue -isnot [array] -or $arraySetting.OverrideValue.Count -ne $arrayCardinality) { $arrayProblems.Add("$arrayPath : Override") }
+            if ($arraySetting.DefaultValue -isnot [array]) { $arrayProblems.Add("$arrayPath : Default") }
+            if (-not $arrayText.Contains("'$arrayPath' = @(")) { $arrayProblems.Add("$arrayPath : серіалізація") }
+        }
+        $arrayEffective = Update-BRAVOConfiguratorEffective -Model $arrayModel -RuntimeRoot $configuratorFixtureRuntimeRoot
+        foreach ($arrayPath in $arrayPaths) {
+            $arraySetting = @($arrayEffective | Where-Object { $_.Path -eq $arrayPath })[0]
+            if ($arraySetting.EffectiveValue -isnot [array] -or $arraySetting.EffectiveValue.Count -ne $arrayCardinality) { $arrayProblems.Add("$arrayPath : Effective") }
+        }
+    } catch {
+        $arrayProblems.Add($_.Exception.Message)
+    }
+    Test-BRAVOCondition ($arrayPaths.Count -gt 3 -and $arrayProblems.Count -eq 0) `
+        "Configurator/StringArrayKeepsArrayType_${arrayCardinality}Elements" `
+        "StringArray-поля мусять лишатися масивом наскрізь: $($arrayProblems -join ' | ')"
+}
+$arrayEmptySetProblem = ''
+try {
+    $arrayModel = Get-BRAVOConfiguratorModel -SchemaCatalog $arrayCatalog -DefaultConfig $arrayDefaultConfig -LocalOverrides @{}
+    $arrayModel = Set-BRAVOConfiguratorOverride -Model $arrayModel -Path 'maintenanceSettings.Limits.ExcludedDrives' -Value @()
+    $arraySetting = @($arrayModel | Where-Object { $_.Path -eq 'maintenanceSettings.Limits.ExcludedDrives' })[0]
+    if ($arraySetting.OverrideValue -isnot [array] -or $arraySetting.OverrideValue.Count -ne 0) { $arrayEmptySetProblem = 'тип не збережено' }
+} catch { $arrayEmptySetProblem = $_.Exception.Message }
+Test-BRAVOCondition ($arrayEmptySetProblem -eq '') 'Configurator/SetOverrideAcceptsEmptyArray' $arrayEmptySetProblem
+
+# ===== Дефолти, коли корені даних задано лише в BRAVO.local.config (комплект
+# без служби BRAVO): обчислення вдається, а Default лишається канонічним. =====
+$defaultRootsFixture = Join-Path $configuratorFixtureRuntimeRoot 'SITE_LIMS'
+[void][IO.Directory]::CreateDirectory($defaultRootsFixture)
+$defaultRootsModule = Import-Module (Join-Path $root 'modules\BRAVO.Configurator\BRAVO.Configurator.Persistence.psm1') -Force -PassThru
+foreach ($defaultRootsKey in @('LIMSRoot', 'BackupRoot')) {
+    $defaultRootsProblem = ''
+    try {
+        $defaultRootsConfig = & $defaultRootsModule {
+            param($RuntimeRoot, $LocalOverrides)
+            Get-BRAVOConfiguratorDefaultConfig -RuntimeRoot $RuntimeRoot -LocalOverrides $LocalOverrides
+        } $root @{ "pathSettings.$defaultRootsKey" = $defaultRootsFixture }
+        if ([string]$defaultRootsConfig.pathSettings.$defaultRootsKey -ne '') { $defaultRootsProblem = "Default показує значення сайту: $($defaultRootsConfig.pathSettings.$defaultRootsKey)" }
+        elseif ([string]::IsNullOrWhiteSpace([string]$defaultRootsConfig.backupRootPath)) { $defaultRootsProblem = 'BackupRoot не визначено' }
+    } catch { $defaultRootsProblem = $_.Exception.Message }
+    Test-BRAVOCondition ($defaultRootsProblem -eq '') "Configurator/DefaultsUseLocal$defaultRootsKey" $defaultRootsProblem
+}
+
 # ===== Прибирання fixture RuntimeRoot (герметичність, див. коментар на
 # початку файлу). Remove-Item на директорію-junction видаляє лише сам
 # reparse point, не рекурсує в реальний modules\ репозиторію. =====
