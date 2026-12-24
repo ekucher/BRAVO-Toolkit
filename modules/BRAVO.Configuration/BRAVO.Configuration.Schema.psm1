@@ -918,6 +918,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'schedulerSettings.Maintenance.TaskName' = @{ Class = 'DENY_EXECUTION_CONTROL' }
     'schedulerSettings.MultipleInstances' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:Parallel,Queue,IgnoreNew,StopExisting' }
     'schedulerSettings.OperationLockWaitMinutes' = @{ Class = 'ALLOW_SITE' }
+    'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Recovery.Description' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Recovery.ExecutionTimeLimitHours' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Recovery.TaskName' = @{ Class = 'DENY_EXECUTION_CONTROL' }

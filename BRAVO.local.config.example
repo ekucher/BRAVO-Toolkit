@@ -486,9 +486,9 @@
     # BRAVO.Operations.psm1 для деталей).
     # 'operationsReportingSettings.ApiBaseUrl' = 'https://operations.bsystem.example'
     # 'operationsReportingSettings.RequestTimeoutSeconds' = 30
-    # HeartbeatIntervalMinutes видалено з контракту (PR #225, thread 7) —
-    # ключ ніколи не читався жодним рантайм-споживачем; див. коментар у
-    # канонічному BRAVO.config.
+    # Інтервал heartbeat (хв, 5..60). Завдання BRAVO_OPERATIONS_HEARTBEAT
+    # створює BRAVO_TASKS_INSTALL.ps1 лише при Enabled = $true.
+    # 'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes' = 30
     # На сервері лише один продукт — LIMS або VETOFFICE. Дефолт LIMS;
     # розкоментуйте на серверах VetOffice:
     # 'operationsReportingSettings.ProductType' = 'VETOFFICE'

@@ -33,6 +33,15 @@
 $loggingManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.Logging\BRAVO.Logging.psd1'
 Import-Module -Name $loggingManifest -ErrorAction Stop
 
+# Та сама причина для ключів і TLS: Get-/Set-/Remove-BRAVOCredential* і
+# Enable-BRAVOTls12 під вкладеним імпортом не видно, навіть якщо викликач уже
+# імпортував ці модулі у свою область — подія з Archive/Health/Maintenance не
+# знаходила ключ і лишалась в outbox. Обидва модулі власних імпортів не мають
+# (циклу немає).
+$modulesRoot = Split-Path $PSScriptRoot -Parent
+Import-Module -Name (Join-Path $modulesRoot 'BRAVO.Compatibility\BRAVO.Compatibility.psd1') -ErrorAction Stop
+Import-Module -Name (Join-Path $modulesRoot 'BRAVO.Credentials\BRAVO.Credentials.psd1') -ErrorAction Stop
+
 # ---------------------------------------------------------------------
 # STATE: каталоги/шляхи
 # ---------------------------------------------------------------------
@@ -727,6 +736,9 @@ function Invoke-BRAVOOperationsApiRequest {
         Headers = $Headers
         TimeoutSec = [math]::Max(1, $TimeoutSeconds)
         UseBasicParsing = $true
+        # Заголовки несуть секрети, а PS 5.1 переносить власні заголовки за
+        # редиректом на іншу адресу — редиректи не виконуються.
+        MaximumRedirection = 0
         ErrorAction = 'Stop'
     }
     if ($null -ne $Body) {
@@ -735,6 +747,10 @@ function Invoke-BRAVOOperationsApiRequest {
     }
 
     $response = Invoke-WebRequest @requestParameters
+    # 302 у PS 5.1 кидає виняток сам, а 307 повертається як звичайна відповідь.
+    if ($response.PSObject.Properties.Name -contains 'StatusCode' -and [int]$response.StatusCode -ge 300) {
+        throw "Operations API відповів редиректом (HTTP $([int]$response.StatusCode)); запит за іншою адресою не повторюється — перевірте operationsReportingSettings.ApiBaseUrl"
+    }
     if ([string]::IsNullOrWhiteSpace([string]$response.Content)) {
         return $null
     }
@@ -788,6 +804,53 @@ function Write-BRAVOOperationsEnrollment503Diagnostic {
 }
 
 function Invoke-BRAVOOperationsEnrollment {
+    # Кожен GET /enroll/{serverId} підтвердженого сервера видає НОВИЙ ключ і
+    # скасовує попередній, тож два процеси (heartbeat і Archive) не повинні
+    # забирати його одночасно. Лок охоплює enrollment разом із записом ключа;
+    # внутрішня функція під локом перечитує сховище й бачить ключ, записаний
+    # іншим процесом. Never-throw: без локу — $null, подія йде в outbox.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$OperationsReportingSettings,
+        [Parameter(Mandatory = $true)][hashtable]$CredentialTargets,
+        [Parameter(Mandatory = $true)][string]$InstitutionCode
+    )
+
+    # Порожній ApiBaseUrl і вже збережений ключ локу не потребують.
+    if ([string]::IsNullOrWhiteSpace([string]$OperationsReportingSettings.ApiBaseUrl)) {
+        return (Invoke-BRAVOOperationsEnrollmentUnlocked @PSBoundParameters)
+    }
+    try {
+        $storedApiKey = Get-BRAVOCredentialSecret -Target ([string]$CredentialTargets.OperationsApiKey)
+        if (-not [string]::IsNullOrWhiteSpace($storedApiKey)) {
+            return $storedApiKey
+        }
+    } catch {
+        # Сховище недоступне — той самий шлях, що "ключа ще немає".
+    }
+
+    $keyLock = $null
+    try {
+        # POST і GET під локом, кожен до RequestTimeoutSeconds.
+        $keyLock = Enter-BRAVOOperationsEnrollmentClaimLock `
+            -Path (Join-Path (Get-BRAVOOperationsStateDirectory) 'BRAVO_OPERATIONS_API_KEY') `
+            -TimeoutSeconds (2 * [math]::Max(1, [int]$OperationsReportingSettings.RequestTimeoutSeconds) + 5)
+    } catch {
+        $keyLock = $null
+    }
+    if ($null -eq $keyLock) {
+        Write-BRAVOOperationsLog -Level 'WARNING' `
+            -Message 'Інший процес BRAVO зараз отримує API-ключ Operations (лок не отримано) — enrollment цього прогону пропущено, щоб не скасувати його ключ'
+        return $null
+    }
+    try {
+        return (Invoke-BRAVOOperationsEnrollmentUnlocked @PSBoundParameters)
+    } finally {
+        Exit-BRAVOOperationsEnrollmentClaimLock -Mutex $keyLock
+    }
+}
+
+function Invoke-BRAVOOperationsEnrollmentUnlocked {
     # Ідемпотентна перевірка/спроба self-enrollment. Безпечна викликати
     # перед КОЖНОЮ подією/heartbeat: якщо API-ключ уже отримано —
     # миттєвий no-op (лише читання Credential Manager, без мережі).
@@ -828,7 +891,7 @@ function Invoke-BRAVOOperationsEnrollment {
     #   - GET без валідного claim -> 404 (навмисно невідрізнюваний від
     #     "не існує"/revoked/wrong-claim) -> трактується як "ще не
     #     готово", локальний pending-стан зберігається, лог throttled.
-    #   - approved-відповідь БЕЗ apiKey означає TTL (5 хв) вичерпано —
+    #   - approved-відповідь БЕЗ apiKey означає: вікно видачі ключа (24 год) вичерпано —
     #     потрібне ручне admin reissue, агент сам це не вирішує.
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute(
         'PSAvoidUsingConvertToSecureStringWithPlainText', '',
@@ -1102,33 +1165,18 @@ function Invoke-BRAVOOperationsEnrollment {
 
     $apiKeyFromPoll = Get-BRAVOOperationsJsonPropertyString -Object $pollResult -Name 'apiKey'
     if ([string]::IsNullOrWhiteSpace($apiKeyFromPoll)) {
-        # D3: approved, але apiKey відсутній — 5-хвилинне вікно доступності
-        # ключа після approve/reissue вичерпано. Це НЕ transient мережевий
+        # D3: approved, але apiKey відсутній — вікно видачі ключа після
+        # approve/reissue (на боці дашборду — 24 години) вичерпано. Це НЕ transient мережевий
         # збій: повторний тісний retry нічого не змінить, потрібне ручне
         # admin reissue. Логуємо throttled (нормальний poll-cadence, не
         # тісний цикл).
         #
         # Review finding (reveal window vs poll cadence, thread 6): цей GET
-        # /enroll-поллінг виконується лише ПОБІЧНО, як частина кожного
-        # Send-BRAVOOperationsEvent/Heartbeat (Archive/Health/Maintenance-
-        # прогону чи ручного BRAVO_OPERATIONS_HEARTBEAT.ps1) — жодного
-        # виділеного heartbeat-розкладу наразі не реєструє
-        # BRAVO_TASKS_INSTALL.ps1 (свідоме рішення цієї хвилі, PR #225
-        # thread 7: сира конфігурація HeartbeatIntervalMinutes видалена як
-        # orphaned, а не вдягнута в необкатаний Scheduled Task). Дефолтний
-        # Health-інтервал (schedulerSettings.Health.RepeatEveryMinutes,
-        # типово 240 хв) НАБАГАТО перевищує 5-хвилинне вікно видачі ключа
-        # — типовий сервер практично ЗАВЖДИ пропустить вікно між approve/
-        # reissue й наступним природним поллінгом. 5-хвилинне вікно —
-        # рішення бекенду bsystem-operations (інший репозиторій, не в
-        # межах цієї зміни); наразі єдина надійна дія оператора: одразу
-        # ПІСЛЯ approve/reissue в Operations UI вручну запустити
-        # BRAVO_OPERATIONS_HEARTBEAT.ps1 на цьому сервері (чи дочекатись
-        # найближчого Archive/Health/Maintenance-прогону, якщо він
-        # природно потрапляє в 5-хвилинне вікно).
+        # /enroll виконується лише як частина Send-BRAVOOperationsEvent/
+        # Heartbeat; heartbeat (типово 30 хв) забирає ключ у межах вікна сам.
         if (Test-BRAVOOperationsLogThrottleElapsed -LastLoggedAtUtc $enrollmentState.LastTtlExpiredLoggedAtUtc) {
             Write-BRAVOOperationsLog -Level 'WARNING' `
-                -Message 'Сервер approved в Operations, але API-ключ більше недоступний (5-хвилинне вікно видачі вичерпано) — потрібне ручне admin reissue в Operations UI; ОДРАЗУ ПІСЛЯ reissue вручну запустіть BRAVO_OPERATIONS_HEARTBEAT.ps1 на цьому сервері (наступний природний Archive/Health/Maintenance-прогін може не встигнути в 5-хвилинне вікно — типовий Health-інтервал 240 хв). Агент сам НЕ намагатиметься "самовиправитись" тісним retry.'
+                -Message 'Сервер approved в Operations, але API-ключ більше недоступний (вікно видачі вичерпано) — потрібне ручне admin reissue в Operations UI; після reissue ключ забере черговий heartbeat (завдання BRAVO_OPERATIONS_HEARTBEAT можна запустити вручну). Агент сам НЕ намагатиметься "самовиправитись" тісним retry.'
             $enrollmentState.LastTtlExpiredLoggedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
             Set-BRAVOOperationsEnrollmentState -State $enrollmentState
         }
@@ -1151,7 +1199,7 @@ function Invoke-BRAVOOperationsEnrollment {
         Set-BRAVOCredential -Target $apiKeyTarget -Secret $secureApiKey
     } catch {
         Write-BRAVOOperationsLog -Level 'ERROR' `
-            -Message "Сервер підтверджено (approved) в Operations і API-ключ отримано, але зберегти його в Credential Manager ($apiKeyTarget) не вдалося: $($_.Exception.Message). Подію цього прогону поставлено в durable outbox. УВАГА: якщо запис не вдасться і в межах 5-хвилинного вікна видачі, знадобиться ручний admin reissue в Operations UI — перевірте права акаунта, під яким виконується BRAVO, на Credential Manager."
+            -Message "Сервер підтверджено (approved) в Operations і API-ключ отримано, але зберегти його в Credential Manager ($apiKeyTarget) не вдалося: $($_.Exception.Message). Подію цього прогону поставлено в durable outbox. УВАГА: якщо запис не вдасться до кінця вікна видачі, знадобиться ручний admin reissue в Operations UI — перевірте права акаунта, під яким виконується BRAVO, на Credential Manager."
         return $null
     } finally {
         $secureApiKey = $null
@@ -1215,6 +1263,30 @@ function Invoke-BRAVOOperationsEnrollment {
 #      явного файлового locking.
 # Ціна: багато дрібних файлів при довгій відмові API — прийнятно для
 # обсягу подій цього агента (одиниці/десятки за прогін, не тисячі).
+
+function Add-BRAVOOperationsServerContext {
+    # Необов'язкові поля про сервер, спільні для подій і heartbeat; відсутнє
+    # значення не надсилається. serverProfile — проєкція канонічного
+    # maintenanceSettings.Restore.BootRestoreMode: сервер робочого часу
+    # вимикають на ніч, і дашборд не має вважати це аварією.
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Body,
+        [AllowNull()][AllowEmptyString()][string]$BravoVersion
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($BravoVersion)) {
+        $Body.bravoVersion = $BravoVersion
+    }
+    $maintenance = Get-Variable -Name maintenanceSettings -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($maintenance -isnot [System.Collections.IDictionary] -or -not $maintenance.Contains('Restore') -or
+        $maintenance.Restore -isnot [System.Collections.IDictionary] -or -not $maintenance.Restore.Contains('BootRestoreMode')) {
+        return
+    }
+    switch ([string]$maintenance.Restore.BootRestoreMode) {
+        'HoldServices' { $Body.serverProfile = 'working-hours' }
+        'None' { $Body.serverProfile = 'always-on' }
+    }
+}
 
 function New-BRAVOOperationsEventEnvelope {
     # E4/E7: eventId/occurredAt/schemaVersion генеруються ТУТ, у момент
@@ -1838,6 +1910,15 @@ function Send-BRAVOOperationsEnvelope {
         return $true
     } catch {
         $statusCode = Get-BRAVOOperationsHttpStatusCode -ErrorRecord $_
+        if ($Kind -eq 'heartbeat') {
+            # Ні outbox, ні dead-letter (див. Send-BRAVOOperationsHeartbeat).
+            if ($statusCode -eq 401) {
+                Clear-BRAVOOperationsInvalidCredential -CredentialTargets $CredentialTargets
+            }
+            Write-BRAVOOperationsLog -Level 'WARNING' `
+                -Message "Heartbeat не доставлено: $($_.Exception.Message)"
+            return $false
+        }
         if ($statusCode -eq 401) {
             Clear-BRAVOOperationsInvalidCredential -CredentialTargets $CredentialTargets
             # Review finding (thread 5, event loss on 401): раніше тут
@@ -2142,6 +2223,9 @@ function Send-BRAVOOperationsEvent {
         if ($null -ne $Details) { $Details = ConvertTo-BRAVOOperationsEgressValue -Value $Details -SecretSet $egressSecretSet }
 
         $envelope = New-BRAVOOperationsEventEnvelope
+        # Версія комплекту — та сама, що в heartbeat ($global:ScriptVersion із
+        # VERSION.json, задає loader).
+        $bravoVersion = [string](Get-Variable -Name ScriptVersion -Scope Global -ValueOnly -ErrorAction SilentlyContinue)
 
         $apiKey = Invoke-BRAVOOperationsEnrollment `
             -OperationsReportingSettings $OperationsReportingSettings `
@@ -2175,6 +2259,7 @@ function Send-BRAVOOperationsEvent {
                 occurredAt = $envelope.OccurredAtUtc
                 schemaVersion = $envelope.SchemaVersion
             }
+            Add-BRAVOOperationsServerContext -Body $pendingRequestBody -BravoVersion $bravoVersion
             Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId $envelope.EventId `
                 -OccurredAtUtc $envelope.OccurredAtUtc -SchemaVersion $envelope.SchemaVersion `
                 -ApiPath '/api/v1/events' -RequestBody $pendingRequestBody -AttemptCount 0
@@ -2215,6 +2300,7 @@ function Send-BRAVOOperationsEvent {
             occurredAt = $envelope.OccurredAtUtc
             schemaVersion = $envelope.SchemaVersion
         }
+        Add-BRAVOOperationsServerContext -Body $requestBody -BravoVersion $bravoVersion
 
         if ($drainOutcome -eq 'transient' -or $drainOutcome -eq 'unauthorized') {
             Add-BRAVOOperationsOutboxItem -Kind 'event' -EventId $envelope.EventId `
@@ -2256,32 +2342,10 @@ function Send-BRAVOOperationsHeartbeat {
             -OperationsReportingSettings $OperationsReportingSettings `
             -CredentialTargets $CredentialTargets `
             -InstitutionCode $InstitutionCode
+        # Heartbeat не ставиться в outbox: він означає "сервер живий зараз", тож
+        # запізнілий нічого не дає, а накопичення за тривалої недоступності чи
+        # pending витісняло б із черги (ліміт 500) події копій.
         if ([string]::IsNullOrWhiteSpace($apiKey)) {
-            # Review finding (PR #225, "Buffer heartbeats while enrollment
-            # is unavailable"): раніше heartbeat тут просто зникав разом зі
-            # своїм eventId/occurredAt. Шлях подій уже виправлено під ТОЮ
-            # САМОЮ умовою (enrollment pending / не сконфігуровано /
-            # мережевий збій / 401-invalidated), а heartbeat лишався
-            # винятком — і контракт durability модуля виконувався лише
-            # наполовину. Та сама асиметрія була і всередині цієї функції:
-            # на 'transient'/'unauthorized' від дренажу heartbeat у outbox
-            # СТАВИВСЯ (нижче), а на відсутній ключ — ні.
-            #
-            # Тіло будується тут, до постановки в чергу, щоб повторна
-            # спроба несла ОРИГІНАЛЬНІ eventId/occurredAt цього heartbeat
-            # (E4/E7), а не час майбутнього дренажу. AttemptCount=0 —
-            # без штучного стартового backoff.
-            $pendingHeartbeatBody = @{
-                eventId = $envelope.EventId
-                occurredAt = $envelope.OccurredAtUtc
-                schemaVersion = $envelope.SchemaVersion
-            }
-            if (-not [string]::IsNullOrWhiteSpace($BravoVersion)) {
-                $pendingHeartbeatBody.bravoVersion = $BravoVersion
-            }
-            Add-BRAVOOperationsOutboxItem -Kind 'heartbeat' -EventId $envelope.EventId `
-                -OccurredAtUtc $envelope.OccurredAtUtc -SchemaVersion $envelope.SchemaVersion `
-                -ApiPath '/api/v1/heartbeat' -RequestBody $pendingHeartbeatBody -AttemptCount 0
             return
         }
 
@@ -2292,9 +2356,8 @@ function Send-BRAVOOperationsHeartbeat {
         # тому, що інакше повернений рядок потрапив би у вихідний потік
         # цієї функції, і тому, що 'transient' означає "API щойно виявився
         # недоступним": ще один синхронний запит зі тим самим
-        # TimeoutSeconds лише подвоїв би затримку Archive/Health/
-        # Maintenance, гарантовано впавши. У такому разі поточний envelope
-        # одразу ставиться в durable outbox, без марної спроби.
+        # TimeoutSeconds лише подвоїв би затримку, гарантовано впавши. У
+        # такому разі heartbeat цього прогону пропускається.
         # 'unauthorized' — ключ щойно видалено Clear-BRAVOOperations
         # InvalidCredential, тож відправка тим самим ключем теж марна.
         $drainOutcome = Invoke-BRAVOOperationsOutboxDrain -ApiBaseUrl $apiBaseUrl -ApiKey $apiKey `
@@ -2305,15 +2368,9 @@ function Send-BRAVOOperationsHeartbeat {
             occurredAt = $envelope.OccurredAtUtc
             schemaVersion = $envelope.SchemaVersion
         }
-        if (-not [string]::IsNullOrWhiteSpace($BravoVersion)) {
-            $requestBody.bravoVersion = $BravoVersion
-        }
+        Add-BRAVOOperationsServerContext -Body $requestBody -BravoVersion $BravoVersion
 
         if ($drainOutcome -eq 'transient' -or $drainOutcome -eq 'unauthorized') {
-            Add-BRAVOOperationsOutboxItem -Kind 'heartbeat' -EventId $envelope.EventId `
-                -OccurredAtUtc $envelope.OccurredAtUtc -SchemaVersion $envelope.SchemaVersion `
-                -ApiPath '/api/v1/heartbeat' -RequestBody $requestBody -AttemptCount 0 `
-                -LastError "Дренаж outbox щойно завершився як '$drainOutcome' — негайну відправку пропущено, щоб не платити ще одним таймаутом"
             return
         }
 

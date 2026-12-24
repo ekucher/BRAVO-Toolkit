@@ -9192,6 +9192,8 @@ function Send-BRAVOMaintenanceOperationsEvent {
             -Message "Обслуговування завершено: $operationsSeverity" `
             -Details @{
                 durationMs = [Math]::Round($ElapsedTime.TotalMilliseconds)
+                exitCode = $ExitCode
+                exitCodeName = [string](Get-BRAVOExitCodeName -Code $ExitCode)
                 okCount = $script:BRAVOMaintenanceStepOkCount
                 warnCount = $script:BRAVOMaintenanceStepWarnCount
                 skippedCount = $script:BRAVOMaintenanceStepSkippedCount

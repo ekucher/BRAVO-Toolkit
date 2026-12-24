@@ -829,6 +829,65 @@ try {
     Remove-Item -LiteralPath $busyWaitScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/OriginalExceptionMessageNotLost' } }
+if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/OperationsHeartbeatSchedule') { try {
+# schedulerSettings.OperationsHeartbeat: увімкнений лише разом з
+# operationsReportingSettings.Enabled; інтервал 5..60 хв, дефолт 30. Той самий
+# герметичний патерн, що й BusyWaitMinutes вище.
+$heartbeatScenarioRoot = Join-Path ([IO.Path]::GetTempPath()) `
+    ("BRAVO_HEARTBEAT_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+try {
+    $heartbeatBackupDir = Join-Path $heartbeatScenarioRoot 'SITE_DEFAULT'
+    [void][IO.Directory]::CreateDirectory($heartbeatBackupDir)
+    $heartbeatProbeCommand = (
+        "try { " +
+        "Set-StrictMode -Version 2.0; " +
+        ". '$root\BRAVO_CONFIG_LOADER.ps1'; " +
+        "[void](Import-BravoConfiguration -ConfigRoot '$heartbeatScenarioRoot' -RuntimeRoot '$root' 3>`$null); " +
+        "`$node = `$global:schedulerSettings.OperationsHeartbeat; " +
+        "'VALUE=' + [string]`$node.Enabled + '/' + [string]`$node.RepeatEveryMinutes + '/' + `$node.TaskName + '/' + (Split-Path `$node.ScriptPath -Leaf) " +
+        "} catch { 'CHILD-ERROR: ' + `$_.Exception.Message }"
+    )
+    $heartbeatKitText = (Get-BRAVOSelfTestLegacyConfigText).Replace(
+        '    BackupRoot    = ""', "    BackupRoot    = '$($heartbeatBackupDir.Replace("'", "''"))'")
+    $heartbeatSuffix = '/BRAVO_OPERATIONS_HEARTBEAT/BRAVO_OPERATIONS_HEARTBEAT.ps1'
+    $heartbeatCases = @(
+        @{ Name = 'LegacyConfigWithoutKeysStaysDisabled'; Append = '$global:operationsReportingSettings = $null'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ReportingDisabled'; Append = '$global:operationsReportingSettings = @{ Enabled = $false }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ReportingEnabled'; Append = '$global:operationsReportingSettings = @{ Enabled = $true }'; Expected = 'VALUE=True/30' },
+        @{ Name = 'StringFalseStaysDisabled'; Append = '$global:operationsReportingSettings = @{ Enabled = ''false'' }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ValidInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 15 }'; Expected = 'VALUE=False/15' },
+        @{ Name = 'NonNumericInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = ''abc'' }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ZeroInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 0 }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'TooLongInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 120 }'; Expected = 'VALUE=False/30' }
+    )
+    foreach ($heartbeatCase in $heartbeatCases) {
+        [IO.File]::WriteAllText(
+            (Join-Path $heartbeatScenarioRoot 'BRAVO.config'),
+            ($heartbeatKitText + "`r`n" + [string]$heartbeatCase.Append + "`r`n"),
+            (New-Object System.Text.UTF8Encoding $false))
+        $heartbeatProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $heartbeatProbeCommand)
+        Test-BRAVOCondition `
+            -Condition ($heartbeatProbe.Contains([string]$heartbeatCase.Expected + $heartbeatSuffix)) `
+            -Name ('ConfigLoader/OperationsHeartbeat' + [string]$heartbeatCase.Name) `
+            -Failure "очікувалося $($heartbeatCase.Expected); отримано: $heartbeatProbe"
+    }
+    # Без BRAVO.config: увімкнення й інтервал із BRAVO.local.config.
+    Remove-Item -LiteralPath (Join-Path $heartbeatScenarioRoot 'BRAVO.config') -Force
+    [IO.File]::WriteAllText(
+        (Join-Path $heartbeatScenarioRoot 'BRAVO.local.config'),
+        ("@{`r`n    'pathSettings.BackupRoot' = '$($heartbeatBackupDir.Replace("'", "''"))'`r`n" +
+            "    'operationsReportingSettings.Enabled' = `$true`r`n" +
+            "    'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes' = 20`r`n}`r`n"),
+        (New-Object System.Text.UTF8Encoding $false))
+    $heartbeatProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $heartbeatProbeCommand)
+    Test-BRAVOCondition `
+        -Condition ($heartbeatProbe.Contains('VALUE=True/20' + $heartbeatSuffix)) `
+        -Name 'ConfigLoader/OperationsHeartbeatLocalOverride' `
+        -Failure "BRAVO.local.config мусить вмикати heartbeat і задавати інтервал; отримано: $heartbeatProbe"
+} finally {
+    Remove-Item -LiteralPath $heartbeatScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/OperationsHeartbeatSchedule' } }
 if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/NoConfigAutoDerivedPathSucceedsAsSynthetic') { try {
 
 # ============================================================
@@ -2350,7 +2409,9 @@ try {
         'componentSettings.Synchronization.Exclusions',
         # #560: політика щодо віртуальних файлів Cloud Files у джерелі
         # бекапу — новий канонічний лист після заморожування фікстури.
-        'backupConsistency.CloudPlaceholderPolicy'
+        'backupConsistency.CloudPlaceholderPolicy',
+        # Heartbeat в Operations: новий вузол планувальника (інтервал).
+        'schedulerSettings.OperationsHeartbeat'
     )
     $parityAdditiveAbsenceSuffix = ' : відсутнє в BRAVO.config'
     $parityDiffs = @(@($parityDiffsList.ToArray()) | Where-Object {

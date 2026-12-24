@@ -185,14 +185,31 @@ function Get-BRAVOHealthCleanRunOperationsVerdict {
 
     $operationsHealthSeverity = 'SUCCESS'
     $operationsHealthMessage = 'Health-перевірка успішна'
+    $operationsHealthExitCode = 0
     if ($ToolIntegrityShouldBlock) {
         $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -ToolIntegrityViolation)
+        $operationsHealthExitCode = Resolve-BRAVOExitCode -ToolIntegrityViolation
         $operationsHealthMessage = 'Health-перевірки без issue, але порушено цілісність комплекту інструментів — результат Health перекривається ToolIntegrityViolation'
     } elseif ($LogWarningCount -gt 0) {
         $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -HasWarnings)
+        $operationsHealthExitCode = Resolve-BRAVOExitCode -HasWarnings
         $operationsHealthMessage = "Health-перевірки без issue, але журнал має попереджень: $LogWarningCount (код завершення 10)"
     }
-    return [pscustomobject]@{ Severity = $operationsHealthSeverity; Message = $operationsHealthMessage }
+    return [pscustomobject]@{ Severity = $operationsHealthSeverity; Message = $operationsHealthMessage; ExitCode = $operationsHealthExitCode }
+}
+
+function Get-BRAVOHealthProblemExitCode {
+    # exitCode для Operations-події про знайдені проблеми: подія йде раніше за
+    # Complete-BRAVOHealthResult, тому тут той самий порядок перекриттів, що там
+    # (self-test звіряє обидва).
+    param(
+        [bool]$SftpHostKeyRejected,
+        [bool]$ToolIntegrityShouldBlock
+    )
+
+    if ($ToolIntegrityShouldBlock) { return Resolve-BRAVOExitCode -ToolIntegrityViolation }
+    if ($SftpHostKeyRejected) { return Resolve-BRAVOExitCode -InvalidConfiguration }
+    return Resolve-BRAVOExitCode -HealthCritical
 }
 
 function Write-BRAVOHealthStep {
@@ -4583,7 +4600,9 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     # структурований запис як проблему — додавання сюди "Running"
     # зламало б наявний Health-звіт. Ця функція, навпаки, ЗАВЖДИ
     # повертає явний статус (running/stopped/unknown) для кожної
-    # налаштованої служби, незалежно від того, чи є проблема.
+    # налаштованої служби, незалежно від того, чи є проблема. startMode
+    # (Automatic/Manual/Disabled/Unknown) дозволяє дашборду не вважати збоєм
+    # навмисно вимкнену службу.
     [OutputType([object[]])]
     param()
 
@@ -4615,8 +4634,9 @@ function Get-BRAVOManagedServiceStatusSnapshot {
             return
         }
         [void]$snapshot.Add([pscustomobject]@{
-            Name = $Name
-            Status = (& $resolveStatus $Service)
+            name = $Name
+            status = (& $resolveStatus $Service)
+            startMode = [string](Get-BRAVOServiceStartMode -Service $Service).StartMode
         })
     }
 
@@ -6137,7 +6157,11 @@ if (-not $environmentPreflight.IsWritable) {
                 -Category 'health' -Severity 'CRITICAL' `
                 -Component 'Health' `
                 -Message 'Недоступне середовище виконання BRAVO Health' `
-                -Details @{ failedPath = [string]$environmentPreflight.FailedPath; isPrivilegeFailure = [bool]$environmentPreflight.IsPrivilegeFailure }
+                -Details @{
+                    failedPath = [string]$environmentPreflight.FailedPath
+                    isPrivilegeFailure = [bool]$environmentPreflight.IsPrivilegeFailure
+                    exitCode = $(if ($environmentPreflight.IsPrivilegeFailure) { Resolve-BRAVOExitCode -PrivilegeRequired } else { Resolve-BRAVOExitCode -EnvironmentUnavailable })
+                }
         } catch {
             Write-HealthLog "Не вдалося відправити подію в Operations: $($_.Exception.Message)" -Level "WARNING"
         }
@@ -6789,6 +6813,7 @@ if ($healthIssues.Count -eq 0) {
                     # $emptyDirs (BRAVO.Maintenance.Runtime.ps1). Спрацьовувало на кожному
                     # прогоні: подія в Operations не доходила взагалі.
                     stages = $script:BRAVOHealthStepHistory.ToArray()
+                    exitCode = $operationsHealthVerdict.ExitCode
                     okCount = $script:BRAVOHealthStepOkCount
                     warnCount = $script:BRAVOHealthStepWarningCount
                     errorCount = $script:BRAVOHealthStepErrorCount
@@ -7045,6 +7070,9 @@ if ($null -ne $operationsReportingSettings) {
             -Services (Get-BRAVOManagedServiceStatusSnapshot) `
             -Details @{
                 issueCount = $healthIssues.Count
+                exitCode = Get-BRAVOHealthProblemExitCode `
+                    -SftpHostKeyRejected ([bool](Get-Variable -Scope Script -Name BRAVOHealthSftpHostKeyRejected -ValueOnly -ErrorAction SilentlyContinue)) `
+                    -ToolIntegrityShouldBlock ([bool]($null -ne $script:BRAVOToolManifest -and $script:BRAVOToolManifest.ShouldBlock))
                 # .ToArray(), а НЕ @($script:BRAVOHealthStepHistory): у Windows
                 # PowerShell 5.1 (і в PowerShell 7) загортання
                 # System.Collections.Generic.List[object] у @() кидає ArgumentException

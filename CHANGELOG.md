@@ -2,6 +2,21 @@
 
 ## Не випущено (developer)
 
+- **Change: Operations: регулярний heartbeat за розкладом.** При `operationsReportingSettings.Enabled = $true`
+  `BRAVO_TASKS_INSTALL.ps1` створює `BRAVO_OPERATIONS_HEARTBEAT` (кожні 30 хв,
+  `schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes`, 5..60; SYSTEM); при `$false` наявне завдання
+  вимикається. Типово вимкнено. Увімкнення й перевірка — `OPERATIONS.md`, «BSYSTEM Operations». Self-test:
+  `ConfigLoader/OperationsHeartbeat*`, `Operations/HeartbeatTaskDefinition`.
+- **Change: Operations: більше даних для дашборду.** Кожна подія несе `bravoVersion`; події Maintenance і Health —
+  `exitCode`; знімок служб — `name`, `status`, `startMode`; усі події `-SyncBAZA`, зокрема ранні виходи, —
+  `syncBaza=true`; події й heartbeat — `serverProfile` (`working-hours` / `always-on`). Поля додаткові: елементи, що вже лежать у черзі, надсилаються як є. Self-test:
+  `Operations/EventEnvelopeCarriesVersionAndOldItemsStillDrain`, `Operations/ServiceSnapshotShape`.
+- **Fix: Operations: heartbeat не ставиться в локальну чергу** (накопичення витісняло б події копій); запити з
+  секретними заголовками не виконують редиректів; отримання API-ключа захищене міжпроцесним локом, щоб два
+  процеси не скасовували ключі один одного. Self-test: `Operations/HeartbeatIsNeverQueued`,
+  `Operations/RedirectIsNotFollowed`, `Operations/ApiKeyFetchIsSerialized`.
+- **Fix: Operations: події з Archive, Health і Maintenance не знаходили API-ключ і лишались у черзі.** Модуль не
+  імпортував Credential Manager і TLS. Self-test: `Operations/ImportChain*SeesDependencies`.
 - **Fix: операція BRAVO, запущена під час старту служби BRAVO, більше не завершується помилкою конфігурації.** Поки
   служба запускається, Windows повертає її коротке ім'я замість повної назви, і корінь LIMS не визначався. Через це
   `BRAVO_RESTORE_RECOVERY` після старту сервера міг не виконати пропущену реставрацію й не лишити журналу. Назва тепер

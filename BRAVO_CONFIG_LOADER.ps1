@@ -703,6 +703,42 @@ function Assert-BravoLoadedConfiguration {
         $global:restoreVerifySettings.MaxVerificationAgeHours = 216
     }
 
+    # Heartbeat в Operations: вузол будується тут, після всіх шарів
+    # конфігурації, тож однаково для синтетичної й legacy-конфігурації.
+    # Завдання увімкнене лише разом із operationsReportingSettings.Enabled
+    # (той самий перелік істинних значень, що в BRAVO.Operations).
+    if ($global:schedulerSettings -is [hashtable]) {
+        if (-not $global:schedulerSettings.Contains('OperationsHeartbeat') -or
+            -not ($global:schedulerSettings.OperationsHeartbeat -is [hashtable])) {
+            $global:schedulerSettings.OperationsHeartbeat = @{}
+        }
+        $heartbeatSchedule = $global:schedulerSettings.OperationsHeartbeat
+        $heartbeatReporting = Get-Variable -Name 'operationsReportingSettings' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+        $heartbeatSchedule.Enabled = $heartbeatReporting -is [hashtable] -and
+            $heartbeatReporting.Contains('Enabled') -and
+            ([string]$heartbeatReporting.Enabled).Trim() -match '^(?i:true|1|yes|on)$'
+        # Верхня межа 60 хв: дашборд вважає сервер офлайн після двох
+        # пропущених 60-хвилинних інтервалів.
+        $heartbeatMinutes = 30
+        if ($heartbeatSchedule.Contains('RepeatEveryMinutes')) {
+            $heartbeatParsed = 0
+            if ([int]::TryParse([string]$heartbeatSchedule.RepeatEveryMinutes, [ref]$heartbeatParsed) -and
+                $heartbeatParsed -ge 5 -and $heartbeatParsed -le 60) {
+                $heartbeatMinutes = $heartbeatParsed
+            } else {
+                Write-Warning "schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes = '$($heartbeatSchedule.RepeatEveryMinutes)' не є цілим числом у межах 5..60 — застосовується дефолт 30 хв."
+            }
+        }
+        $heartbeatSchedule.RepeatEveryMinutes = $heartbeatMinutes
+        $heartbeatSchedule.TaskName = 'BRAVO_OPERATIONS_HEARTBEAT'
+        $heartbeatSchedule.Description = 'Періодичний heartbeat сервера в BSYSTEM Operations'
+        $heartbeatSchedule.StartAt = '00:00'
+        $heartbeatSchedule.ExecutionTimeLimitHours = 0.25
+        if (-not [string]::IsNullOrWhiteSpace($RuntimeRoot)) {
+            $heartbeatSchedule.ScriptPath = Join-Path $RuntimeRoot 'BRAVO_OPERATIONS_HEARTBEAT.ps1'
+        }
+    }
+
     if ($global:schedulerSettings -is [hashtable] -and
         $global:schedulerSettings.Contains('Health') -and
         $global:schedulerSettings.Health -is [hashtable]) {
