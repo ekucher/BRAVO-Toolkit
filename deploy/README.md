@@ -26,11 +26,13 @@ atomic activation, автозавантаження за розкладом і �
 каталог і доводить цілісність комплекту.
 
 ```powershell
-.\Install-BRAVOServer.ps1
-.\Install-BRAVOServer.ps1 -ZipPath D:\dist\BRAVO-Toolkit-5.2.4.zip
-.\Install-BRAVOServer.ps1 -RuntimeRoot 'D:\BRAVO' -SeedLocalConfig -SkipSelfTest
-.\Install-BRAVOServer.ps1 -SeedLocalConfig -BackupDestination LocalOnly
+.\Install-BRAVOServer.ps1 -Tag vX.Y.Z
+.\Install-BRAVOServer.ps1 -Tag vX.Y.Z -ZipPath D:\dist\BRAVO-Toolkit-X.Y.Z.zip
+.\Install-BRAVOServer.ps1 -Tag vX.Y.Z -RuntimeRoot 'D:\BRAVO' -SeedLocalConfig -SkipSelfTest
+.\Install-BRAVOServer.ps1 -Tag vX.Y.Z -SeedLocalConfig -BackupDestination LocalOnly
 ```
+
+`-Tag` обов'язковий: без нього інсталятор зупиняється, нічого не змінивши.
 
 `-BackupDestination` — профіль напрямків для нового `BRAVO.local.config`
 (лише разом із `-SeedLocalConfig`): `Cloud` (дефолт: хмара SFTP, Samba
@@ -220,7 +222,7 @@ Preflight попереджає, якщо встановлений комплек
 | Налаштування сервера, не перенесене в `BRAVO.local.config` | зупинка | перенести; скрипт називає файл із готовими рядками |
 | Ключ, який 5.3 не дозволяє в `BRAVO.local.config` (`archiveParams`, `robocopyOptions`, `schedulerSettings.RunAsUser` тощо) | зупинка | не переносити; діятиме значення комплекту |
 | Значення, яке 5.3 не прийме | зупинка | перенести з допустимим значенням або лишити дефолт |
-| П'ять заводських значень 5.2.6, змінених у 5.3 | попередження | перенести, якщо старе значення потрібне |
+| П'ять заводських значень 5.2.x, змінених у 5.3 | попередження | перенести, якщо старе значення потрібне |
 | Змінене обчислюване значення, яке визначає, що і куди копіюється (`$global:archiveDefinitions`, `$global:archiveDirs`, `$global:stateRoot` тощо) | зупинка | прибрати зміну й задати потрібне ключами `pathSettings`, `discoverySettings`, `componentSettings`; якщо ними не виразити, не оновлювати |
 | Змінений ключ або власна змінна, яких 5.3 не бере | попередження | перевірити, чи не потрібне інше налаштування |
 

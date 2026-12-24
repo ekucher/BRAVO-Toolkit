@@ -7627,6 +7627,19 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Name 'Deploy/UpdaterRequiresTagAndOrderBeforeAnyChange' `
             -Failure 'Update-BRAVOServer.ps1 не має типового -Tag, зупиняється без нього до UAC, а порядок версій перевіряє до паузи завдань і backup'
 
+        # Інсталятор: реальний запуск без -Tag. ZipPath веде на неіснуючий
+        # файл, тож навіть регресія не дійде до мережі чи запису.
+        $noTagRuntime = Join-Path $qBox 'install_no_tag'
+        $noTagOutput = (& powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+                -File (Join-Path $qDeploy 'Install-BRAVOServer.ps1') -RuntimeRoot $noTagRuntime `
+                -ZipPath (Join-Path $qBox 'missing.zip') -NoElevation -NoPause *>&1 | Out-String) -replace '\s+', ' '
+        $noTagExit = $LASTEXITCODE
+        Test-BRAVOCondition `
+            -Condition ($noTagExit -ne 0 -and $noTagOutput.Contains('Не задано -Tag') -and
+                -not (Test-Path -LiteralPath $noTagRuntime)) `
+            -Name 'Deploy/InstallerRequiresTag' `
+            -Failure "Install-BRAVOServer.ps1 без -Tag має зупинитися з поясненням і нічого не створити (код $noTagExit): $noTagOutput"
+
         $qState = Join-Path $qBox 'BRAVO_VERSION_STATE.json'
         $qGuard = Join-Path $root 'BRAVO_RUNTIME_GUARD.ps1'
         $qOrder = {
