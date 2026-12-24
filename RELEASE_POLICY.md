@@ -478,7 +478,8 @@ integrity-маніфести, запускає `BRAVO_RUNTIME_GUARD.ps1`,
 `AGENT_FILES_IN_ARTIFACT` і cutover-гейти. Крок збирання артефакту на ref, HEAD якого не є комітом-штампом
 (наприклад, `workflow_dispatch` на `developer`), падає з `PROVENANCE_STALE`
 (див. вище): повний конвеєр перевіряється лише на ref підготовки релізу з
-комітом-штампом. Ця зміна ще не перевірена прогоном workflow на GitHub.
+комітом-штампом. Конвеєр перевірено випуском
+`v5.3.0-rc.2`.
 
 **Чому три копії правила `buildId == short(sourceCommit)` лишаються.**
 `deploy\BRAVO.Deploy.ReleaseGate.ps1` виконується на сервері установи, де

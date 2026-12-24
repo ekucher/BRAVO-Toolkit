@@ -2592,8 +2592,8 @@ BRAVO-Toolkit підніме її сам; втручання не потрібн
 **Контракт `Disabled`.** Тип запуску `Manual` від автозапуску НЕ захищає.
 Єдиний спосіб вивести службу з-під відновлення — `Disabled`:
 
-    Stop-Service exchangAPI
     Set-Service  exchangAPI -StartupType Disabled
+    Stop-Service exchangAPI
     # після робіт:
     Set-Service   exchangAPI -StartupType Automatic
     Start-Service exchangAPI
