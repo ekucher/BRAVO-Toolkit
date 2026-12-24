@@ -5,6 +5,10 @@
 # цих функцій: guard береться з комплекту, з якого запущено скрипт, а якщо
 # скопійовано тільки deploy\ - зі встановленого комплекту. Guard має власний
 # param(), тому dot-source іде в дочірній області.
+#
+# Тут же читання ефективної конфігурації встановленого комплекту перед оновленням;
+# Get-BRAVODeployPrivateDirectoryBase і New-BRAVODeployPrivateDirectory беруться
+# з BRAVO.Deploy.Staging.ps1.
 
 Set-StrictMode -Version 2.0
 
@@ -123,6 +127,77 @@ function Invoke-BRAVODeployKitScript {
     $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     & $powerShellPath -NoLogo -NoProfile -File $Path @Arguments | Out-Host
     return $LASTEXITCODE
+}
+
+function Invoke-BRAVODeployInstalledKitConfigurationProbe {
+    # Ефективна конфігурація встановленого комплекту - та сама, з якою працюють
+    # його завдання. Комплект, що сам не виконує BRAVO.config (5.3), читається як
+    # його entrypoint-и: без -ConfigPath і з -DisallowLegacyPrimaryAutoDetect, тож
+    # файл, залишений після оновлення з 5.2.x, на результат не впливає. Старіший
+    # комплект (5.2.x) читається з явним BRAVO.config.
+    #
+    # Читання йде в дочірньому powershell.exe: Import-BravoConfiguration змінює
+    # глобальний стан процесу (зокрема $global:ScriptVersion зі старої
+    # VERSION.json), а далі в цьому ж процесі запускаються гейти нового комплекту.
+    # Службовий файл перевірки пишеться в $WorkDirectory; каталог створює й
+    # прибирає викликач.
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        [Parameter(Mandatory = $true)][bool]$IgnoresLegacyConfig,
+        [Parameter(Mandatory = $true)][string]$WorkDirectory
+    )
+    $probe = @'
+param([string]$RuntimeRoot, [string]$ConfigPath)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $RuntimeRoot 'BRAVO_CONFIG_LOADER.ps1')
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    Import-BravoConfiguration -ConfigRoot $RuntimeRoot -RuntimeRoot $RuntimeRoot -DisallowLegacyPrimaryAutoDetect
+} else {
+    Import-BravoConfiguration -ConfigRoot $RuntimeRoot -ConfigPath $ConfigPath -RuntimeRoot $RuntimeRoot
+}
+[pscustomobject]@{
+    Floor    = [double]$global:maintenanceSettings.Limits.MinimumFreeSpaceGB
+    Excluded = @($global:maintenanceSettings.Limits.ExcludedDrives)
+    LimsRoot = [string]$global:effectiveLimsRoot
+    TaskPath = [string]$global:schedulerSettings.TaskPath
+    LockPath = [string]$global:operationLockSettings.Path
+    BackupTaskName = [string]$global:schedulerSettings.Backup.TaskName
+    TaskNames = @($global:schedulerSettings.Values | Where-Object { $_ -is [System.Collections.IDictionary] -and $_.Contains('TaskName') } |
+        ForEach-Object { [string]$_['TaskName'] })
+} | ConvertTo-Json -Compress
+'@
+    $probePath = Join-Path $WorkDirectory 'BRAVO_UPDATE_PROBE.ps1'
+    [System.IO.File]::WriteAllText($probePath, $probe, (New-Object System.Text.UTF8Encoding($true)))
+    $probeArguments = @('-RuntimeRoot', $RuntimeRoot)
+    if (-not $IgnoresLegacyConfig) { $probeArguments += @('-ConfigPath', (Join-Path $RuntimeRoot 'BRAVO.config')) }
+    $powerShellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $probeOutput = & $powerShellPath -NoProfile -NonInteractive -File $probePath @probeArguments
+    if ($LASTEXITCODE -ne 0) {
+        throw ('Не вдалося прочитати ефективну конфігурацію (' + $LASTEXITCODE + '): ' + ($probeOutput -join ' '))
+    }
+    return (($probeOutput | Where-Object { $_ -match '^\s*\{' } | Select-Object -Last 1) | ConvertFrom-Json)
+}
+
+function Get-BRAVODeployInstalledKitConfiguration {
+    # Службовий файл перевірки створюється в приватному каталозі
+    # (BRAVO.Deploy.Staging.ps1) і прибирається разом із ним на будь-якому шляху
+    # завершення, тож і -PreflightOnly нічого по собі не лишає.
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        [Parameter(Mandatory = $true)][bool]$IgnoresLegacyConfig
+    )
+    $probeDirectory = Join-Path (Get-BRAVODeployPrivateDirectoryBase) ('BRAVO_UPDATE_PROBE_' + [guid]::NewGuid().ToString('N'))
+    New-BRAVODeployPrivateDirectory -Path $probeDirectory
+    try {
+        return (Invoke-BRAVODeployInstalledKitConfigurationProbe -RuntimeRoot $RuntimeRoot `
+            -IgnoresLegacyConfig $IgnoresLegacyConfig -WorkDirectory $probeDirectory)
+    } finally {
+        try {
+            Remove-Item -LiteralPath $probeDirectory -Recurse -Force -ErrorAction Stop
+        } catch {
+            Write-Warning ('Не вдалося прибрати службовий каталог перевірки ' + $probeDirectory + ': ' + $_.Exception.Message)
+        }
+    }
 }
 
 function Get-BRAVODeployInstalledKitDecision {
