@@ -7949,6 +7949,19 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Name 'Deploy/InterruptedUpdateRemovesNewTasksFromSnapshot' `
             -Failure "після переривання нові завдання прибираються за знімком із позначки; позначка без знімка нічого не прибирає (resumed=$qResumed legacy=$(& $qNames))"
 
+        # переривання ДО повторного вимкнення: BRAVO_SETUP уже ввімкнув і B
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+        $q.LockStream.Dispose()
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qNext.CanContinue -and (& $qOn) -eq 'A,FOREIGN' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/InterruptedUpdateKeepsOperatorDisabledTask' `
+            -Failure "після переривання завдання, вимкнене оператором, лишається вимкненим, хоч BRAVO_SETUP його ввімкнув (on=$(& $qOn))"
+
         # --- точне відновлення наступним запуском (лише deploy\) ---------------
         $qStaged = Join-Path $qBox 'staged'
         $qMixed2 = Join-Path $qBox 'runtime2'

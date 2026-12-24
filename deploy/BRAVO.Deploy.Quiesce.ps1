@@ -590,6 +590,16 @@ function Resolve-BRAVODeployInterruptedUpdate {
             return (& $finish $false)
         }
 
+        # BRAVO_SETUP перерваного прогону міг увімкнути вимкнене оператором.
+        $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names @(
+            Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames |
+                Where-Object { $_.Settings.Enabled -and $namesBefore -contains $_.TaskName -and $enabled -notcontains $_.TaskName } |
+                ForEach-Object { [string]$_.TaskName }))
+        if ($notDisabled.Count -gt 0) {
+            $messages.Add((New-BRAVODeployMessage 'Error' ('Вимкнені до оновлення завдання не вдалося вимкнути знову: ' +
+                ($notDisabled -join '; ') + '. Вимкніть їх і повторіть запуск.')))
+            return (& $finish $false)
+        }
         $failed = @(Enable-BRAVODeployTaskByName -TaskPath $taskPath -Names $enabled)
         if ($failed.Count -gt 0) {
             $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника: ' + ($failed -join '; ') +
