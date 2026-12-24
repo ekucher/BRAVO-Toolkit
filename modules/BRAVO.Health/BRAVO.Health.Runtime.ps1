@@ -4600,7 +4600,9 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     # структурований запис як проблему — додавання сюди "Running"
     # зламало б наявний Health-звіт. Ця функція, навпаки, ЗАВЖДИ
     # повертає явний статус (running/stopped/unknown) для кожної
-    # налаштованої служби, незалежно від того, чи є проблема. startMode
+    # налаштованої ВСТАНОВЛЕНОЇ служби, незалежно від того, чи є проблема.
+    # Не встановленої служби у знімку немає: Get-ManagedServiceHealthIssues
+    # теж не вважає її відсутність проблемою. startMode
     # (Automatic/Manual/Disabled/Unknown) дозволяє дашборду не вважати збоєм
     # навмисно вимкнену службу.
     [OutputType([object[]])]
@@ -4613,9 +4615,6 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     $resolveStatus = {
         param([object]$Service)
 
-        if ($null -eq $Service) {
-            return "unknown"
-        }
         switch ($Service.Status) {
             ([System.ServiceProcess.ServiceControllerStatus]::Running) { return "running" }
             ([System.ServiceProcess.ServiceControllerStatus]::Stopped) { return "stopped" }
@@ -4627,7 +4626,7 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     $addSnapshotEntry = {
         param([string]$Name, [object]$Service)
 
-        if ([string]::IsNullOrWhiteSpace($Name)) {
+        if ([string]::IsNullOrWhiteSpace($Name) -or $null -eq $Service) {
             return
         }
         if (@($snapshot | Where-Object { $_.Name -ieq $Name }).Count -gt 0) {

@@ -133,7 +133,7 @@ Invoke-ChainProbe -Root $Root -Modules $Modules -Commands $Commands
             & {
                 param($Sync)
                 . ([scriptblock]::Create($opsFinalText))
-                function Send-BRAVOOperationsEventSafely { param($OperationsReportingSettings, $CredentialTargets, $InstitutionCode, $Category, $Severity, $Component, $Message, $Details) $Details }
+                function Send-BRAVOOperationsEventSafely { param($Details) $Details }
                 $SyncBAZA = $Sync
                 $operationsReportingSettings = @{ Enabled = $true }
                 $credentialSettings = @{ Targets = @{} }
@@ -155,7 +155,7 @@ Invoke-ChainProbe -Root $Root -Modules $Modules -Commands $Commands
     $opsMaintText = Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1' -Name 'Send-BRAVOMaintenanceOperationsEvent'
     $opsMaintDetails = & {
         . ([scriptblock]::Create($opsMaintText))
-        function Send-BRAVOOperationsEventSafely { param($OperationsReportingSettings, $CredentialTargets, $InstitutionCode, $Category, $Severity, $Component, $Message, $Details) $Details }
+        function Send-BRAVOOperationsEventSafely { param($Details) $Details }
         $operationsReportingSettings = @{ Enabled = $true }
         $credentialSettings = @{ Targets = @{} }
         $bravoSettings = @{ InstitutionCode = 'X' }
@@ -187,18 +187,35 @@ Invoke-ChainProbe -Root $Root -Modules $Modules -Commands $Commands
 
     # Знімок служб: ключі в нижньому регістрі та startMode.
     Add-Type -AssemblyName System.ServiceProcess
-    $opsSnapshot = @(& {
-            . ([scriptblock]::Create($opsHealthText))
-            function Get-Service { param($Name, $DisplayName) if ($Name -eq 'SvcA') { [pscustomobject]@{ Name = 'SvcA'; Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } } }
-            function Get-BRAVOServiceStartMode { param($Service) [pscustomobject]@{ StartMode = $(if ($null -eq $Service) { 'Unknown' } else { 'Disabled' }) } }
-            function Test-BRAVOSettingEnabled { param($Value) [bool]$Value }
-            $maintenanceSettings = @{ Services = @{ BravoName = 'SvcA'; ExchangeApiName = 'SvcB'; BravoWebEnabled = $false } }
-            Get-BRAVOManagedServiceStatusSnapshot
-        })
-    $opsSnapshotJson = ConvertTo-Json -InputObject $opsSnapshot -Compress
+    $opsHealthText += "`r`n" + (Get-BRAVOOpsSelfTestFunctionText -RelativePath 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1' -Name 'Get-ManagedServiceHealthIssues')
+    $opsSnapshotResult = & {
+        . ([scriptblock]::Create($opsHealthText))
+        function Get-Service {
+            param($Name, $DisplayName)
+            if ($Name -eq 'SvcA') { [pscustomobject]@{ Name = 'SvcA'; Status = [System.ServiceProcess.ServiceControllerStatus]::Stopped } }
+            if ($Name -eq 'SvcP') { [pscustomobject]@{ Name = 'SvcP'; Status = [System.ServiceProcess.ServiceControllerStatus]::Paused } }
+        }
+        function Get-BRAVOServiceStartMode { param($Service) [pscustomobject]@{ StartMode = 'Disabled' } }
+        function Test-BRAVOSettingEnabled { param($Value) [bool]$Value }
+        function Get-BRAVOWmiInstance { param($ClassName) }
+        function Read-BRAVOServiceQuiescenceState { }
+        function Write-HealthLog { param($Message, $Level) }
+        $maintenanceSettings = @{ Services = @{ BravoName = 'SvcA'; ExchangeApiName = 'SvcB'; BravoWebEnabled = $true; BravoWebCandidates = @('SvcP') } }
+        $snapshot = @(Get-BRAVOManagedServiceStatusSnapshot)
+        # Та сама відсутня служба для Health: не проблема.
+        $backupMonitoring = @{}
+        $maintenanceSettings = @{ Services = @{ BravoName = 'SvcB'; ExchangeApiName = ''; BravoWebEnabled = $false } }
+        [pscustomobject]@{
+            Json = (ConvertTo-Json -InputObject $snapshot -Compress)
+            AbsentIssues = @(Get-ManagedServiceHealthIssues).Count
+        }
+    }
     Test-BRAVOCondition -Condition (
-        $opsSnapshotJson -ceq '[{"name":"SvcA","status":"stopped","startMode":"Disabled"},{"name":"SvcB","status":"unknown","startMode":"Unknown"}]'
-    ) -Name 'Operations/ServiceSnapshotShape' -Failure "форма знімка служб: $opsSnapshotJson"
+        $opsSnapshotResult.Json -ceq '[{"name":"SvcA","status":"stopped","startMode":"Disabled"},{"name":"SvcP","status":"unknown","startMode":"Disabled"}]'
+    ) -Name 'Operations/ServiceSnapshotShape' -Failure "встановлені служби (зокрема зі станом unknown) є у знімку, не встановленої немає: $($opsSnapshotResult.Json)"
+    Test-BRAVOCondition -Condition ($opsSnapshotResult.AbsentIssues -eq 0) `
+        -Name 'Operations/AbsentServiceIsNotHealthIssue' `
+        -Failure "знімок опускає не встановлену службу лише доти, доки Health не вважає це проблемою; issue: $($opsSnapshotResult.AbsentIssues)"
     Remove-Item -Path function:Get-BRAVOOpsSelfTestFunctionText -Force -ErrorAction SilentlyContinue
     } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Operations/EventShapeAdditiveFields' } }
 
@@ -2575,6 +2592,65 @@ Invoke-ChainProbe -Root $Root -Modules $Modules -Commands $Commands
     ) -Name 'Operations/ApiKeyFetchIsSerialized' `
       -Failure "під локом сховище перечитується, а без локу GET не виконується: reread=$rereadKey locked=$lockedKey запитів=$($global:BRAVOOpsSelfTestHttpCalls.Count)"
     Remove-Variable -Name BRAVOOpsSelfTestKeyReads -Scope Global -Force -ErrorAction SilentlyContinue
+
+    # Прогін heartbeat без надсилання лишає рядок у журналі щоразу.
+    Set-BRAVOOpsSelfTestStateDirectory -Directory (Join-Path $opsSelfTestRoot 'HeartbeatExplainsSkip')
+    $global:BRAVOOpsSelfTestHttpQueue.Clear()
+    $global:BRAVOOpsSelfTestCredentialStore = @{}
+    $skipLog = Start-BRAVOOpsSelfTestLogCapture
+    foreach ($skipRun in 1, 2) {
+        Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+    }
+    $skipNoKey = @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $skipLog -Level 'INFO' | Where-Object { $_ -like '*Heartbeat не надіслано: API-ключа*' }).Count
+    $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+    Send-BRAVOOperationsEvent -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets `
+        -InstitutionCode 'INST1' -Category 'health' -Severity 'WARNING' -Message 'queued'
+    $skipDrain = 0
+    foreach ($skipStatus in @(0, 401)) {
+        $global:BRAVOOpsSelfTestCredentialStore = @{ 'OpsSelfTestApiKey' = 'valid-api-key' }
+        $global:BRAVOOpsSelfTestHttpQueue.Clear()
+        if ($skipStatus -eq 0) { Enqueue-BRAVOOpsSelfTestHttpNetworkError } else { Enqueue-BRAVOOpsSelfTestHttpError -StatusCode $skipStatus }
+        Get-ChildItem -LiteralPath (Join-Path $opsSelfTestRoot 'HeartbeatExplainsSkip\Outbox') -Filter '*.json' -File | ForEach-Object {
+            $skipItem = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($_.FullName))
+            $skipItem.NextRetryAtUtc = (Get-Date).ToUniversalTime().AddMinutes(-1).ToString('o')
+            [IO.File]::WriteAllText($_.FullName, (ConvertTo-Json -InputObject $skipItem -Depth 8), (New-Object Text.UTF8Encoding($false)))
+        }
+        $skipLog = Start-BRAVOOpsSelfTestLogCapture
+        Send-BRAVOOperationsHeartbeat -OperationsReportingSettings $opsSettings -CredentialTargets $opsCredentialTargets -InstitutionCode 'INST1'
+        $skipDrain += @(Get-BRAVOOpsSelfTestCapturedMessage -LogPath $skipLog -Level 'INFO' | Where-Object { $_ -like '*Heartbeat не надіслано: відправлення черги*' }).Count
+    }
+    Test-BRAVOCondition -Condition ($skipNoKey -eq 2 -and $skipDrain -eq 2) -Name 'Operations/HeartbeatSkipIsAlwaysLogged' `
+        -Failure "рядок на кожен прогін без надсилання: без ключа $skipNoKey з 2, transient/unauthorized дренаж $skipDrain з 2"
+
+    # Дія heartbeat-завдання для діагностики й оновлювача не "Unknown". Окремий
+    # runspace: перевірку ACL шляху тут підмінено, щоб читався param() скрипта.
+    $taskScan = [PowerShell]::Create()
+    try {
+        [void]$taskScan.AddScript({
+                param($Root)
+                $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File "' + (Join-Path $Root 'BRAVO_OPERATIONS_HEARTBEAT.ps1') + '" -NoPause'
+                $task = [pscustomobject]@{ Path = '\BRAVO\BRAVO_OPERATIONS_HEARTBEAT'; Xml = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>' +
+                        [Security.SecurityElement]::Escape($exe) + '</Command><Arguments>' + [Security.SecurityElement]::Escape($arguments) + '</Arguments></Exec></Actions></Task>' }
+                $folder = [pscustomobject]@{ Path = '\BRAVO'; Tasks = @($task) }
+                Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetTasks -Value { param($flags) , @($this.Tasks) }
+                Add-Member -InputObject $folder -MemberType ScriptMethod -Name GetFolders -Value { param($flags) , @() }
+
+                . (Join-Path $Root 'deploy\BRAVO.Deploy.ReleaseGate.ps1')
+                $deploy = Get-BRAVODeployTaskConfigPathReport -StagedRoot $Root -RuntimeRoot $Root -TaskPath '\BRAVO\' -RootFolder $folder
+                'deploy=' + (@($deploy.Items | ForEach-Object { $_.Kind }) -join '+') + ';problems=' + @($deploy.Problems).Count
+
+                $module = Import-Module -Name (Join-Path $Root 'modules\BRAVO.SchedulerDiagnostics\BRAVO.SchedulerDiagnostics.psd1') -PassThru
+                & $module { Set-Item -Path function:script:Test-BRAVOTaskLocalPathSafe -Value { param($Path, $TrustedRoot) [pscustomobject]@{ Safe = $true; Reason = $null } } }
+                $report = Get-BRAVOLegacyConfigPathTaskReport -TaskFolder $folder -LegacyConfigurationValidator { } -TrustedRuntimeRoot $Root
+                'diagnose=' + (@($report.Findings | ForEach-Object { $_.Status }) -join '+')
+            }).AddArgument($root)
+        $taskScanResult = @($taskScan.Invoke()) -join ';'
+    } finally {
+        $taskScan.Dispose()
+    }
+    Test-BRAVOCondition -Condition ($taskScanResult -eq 'deploy=None;problems=0;diagnose=NoConfigPath') `
+        -Name 'Operations/HeartbeatTaskConfigPathIsClassified' -Failure "heartbeat-завдання: $taskScanResult"
 
     # ---------------------------------------------------------------
     # Прибирання: зняти всі self-test overrides з function:-drive (той

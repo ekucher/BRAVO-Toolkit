@@ -11,6 +11,8 @@
   `exitCode`; знімок служб — `name`, `status`, `startMode`; усі події `-SyncBAZA`, зокрема ранні виходи, —
   `syncBaza=true`; події й heartbeat — `serverProfile` (`working-hours` / `always-on`). Поля додаткові: елементи, що вже лежать у черзі, надсилаються як є. Self-test:
   `Operations/EventEnvelopeCarriesVersionAndOldItemsStillDrain`, `Operations/ServiceSnapshotShape`.
+- **Fix: Operations: кожен прогін heartbeat без надсилання пише причину в журнал**, а знімок служб не містить не
+  встановлених служб. Self-test: `Operations/HeartbeatSkipIsAlwaysLogged`, `Operations/ServiceSnapshotShape`.
 - **Fix: Operations: heartbeat не ставиться в локальну чергу** (накопичення витісняло б події копій); запити з
   секретними заголовками не виконують редиректів; отримання API-ключа захищене міжпроцесним локом, щоб два
   процеси не скасовували ключі один одного. Self-test: `Operations/HeartbeatIsNeverQueued`,

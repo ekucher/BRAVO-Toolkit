@@ -2346,6 +2346,10 @@ function Send-BRAVOOperationsHeartbeat {
         # запізнілий нічого не дає, а накопичення за тривалої недоступності чи
         # pending витісняло б із черги (ліміт 500) події копій.
         if ([string]::IsNullOrWhiteSpace($apiKey)) {
+            # Без дроселювання: heartbeat — окремий прогін, і оператор має
+            # бачити в його журналі, чим він закінчився.
+            Write-BRAVOOperationsLog -Level 'INFO' `
+                -Message 'Heartbeat не надіслано: API-ключа ще немає (сервер очікує підтвердження в Operations, або причина — у рядках вище чи в попередніх прогонах)'
             return
         }
 
@@ -2371,6 +2375,8 @@ function Send-BRAVOOperationsHeartbeat {
         Add-BRAVOOperationsServerContext -Body $requestBody -BravoVersion $BravoVersion
 
         if ($drainOutcome -eq 'transient' -or $drainOutcome -eq 'unauthorized') {
+            Write-BRAVOOperationsLog -Level 'INFO' `
+                -Message "Heartbeat не надіслано: відправлення черги Operations перервано ($drainOutcome)"
             return
         }
 
