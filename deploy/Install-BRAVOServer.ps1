@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [string]$RuntimeRoot = 'C:\Program Files\BRAVO-Toolkit',
-    [string]$Tag = 'v5.2.4',
+    # Обов'язковий: типової версії немає, щоб не поставити застарілу.
+    [string]$Tag = '',
     [string]$ZipPath,
     # Застарілий (#545): staging завжди приватний каталог (New-BRAVOInstallPrivateDirectory),
     # значення ігнорується з попередженням. Параметр лишено для сумісності команд.
@@ -30,7 +31,7 @@ param(
 # сервер: завантажити артефакт релізу, звірити SHA-256, розгорнути в порожній
 # каталог і довести цілісність комплекту.
 #
-# Це НЕ P3.2a (ROADMAP.md) і не оновлення. Для переходу 5.2.3 -> 5.2.4
+# Це НЕ P3.2a (ROADMAP.md) і не оновлення. Для оновлення
 # використовуйте Update-BRAVOServer.ps1; для переходу з лінії 4.2 —
 # docs\BRAVO_42_TO_524_MIGRATION_20260913.md (цей скрипт виконує її розділ 6).
 #
@@ -452,6 +453,10 @@ function Assert-BRAVOInstallBackupDestinationEffective {
 }
 
 try {
+if ([string]::IsNullOrWhiteSpace($Tag)) {
+    throw ('Не задано -Tag: вкажіть версію, яку встановлюєте, наприклад ' +
+        '.\Install-BRAVOServer.ps1 -Tag v5.3.0. Нічого не змінено.')
+}
 $targetVersion = $Tag.TrimStart('v')
 
 # Політика "який артефакт можна розгортати" спільна з Update-BRAVOServer.ps1 і
