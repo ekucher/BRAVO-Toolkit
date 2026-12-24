@@ -34729,6 +34729,32 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
         -Name "BootRestore/StartTypeClassificationMatrix" `
         -Failure "HoldServices: Automatic->SetDelayedAuto, delayed->None, Manual->SkippedNotAutomatic, відсутня->NotFound; None: delayed->SetAuto (відкат лише власної зміни), решта->None. Отримано: Hold=$($bootRestoreStartTypeProbe.HoldActions -join ';') None=$($bootRestoreStartTypeProbe.NoneActions -join ';')"
 
+    # --- BootRestore/HoldServicesIncludesBravoWeb: BRAVO Web залежить від BRAVO,
+    # тож без затримки Windows підіймає BRAVO раніше за Recovery. На 24/7 її
+    # тип запуску не чіпається.
+    $bootRestoreNamesModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $systemSourceTextForScheduler `
+        -FunctionNames @('Get-BRAVOServiceRecoveryManagedServiceNames', 'Get-BRAVOBootRestoreServiceNames')
+    $bootRestoreNames = & $bootRestoreNamesModule {
+        $services = @{ BravoName = 'BRAVO'; ExchangeApiName = 'exchangAPI'; BravoWebEnabled = $true }
+        $servicesWebOff = @{ BravoName = 'BRAVO'; ExchangeApiName = 'exchangAPI'; BravoWebEnabled = $false }
+        $discovery = [pscustomobject]@{ WebServiceName = 'Apache2.4' }
+        @(
+            (@(Get-BRAVOBootRestoreServiceNames -ServicesSettings $services -DiscoveryResult $discovery -HoldServices $true) -join ',')
+            (@(Get-BRAVOBootRestoreServiceNames -ServicesSettings $services -DiscoveryResult $discovery -HoldServices $false) -join ',')
+            (@(Get-BRAVOBootRestoreServiceNames -ServicesSettings $servicesWebOff -DiscoveryResult $discovery -HoldServices $true) -join ',')
+            (@(Get-BRAVOBootRestoreServiceNames -ServicesSettings $services -DiscoveryResult $null -HoldServices $true) -join ',')
+        ) -join '|'
+    }
+    $bootRestoreInstallerText = [IO.File]::ReadAllText((Join-Path $root 'BRAVO_TASKS_INSTALL.ps1'), [Text.Encoding]::UTF8)
+    Test-BRAVOCondition `
+        -Condition (
+            $bootRestoreNames -ceq 'BRAVO,exchangAPI,Apache2.4|BRAVO,exchangAPI|BRAVO,exchangAPI|BRAVO,exchangAPI' -and
+            $bootRestoreInstallerText -match '(?s)\$bootRestoreServiceNames = @\(Get-BRAVOBootRestoreServiceNames.{0,400}?-HoldServices \$bootRestoreHoldServices\).{0,200}?-ServiceNames \$bootRestoreServiceNames'
+        ) `
+        -Name "BootRestore/HoldServicesIncludesBravoWeb" `
+        -Failure "HoldServices має узгоджувати тип запуску BRAVO Web, None — ні: $bootRestoreNames"
+
     # --- BootRestore/ToctouBarriersExemptBootProfile: обидва P0 TOCTOU-бар'єри
     # Maintenance мають пропускати boot-recovery профілю робочого часу
     # ($bootRestoreIgnoresWindow) — інакше boot-реставрація, легітимно
