@@ -12,10 +12,14 @@
 #
 # Два споживачі state: BRAVO_RESTORE_TEST.ps1 пише після кожного прогону,
 # BRAVO_HEALTH (крок «Відновлюваність») читає і оцінює вік. Політика
-# «LastVerifiedAt оновлюється ЛИШЕ повністю чистим прогоном (0 FAIL і
-# 0 WARN)» реалізована тут в одному місці: WARN означає «частину
+# «LastVerifiedAt оновлюється ЛИШЕ прогоном, що перевірив усе, що є в
+# generation» реалізована тут в одному місці
+# (Test-BRAVORestoreDrillVerificationSucceeded): WARN означає «частину
 # компонентів не перевірено», і такий прогін не має скидати вік
-# останньої ДОВЕДЕНОЇ верифікації.
+# останньої ДОВЕДЕНОЇ верифікації. Єдиний виняток — WARN про компонент,
+# якого в generation законно немає через порожнє джерело (EmptySource,
+# #301): перевіряти там нічого, тож вік верифікації оновлюється, а
+# попередження лишається видимим (код 10, сповіщення).
 
 Set-StrictMode -Version 2.0
 
@@ -23,6 +27,11 @@ Set-StrictMode -Version 2.0
 # має власний session state, тому імпорт у викликача тут не гарантований.
 $diskSpaceManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.DiskSpace\BRAVO.DiskSpace.psd1'
 Import-Module -Name $diskSpaceManifest -ErrorAction Stop
+
+# Get-BRAVOGenerationComponentPresence (склад generation за manifest) — з тієї
+# самої причини імпортується тут, а не очікується від викликача.
+$archiveHelpersManifest = Join-Path (Split-Path $PSScriptRoot -Parent) 'BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psd1'
+Import-Module -Name $archiveHelpersManifest -ErrorAction Stop
 
 $script:RestoreVerifyStateSchemaVersion = 1
 
@@ -80,7 +89,7 @@ function Save-BRAVORestoreVerifyState {
     # запису не лишає частковий файл поверх валідного попереднього.
     #
     # LastVerifiedAt: оновлюється значенням RunAt ЛИШЕ коли
-    # -VerificationSucceeded (0 FAIL і 0 WARN у прогоні drill); інакше
+    # -VerificationSucceeded (Test-BRAVORestoreDrillVerificationSucceeded); інакше
     # переноситься з попереднього стану — слабший результат не скидає вік
     # останньої доведеної верифікації (та сама філософія, що заборона
     # перезапису термінального стану слабшим).
@@ -273,6 +282,107 @@ function Select-BRAVORestoreDrillRoot {
         return [pscustomobject]@{ Root = $backupDrillRoot; Fallback = $true; Detail = $null }
     }
     return (& $none "$($system.Detail) Резервний каталог $($backupDrillRoot): $($fallback.Detail)")
+}
+
+function Resolve-BRAVORestoreDrillComponentPlan {
+    # Що restore drill робить із кожним увімкненим компонентом для САМЕ ЦІЄЇ
+    # generation. У 5.3 generation буває COMPLETE без увімкненого компонента
+    # (#282 NotInstalled, #301 EmptySource); причину фіксує manifest у
+    # componentScope (Get-BRAVOGenerationComponentPresence, BRAVO.ArchiveHelpers).
+    #
+    #   компонент є в generation                  -> Verify (звичайна перевірка)
+    #   немає, componentScope = NotInstalled       -> Skip   (SKIPPED, не помилка)
+    #   немає, componentScope = EmptySource        -> Warn   (дані могли зникнути)
+    #   немає без такої причини / без componentScope -> Fail (як до 5.3)
+    #   явний -Component X, якого немає            -> Fail   (керована відмова)
+    #   не лишилось жодного компонента для перевірки -> Fail (не успіх)
+    #
+    # Сумнів ніколи не стає успіхом: Skip/Warn можливі лише за точної
+    # причини в manifest САМЕ цієї generation.
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object]$Manifest,
+        [string[]]$ComponentTypes = @(),
+        [bool]$ExplicitComponent
+    )
+
+    $generationId = ''
+    if ($null -ne $Manifest -and $null -ne $Manifest.PSObject.Properties['generationId']) {
+        $generationId = [string]$Manifest.generationId
+    }
+    $plan = @()
+    foreach ($componentType in @($ComponentTypes | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+        $presence = Get-BRAVOGenerationComponentPresence -Manifest $Manifest -Component $componentType
+        $action = 'Fail'
+        $detail = "generation не містить component $componentType"
+        if ($presence.Present) {
+            $action = 'Verify'
+            $detail = $null
+        } elseif ($null -ne $presence.AbsenceReason) {
+            $reasonText = if ($presence.AbsenceReason -ceq 'NotInstalled') {
+                "на момент цієї копії компонент не був встановлений на сервері (componentScope: NotInstalled)"
+            } else {
+                "на момент цієї копії каталог джерела був порожній (componentScope: EmptySource)"
+            }
+            if ($ExplicitComponent) {
+                $detail = "компонент $componentType запитано явно (-Component), але generation $generationId його не містить: $reasonText. " +
+                    "Оберіть старішу generation, де він є (-GenerationId), або запустіть перевірку без -Component"
+            } elseif ($presence.AbsenceReason -ceq 'NotInstalled') {
+                $action = 'Skip'
+                $detail = "не перевіряється: $reasonText"
+            } else {
+                $action = 'Warn'
+                $detail = "архіву в generation $generationId немає: $reasonText. Якщо дані мали бути — вони могли зникнути: " +
+                    "перевірте каталог джерела; старіші копії компонента — BRAVO_DATA_RESTORE.ps1 -ListGenerations"
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace([string]$presence.ScopeValue)) {
+            $detail += " (componentScope: $($presence.ScopeValue) — це не підтверджена причина відсутності)"
+        } else {
+            $detail += ' (manifest не пояснює його відсутність)'
+        }
+        $plan += [pscustomobject]@{
+            Component = [string]$componentType
+            Action = $action
+            ScopeReason = $(if ($action -in @('Skip', 'Warn')) { [string]$presence.AbsenceReason } else { $null })
+            Detail = $detail
+        }
+    }
+    if ($plan.Count -gt 0 -and
+        @($plan | Where-Object { $_.Action -eq 'Verify' -or $_.Action -eq 'Fail' }).Count -eq 0) {
+        $plan += [pscustomobject]@{
+            Component = 'Generation'
+            Action = 'Fail'
+            ScopeReason = $null
+            Detail = "у generation $generationId не лишилось жодного компонента для перевірки — відновлюваність не підтверджена"
+        }
+    }
+    return @($plan)
+}
+
+function Test-BRAVORestoreDrillVerificationSucceeded {
+    # Чи оновлює прогін drill LastVerifiedAt: жодного FAIL, щонайменше один
+    # PASS і жодного WARN, крім WARN про законно відсутній через порожнє
+    # джерело компонент (ScopeReason = EmptySource). Без цього винятку
+    # сервер із порожнім каталогом компонента ніколи не оновив би вік
+    # верифікації, і Health тримав би «застарілу перевірку» вічно, хоча все,
+    # що є в generation, перевірено. SKIPPED на результат не впливає.
+    [CmdletBinding()]
+    param(
+        [AllowNull()][object[]]$Results
+    )
+
+    $passCount = 0
+    foreach ($result in @($Results | Where-Object { $null -ne $_ })) {
+        $status = [string]$result.Status
+        if ($status -ceq 'PASS') { $passCount++; continue }
+        if ($status -ceq 'SKIPPED') { continue }
+        if ($status -ceq 'WARN') {
+            $scopeReasonProperty = $result.PSObject.Properties['ScopeReason']
+            if ($null -ne $scopeReasonProperty -and [string]$scopeReasonProperty.Value -ceq 'EmptySource') { continue }
+        }
+        return $false
+    }
+    return ($passCount -gt 0)
 }
 
 function Get-BRAVORestoreVerifyHealthIssue {

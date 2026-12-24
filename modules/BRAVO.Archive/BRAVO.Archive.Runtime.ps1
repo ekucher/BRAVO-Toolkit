@@ -2025,6 +2025,84 @@ function Remove-BRAVOExpiredBackupGenerations {
             $hashStageElapsed = $hashStageStopwatch.Elapsed
         }
 
+        # Захист останніх копій компонента (5.3). Generation тепер буває
+        # COMPLETE без увімкненого компонента (#282 не встановлений, #301
+        # порожнє джерело), тож N найновіших захищених копій можуть не
+        # містити його зовсім. Без цього блоку retention з часом видалив би
+        # останні копії, де компонент ще є (у 5.2.7 порожнє джерело валило
+        # прогін, і retention не запускався). Правило: для кожного
+        # увімкненого компонента, якого в захищених копіях менше за N,
+        # зберігаються найновіші generation з його архівом, що пройшов
+        # SHA512, — доки разом не набереться N (той самий
+        # minimumRetainedVerifiedBackups, що й для комплекту в цілому).
+        # Хешується лише архів цього компонента. Якщо компонента немає в
+        # жодній наявній generation (каталог порожній від початку), блок
+        # нічого не зберігає і не хешує: диск через нього не росте.
+        # Причина відсутності значення не має: сумнів трактується на користь
+        # збереження копії.
+        $componentGuardReasons = @{}
+        if ($hashVerificationNeeded -and $protectedGenerationIds.Count -ge $minimumRetainedCount) {
+            $guardComponentTypes = @()
+            if ($null -ne $ArchiveDefinitions -and $ArchiveDefinitions.Count -gt 0) {
+                foreach ($guardDefinition in @($ArchiveDefinitions | Where-Object { $null -ne $_ })) {
+                    $guardEnabled = $null
+                    if ($guardDefinition -is [System.Collections.IDictionary]) {
+                        if ($guardDefinition.Contains('Enabled')) { $guardEnabled = $guardDefinition['Enabled'] }
+                    } elseif ($null -ne $guardDefinition.PSObject.Properties['Enabled']) {
+                        $guardEnabled = $guardDefinition.PSObject.Properties['Enabled'].Value
+                    }
+                    # Явно вимкнений компонент зберігається лише за строком (як
+                    # і раніше); без прапорця — вважається увімкненим.
+                    if ($null -ne $guardEnabled -and -not [bool]$guardEnabled) { continue }
+                    if (-not [string]::IsNullOrWhiteSpace([string]$guardDefinition.Type)) {
+                        $guardComponentTypes += [string]$guardDefinition.Type
+                    }
+                }
+            } else {
+                foreach ($record in $hashCandidateRecords) {
+                    $guardComponentTypes += @($record.Manifest.components.PSObject.Properties | ForEach-Object { [string]$_.Name })
+                }
+            }
+            $guardComponentTypes = @($guardComponentTypes | Sort-Object -Unique)
+            $protectedRecords = @($hashCandidateRecords | Where-Object { $_.GenerationId -in $protectedGenerationIds })
+            foreach ($guardComponentType in $guardComponentTypes) {
+                $coveredCount = 0
+                $absenceNote = $null
+                foreach ($record in $protectedRecords) {
+                    $presence = Get-BRAVOGenerationComponentPresence -Manifest $record.Manifest -Component $guardComponentType
+                    if ($presence.Complete) { $coveredCount++; continue }
+                    if ($null -eq $absenceNote) {
+                        $absenceNote = if ($null -ne $presence.AbsenceReason) { [string]$presence.AbsenceReason } else { 'причину manifest не фіксує' }
+                    }
+                }
+                if ($coveredCount -ge $minimumRetainedCount) { continue }
+                foreach ($record in $hashCandidateRecords) {
+                    if ($coveredCount -ge $minimumRetainedCount) { break }
+                    if ($record.GenerationId -in $protectedGenerationIds) { continue }
+                    $presence = Get-BRAVOGenerationComponentPresence -Manifest $record.Manifest -Component $guardComponentType
+                    if (-not $presence.Complete) { continue }
+                    $guardComponentState = @($record.Manifest.components.PSObject.Properties | Where-Object {
+                        [string]::Equals($_.Name, $guardComponentType, [StringComparison]::OrdinalIgnoreCase)
+                    } | Select-Object -First 1)[0].Value
+                    $guardComponents = New-Object psobject
+                    Add-Member -InputObject $guardComponents -MemberType NoteProperty -Name $guardComponentType -Value $guardComponentState
+                    $guardManifest = [pscustomobject]@{ status = 'COMPLETE'; components = $guardComponents }
+                    if (-not (Test-BRAVOGenerationManifestVerified -Manifest $guardManifest)) {
+                        Write-BRAVOLog -Component 'CLEANUP' -Message (
+                            "Retention: generation $($record.GenerationId) — архів компонента $guardComponentType не пройшов " +
+                            "SHA512 і не рахується серед його останніх копій; шукаю старішу"
+                        ) -Level 'WARNING'
+                        continue
+                    }
+                    $coveredCount++
+                    if (-not $componentGuardReasons.ContainsKey($record.GenerationId)) {
+                        $componentGuardReasons[$record.GenerationId] = @()
+                    }
+                    $componentGuardReasons[$record.GenerationId] += ("{0} ({1})" -f $guardComponentType, $absenceNote)
+                }
+            }
+        }
+
         foreach ($record in @($records | Sort-Object StartedAt)) {
             if ($record.GenerationId -eq $CurrentGenerationId) { continue }
             if ($record.UnresolvedTypes.Count -gt 0) { continue }
@@ -2052,6 +2130,14 @@ function Remove-BRAVOExpiredBackupGenerations {
                         "Резервна копія $($record.GenerationId): строк зберігання минув, але перевірених копій " +
                         "($($protectedGenerationIds.Count)) менше за $minimumRetainedCount. Retention її не чіпає"
                     ) -Level 'WARNING'
+                }
+                if ($deleteGeneration -and $componentGuardReasons.ContainsKey($record.GenerationId)) {
+                    $deleteGeneration = $false
+                    Write-BRAVOLog -Component 'CLEANUP' -Message (
+                        "Резервна копія $($record.GenerationId): строк зберігання минув, але це одна з $minimumRetainedCount " +
+                        "найновіших перевірених копій компонента, якого немає в новіших захищених копіях: " +
+                        "$($componentGuardReasons[$record.GenerationId] -join ', '). Retention її не чіпає"
+                    ) -Level 'INFO'
                 }
             } elseif ($record.Status -eq 'FAILED' -or $record.Status -eq 'INCOMPLETE') {
                 $deleteGeneration = [bool]$enableFailedArchiveDeletion -and
