@@ -829,6 +829,65 @@ try {
     Remove-Item -LiteralPath $busyWaitScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/OriginalExceptionMessageNotLost' } }
+if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/OperationsHeartbeatSchedule') { try {
+# schedulerSettings.OperationsHeartbeat: увімкнений лише разом з
+# operationsReportingSettings.Enabled; інтервал 5..60 хв, дефолт 30. Той самий
+# герметичний патерн, що й BusyWaitMinutes вище.
+$heartbeatScenarioRoot = Join-Path ([IO.Path]::GetTempPath()) `
+    ("BRAVO_HEARTBEAT_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+try {
+    $heartbeatBackupDir = Join-Path $heartbeatScenarioRoot 'SITE_DEFAULT'
+    [void][IO.Directory]::CreateDirectory($heartbeatBackupDir)
+    $heartbeatProbeCommand = (
+        "try { " +
+        "Set-StrictMode -Version 2.0; " +
+        ". '$root\BRAVO_CONFIG_LOADER.ps1'; " +
+        "[void](Import-BravoConfiguration -ConfigRoot '$heartbeatScenarioRoot' -RuntimeRoot '$root' 3>`$null); " +
+        "`$node = `$global:schedulerSettings.OperationsHeartbeat; " +
+        "'VALUE=' + [string]`$node.Enabled + '/' + [string]`$node.RepeatEveryMinutes + '/' + `$node.TaskName + '/' + (Split-Path `$node.ScriptPath -Leaf) " +
+        "} catch { 'CHILD-ERROR: ' + `$_.Exception.Message }"
+    )
+    $heartbeatKitText = (Get-BRAVOSelfTestLegacyConfigText).Replace(
+        '    BackupRoot    = ""', "    BackupRoot    = '$($heartbeatBackupDir.Replace("'", "''"))'")
+    $heartbeatSuffix = '/BRAVO_OPERATIONS_HEARTBEAT/BRAVO_OPERATIONS_HEARTBEAT.ps1'
+    $heartbeatCases = @(
+        @{ Name = 'LegacyConfigWithoutKeysStaysDisabled'; Append = '$global:operationsReportingSettings = $null'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ReportingDisabled'; Append = '$global:operationsReportingSettings = @{ Enabled = $false }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ReportingEnabled'; Append = '$global:operationsReportingSettings = @{ Enabled = $true }'; Expected = 'VALUE=True/30' },
+        @{ Name = 'StringFalseStaysDisabled'; Append = '$global:operationsReportingSettings = @{ Enabled = ''false'' }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ValidInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 15 }'; Expected = 'VALUE=False/15' },
+        @{ Name = 'NonNumericInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = ''abc'' }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'ZeroInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 0 }'; Expected = 'VALUE=False/30' },
+        @{ Name = 'TooLongInterval'; Append = '$global:schedulerSettings.OperationsHeartbeat = @{ RepeatEveryMinutes = 120 }'; Expected = 'VALUE=False/30' }
+    )
+    foreach ($heartbeatCase in $heartbeatCases) {
+        [IO.File]::WriteAllText(
+            (Join-Path $heartbeatScenarioRoot 'BRAVO.config'),
+            ($heartbeatKitText + "`r`n" + [string]$heartbeatCase.Append + "`r`n"),
+            (New-Object System.Text.UTF8Encoding $false))
+        $heartbeatProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $heartbeatProbeCommand)
+        Test-BRAVOCondition `
+            -Condition ($heartbeatProbe.Contains([string]$heartbeatCase.Expected + $heartbeatSuffix)) `
+            -Name ('ConfigLoader/OperationsHeartbeat' + [string]$heartbeatCase.Name) `
+            -Failure "очікувалося $($heartbeatCase.Expected); отримано: $heartbeatProbe"
+    }
+    # Без BRAVO.config: увімкнення й інтервал із BRAVO.local.config.
+    Remove-Item -LiteralPath (Join-Path $heartbeatScenarioRoot 'BRAVO.config') -Force
+    [IO.File]::WriteAllText(
+        (Join-Path $heartbeatScenarioRoot 'BRAVO.local.config'),
+        ("@{`r`n    'pathSettings.BackupRoot' = '$($heartbeatBackupDir.Replace("'", "''"))'`r`n" +
+            "    'operationsReportingSettings.Enabled' = `$true`r`n" +
+            "    'schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes' = 20`r`n}`r`n"),
+        (New-Object System.Text.UTF8Encoding $false))
+    $heartbeatProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $heartbeatProbeCommand)
+    Test-BRAVOCondition `
+        -Condition ($heartbeatProbe.Contains('VALUE=True/20' + $heartbeatSuffix)) `
+        -Name 'ConfigLoader/OperationsHeartbeatLocalOverride' `
+        -Failure "BRAVO.local.config мусить вмикати heartbeat і задавати інтервал; отримано: $heartbeatProbe"
+} finally {
+    Remove-Item -LiteralPath $heartbeatScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/OperationsHeartbeatSchedule' } }
 if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/NoConfigAutoDerivedPathSucceedsAsSynthetic') { try {
 
 # ============================================================
@@ -2350,7 +2409,9 @@ try {
         'componentSettings.Synchronization.Exclusions',
         # #560: політика щодо віртуальних файлів Cloud Files у джерелі
         # бекапу — новий канонічний лист після заморожування фікстури.
-        'backupConsistency.CloudPlaceholderPolicy'
+        'backupConsistency.CloudPlaceholderPolicy',
+        # Heartbeat в Operations: новий вузол планувальника (інтервал).
+        'schedulerSettings.OperationsHeartbeat'
     )
     $parityAdditiveAbsenceSuffix = ' : відсутнє в BRAVO.config'
     $parityDiffs = @(@($parityDiffsList.ToArray()) | Where-Object {
@@ -3383,6 +3444,64 @@ try {
         -Name "ConfigLoader/MalformedLocalConfigEmptyKeyFailsClosed" `
         -Failure "BRAVO.local.config з порожнім ключем поруч із валідним override мусить fail closed ЦІЛИМ шаром (атомарно) — сусідній archiveRetentionDays=999 НЕ повинен потрапити в ефективний `$global:-стан; отримано: $malformedEmptyKeyResult"
 }
+
+# ============================================================
+# Проігнорований BRAVO.config без BRAVO.local.config має бути видимим у
+# журналах і звіті Health (LegacyConfigIgnoredWarning).
+# ============================================================
+$legacyIgnoredRoot = Join-Path ([IO.Path]::GetTempPath()) `
+    ("BRAVO_LEGACY_IGNORED_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+try {
+    # Без BRAVO.local.config корінь LIMS береться лише зі служби BRAVO —
+    # її підставляє функція Get-CimInstance у runspace проби (хост без LIMS).
+    $legacyIgnoredLims = Join-Path $legacyIgnoredRoot 'LIMS'
+    [void][IO.Directory]::CreateDirectory($legacyIgnoredLims)
+    $legacyIgnoredService = "function global:Get-CimInstance { param(`$ClassName, `$Namespace, `$Filter) " +
+        "if (`$ClassName -eq 'Win32_Service') { [pscustomobject]@{ Name = 'BRAVO'; DisplayName = 'BRAVO Service'; State = 'Running'; StartMode = 'Auto'; PathName = '$legacyIgnoredLims\bravo.exe' } } }; "
+    $legacyIgnoredResults = @(foreach ($legacyIgnoredCase in @('legacy', 'legacy+local', 'none', 'local')) {
+        $caseRoot = Join-Path $legacyIgnoredRoot $legacyIgnoredCase
+        [void][IO.Directory]::CreateDirectory($caseRoot)
+        if ($legacyIgnoredCase -like 'legacy*') {
+            [IO.File]::WriteAllText((Join-Path $caseRoot 'BRAVO.config'), "throw 'BRAVO.config не мав виконуватися'`r`n", (New-Object System.Text.UTF8Encoding $true))
+        }
+        if ($legacyIgnoredCase -like '*local') {
+            [IO.File]::WriteAllText((Join-Path $caseRoot 'BRAVO.local.config'), "@{}`r`n", (New-Object System.Text.UTF8Encoding $false))
+        }
+        $caseProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command (
+            $legacyIgnoredService +
+            "try { Set-StrictMode -Version 2.0; . '$root\BRAVO_CONFIG_LOADER.ps1'; " +
+            "[void](Import-BravoConfiguration -ConfigRoot '$caseRoot' -RuntimeRoot '$root' -DisallowLegacyPrimaryAutoDetect 3>`$null); " +
+            "'RESULT=' + [bool]`$global:BravoConfigurationMetadata.LegacyConfigIgnoredWarning " +
+            "} catch { 'CHILD-ERROR: ' + `$_.Exception.Message }"))
+        "$($legacyIgnoredCase):$($caseProbe.Trim())"
+    }) -join ';'
+    Test-BRAVOCondition `
+        -Condition ($legacyIgnoredResults -eq 'legacy:RESULT=True;legacy+local:RESULT=False;none:RESULT=False;local:RESULT=False') `
+        -Name 'ConfigLoader/IgnoredLegacyConfigWarningOnlyWithoutLocalConfig' `
+        -Failure "попередження лише коли BRAVO.config проігноровано й BRAVO.local.config немає; отримано: $legacyIgnoredResults"
+} finally {
+    Remove-Item -LiteralPath $legacyIgnoredRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$legacyIgnoredHealthAst = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $root 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1'), [ref]$null, [ref]$null)
+$legacyIgnoredPlanText = @($legacyIgnoredHealthAst.FindAll({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Get-BRAVOHealthCleanRunNotificationPlan' }, $true))[0].Extent.Text
+$legacyIgnoredPlan = & {
+    . ([scriptblock]::Create($legacyIgnoredPlanText))
+    Get-BRAVOHealthCleanRunNotificationPlan -NotificationMode 'errors_only' -LegacyConfigIgnored $true
+}
+$legacyIgnoredConsumers = @(
+    'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1',
+    'modules\BRAVO.Maintenance\BRAVO.Maintenance.Runtime.ps1',
+    'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1' | Where-Object {
+        -not [IO.File]::ReadAllText((Join-Path $root $_), [Text.Encoding]::UTF8).Contains('$configurationMetadata.LegacyConfigIgnoredWarning')
+    })
+Test-BRAVOCondition `
+    -Condition ($legacyIgnoredPlan.Send -and $legacyIgnoredPlan.Severity -eq 'WARNING' -and $legacyIgnoredConsumers.Count -eq 0) `
+    -Name 'Health/IgnoredLegacyConfigIsReported' `
+    -Failure "Archive, Maintenance і Health мають журналювати LegacyConfigIgnoredWarning, а чистий прогін Health — надсилати WARNING і в errors_only; без споживача: $($legacyIgnoredConsumers -join ', ')"
 
 # --- ConfigLoader/ProbesShareOneChildProcess: усі проби фрагмента досі
 # пройшли через ОДИН дочірній раннер (не в батьківському процесі), кожна

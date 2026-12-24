@@ -343,13 +343,17 @@ function Complete-BRAVODeployQuiesce {
                     $hasFailure = $true
                     $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника в ' + $State.TaskPath + ': ' +
                         ($failed -join '; ') + '. Увімкніть: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $wanted))))
-                    if ($KitState -ne 'Broken') {
-                        $State.EnabledBefore = $wanted
-                        Set-BRAVODeployQuiesceStage -State $State -Stage 'TasksPending'
-                    }
                 } else {
                     $messages.Add((New-BRAVODeployMessage 'Ok' ('завдання Планувальника повернуто (увімкнено: ' + $wanted.Count + ')')))
-                    if ($KitState -ne 'Broken') { Remove-Item -LiteralPath $State.MarkerPath -Force }
+                }
+                if ($KitState -ne 'Broken') {
+                    # Без позначки наступний запуск прийняв би невимкнене за увімкнене оператором.
+                    if ($failed.Count -gt 0 -or $notDisabled.Count -gt 0) {
+                        $State.EnabledBefore = $wanted
+                        Set-BRAVODeployQuiesceStage -State $State -Stage 'TasksPending'
+                    } else {
+                        Remove-Item -LiteralPath $State.MarkerPath -Force
+                    }
                 }
                 if ($KitState -eq 'Broken') {
                     $messages.Add((New-BRAVODeployMessage 'Warning' ('Комплект не підтверджено, тому позначка ' + $State.MarkerPath +
@@ -430,6 +434,8 @@ function Resolve-BRAVODeployInterruptedUpdate {
         # param($Version, $StagedRoot): записана на сервері версія, вища за
         # $Version, або $null.
         [AllowNull()][scriptblock]$NewerVersionCheck,
+        # Реєструє завдання з комплекту в runtime; повертає текст проблеми або $null.
+        [AllowNull()][scriptblock]$TaskRegistration,
         [switch]$ReadOnly
     )
     $messages = New-Object System.Collections.Generic.List[object]
@@ -590,7 +596,14 @@ function Resolve-BRAVODeployInterruptedUpdate {
             return (& $finish $false)
         }
 
-        # BRAVO_SETUP перерваного прогону міг увімкнути вимкнене оператором.
+        # Перерваний прогін міг уже зареєструвати завдання за визначенням нової
+        # версії. Без знімка вимкнене оператором не розрізнити, тож не чіпаємо.
+        $registrationProblem = $null
+        if ($stage -eq 'Replacing' -and $hasSnapshot -and $null -ne $TaskRegistration) {
+            try { $registrationProblem = [string](& $TaskRegistration) } catch { $registrationProblem = $_.Exception.Message }
+        }
+
+        # BRAVO_SETUP цього чи перерваного прогону міг увімкнути вимкнене оператором.
         $notDisabled = @(Disable-BRAVODeployTaskByName -TaskPath $taskPath -Names @(
             Get-BRAVODeployKitTask -TaskPath $taskPath -Names $taskNames |
                 Where-Object { $_.Settings.Enabled -and $namesBefore -contains $_.TaskName -and $enabled -notcontains $_.TaskName } |
@@ -604,6 +617,11 @@ function Resolve-BRAVODeployInterruptedUpdate {
         if ($failed.Count -gt 0) {
             $messages.Add((New-BRAVODeployMessage 'Error' ('НЕ ПОВЕРНУТО завдання Планувальника: ' + ($failed -join '; ') +
                 '. Увімкніть їх і повторіть запуск.')))
+            return (& $finish $false)
+        }
+        if ($registrationProblem) {
+            $messages.Add((New-BRAVODeployMessage 'Error' ('Файли версії ' + $fromVersion + ' на місці, завдання увімкнені, але їх не вдалося ' +
+                'перереєструвати: ' + $registrationProblem + '. Усуньте причину й запустіть скрипт ще раз.')))
             return (& $finish $false)
         }
         Remove-Item -LiteralPath $MarkerPath -Force

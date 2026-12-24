@@ -106,10 +106,12 @@ function Get-BRAVOHealthCleanRunNotificationPlan {
         [bool]$ForceNotification,
         [bool]$NoSlack,
         [string]$NotificationMode,
-        [int]$EmptySourceWarningCount
+        [int]$EmptySourceWarningCount,
+        # Проігнорований BRAVO.config без BRAVO.local.config — той самий WARNING-маршрут.
+        [bool]$LegacyConfigIgnored
     )
 
-    $warned = $EmptySourceWarningCount -gt 0
+    $warned = $EmptySourceWarningCount -gt 0 -or $LegacyConfigIgnored
     $send = (-not $NoSlack) -and (
         (($NotifyOnSuccess -or $ForceNotification) -and $NotificationMode -eq 'all') -or
         ($warned -and @('all', 'errors_only') -contains $NotificationMode)
@@ -185,14 +187,31 @@ function Get-BRAVOHealthCleanRunOperationsVerdict {
 
     $operationsHealthSeverity = 'SUCCESS'
     $operationsHealthMessage = 'Health-перевірка успішна'
+    $operationsHealthExitCode = 0
     if ($ToolIntegrityShouldBlock) {
         $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -ToolIntegrityViolation)
+        $operationsHealthExitCode = Resolve-BRAVOExitCode -ToolIntegrityViolation
         $operationsHealthMessage = 'Health-перевірки без issue, але порушено цілісність комплекту інструментів — результат Health перекривається ToolIntegrityViolation'
     } elseif ($LogWarningCount -gt 0) {
         $operationsHealthSeverity = Get-BRAVOExitCodeSeverity -Code (Resolve-BRAVOExitCode -HasWarnings)
+        $operationsHealthExitCode = Resolve-BRAVOExitCode -HasWarnings
         $operationsHealthMessage = "Health-перевірки без issue, але журнал має попереджень: $LogWarningCount (код завершення 10)"
     }
-    return [pscustomobject]@{ Severity = $operationsHealthSeverity; Message = $operationsHealthMessage }
+    return [pscustomobject]@{ Severity = $operationsHealthSeverity; Message = $operationsHealthMessage; ExitCode = $operationsHealthExitCode }
+}
+
+function Get-BRAVOHealthProblemExitCode {
+    # exitCode для Operations-події про знайдені проблеми: подія йде раніше за
+    # Complete-BRAVOHealthResult, тому тут той самий порядок перекриттів, що там
+    # (self-test звіряє обидва).
+    param(
+        [bool]$SftpHostKeyRejected,
+        [bool]$ToolIntegrityShouldBlock
+    )
+
+    if ($ToolIntegrityShouldBlock) { return Resolve-BRAVOExitCode -ToolIntegrityViolation }
+    if ($SftpHostKeyRejected) { return Resolve-BRAVOExitCode -InvalidConfiguration }
+    return Resolve-BRAVOExitCode -HealthCritical
 }
 
 function Write-BRAVOHealthStep {
@@ -4583,7 +4602,11 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     # структурований запис як проблему — додавання сюди "Running"
     # зламало б наявний Health-звіт. Ця функція, навпаки, ЗАВЖДИ
     # повертає явний статус (running/stopped/unknown) для кожної
-    # налаштованої служби, незалежно від того, чи є проблема.
+    # налаштованої ВСТАНОВЛЕНОЇ служби, незалежно від того, чи є проблема.
+    # Не встановленої служби у знімку немає: Get-ManagedServiceHealthIssues
+    # теж не вважає її відсутність проблемою. startMode
+    # (Automatic/Manual/Disabled/Unknown) дозволяє дашборду не вважати збоєм
+    # навмисно вимкнену службу.
     [OutputType([object[]])]
     param()
 
@@ -4594,9 +4617,6 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     $resolveStatus = {
         param([object]$Service)
 
-        if ($null -eq $Service) {
-            return "unknown"
-        }
         switch ($Service.Status) {
             ([System.ServiceProcess.ServiceControllerStatus]::Running) { return "running" }
             ([System.ServiceProcess.ServiceControllerStatus]::Stopped) { return "stopped" }
@@ -4608,15 +4628,16 @@ function Get-BRAVOManagedServiceStatusSnapshot {
     $addSnapshotEntry = {
         param([string]$Name, [object]$Service)
 
-        if ([string]::IsNullOrWhiteSpace($Name)) {
+        if ([string]::IsNullOrWhiteSpace($Name) -or $null -eq $Service) {
             return
         }
         if (@($snapshot | Where-Object { $_.Name -ieq $Name }).Count -gt 0) {
             return
         }
         [void]$snapshot.Add([pscustomobject]@{
-            Name = $Name
-            Status = (& $resolveStatus $Service)
+            name = $Name
+            status = (& $resolveStatus $Service)
+            startMode = [string](Get-BRAVOServiceStartMode -Service $Service).StartMode
         })
     }
 
@@ -5059,6 +5080,8 @@ function New-SlackAlertMessage {
     foreach ($archiveEvent in $BazaAutoArchiveEvents) {
         $resultLines.Add(":warning: $($archiveEvent.ComponentName) — змінено вже передані файли. $($archiveEvent.SummaryText)")
     }
+    $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
 
     if ($serviceIssues.Count -gt 0) {
         $resultLines.Add("")
@@ -5322,7 +5345,11 @@ function New-SlackSuccessMessage {
     # #301: порожній каталог, що мав дані, - звіт з попередженням, а не
     # «ВСЕ СПРАВНО» (код завершення 10). Авто-архівування BAZA — теж
     # попередження у звіті, але код завершення лишається 0.
+    $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
+
     $reportActions = @(
+        if ($legacyConfigWarning) { "перенести налаштування з BRAVO.config у BRAVO.local.config (docs\BRAVO_526_TO_530_UPGRADE_NOTES.md, розділ 1)" }
         if ($emptySourceWarningComponents.Count -gt 0) { "перевірити порожній каталог джерела або підтвердити новий baseline (BRAVO_SETUP.ps1 -Action Test -ValidateOnly -ConfirmDiscoveryBaseline)" }
         if ($BazaAutoArchiveEvents.Count -gt 0) { $BazaAutoArchiveEvents[0].ActionText }
     )
@@ -5577,11 +5604,14 @@ function Get-BRAVOHealthSuccessFingerprint {
         [array]$ArchiveIdentities = @(),
         # #301: порожні каталоги, що мали дані. Рядок додається лише коли
         # список непорожній, тож відбиток без них не змінився.
-        [string[]]$EmptySourceWarningComponents = @()
+        [string[]]$EmptySourceWarningComponents = @(),
+        # Так само: без проігнорованого BRAVO.config відбиток не змінюється.
+        [bool]$LegacyConfigIgnored
     )
 
     $canonicalLines = New-Object System.Collections.Generic.List[string]
     $canonicalLines.Add('schema=1')
+    if ($LegacyConfigIgnored) { $canonicalLines.Add('legacyConfigIgnored=True') }
     $canonicalLines.Add("localVerified=$([bool]$DestinationSummary.LocalVerified)")
     $canonicalLines.Add("sftpVerified=$([bool]$DestinationSummary.SftpVerified)")
     $canonicalLines.Add("smbVerified=$([bool]$DestinationSummary.SmbVerified)")
@@ -6137,7 +6167,11 @@ if (-not $environmentPreflight.IsWritable) {
                 -Category 'health' -Severity 'CRITICAL' `
                 -Component 'Health' `
                 -Message 'Недоступне середовище виконання BRAVO Health' `
-                -Details @{ failedPath = [string]$environmentPreflight.FailedPath; isPrivilegeFailure = [bool]$environmentPreflight.IsPrivilegeFailure }
+                -Details @{
+                    failedPath = [string]$environmentPreflight.FailedPath
+                    isPrivilegeFailure = [bool]$environmentPreflight.IsPrivilegeFailure
+                    exitCode = $(if ($environmentPreflight.IsPrivilegeFailure) { Resolve-BRAVOExitCode -PrivilegeRequired } else { Resolve-BRAVOExitCode -EnvironmentUnavailable })
+                }
         } catch {
             Write-HealthLog "Не вдалося відправити подію в Operations: $($_.Exception.Message)" -Level "WARNING"
         }
@@ -6472,6 +6506,17 @@ function Write-BRAVOHealthCloudFilesWarnings {
     return $warnings
 }
 
+# Без -Environmental: як інші попередження Health (код 10, WARNING-звіт).
+# Присвоюється щоразу: модуль живе довше за один прогін.
+$script:healthLegacyConfigWarning = $null
+$configurationMetadata = Get-Variable -Name BravoConfigurationMetadata -ValueOnly -ErrorAction SilentlyContinue
+if ($null -ne $configurationMetadata -and $null -ne $configurationMetadata.PSObject.Properties['LegacyConfigIgnoredWarning']) {
+    $script:healthLegacyConfigWarning = $configurationMetadata.LegacyConfigIgnoredWarning
+}
+if ($script:healthLegacyConfigWarning) {
+    Write-HealthLog $script:healthLegacyConfigWarning -Level WARNING
+}
+
 try {
     [void](Write-BRAVOHealthCloudFilesWarnings -ArchiveDefinitions @(Get-BRAVOHealthExpectedArchiveDefinitions))
 } catch {
@@ -6702,7 +6747,8 @@ if ($healthIssues.Count -eq 0) {
         -ForceNotification ([bool]$ForceNotification) `
         -NoSlack ([bool]$NoSlack) `
         -NotificationMode ([string]$NotificationMode) `
-        -EmptySourceWarningCount @($script:healthEmptySourceWarningComponents).Count
+        -EmptySourceWarningCount @($script:healthEmptySourceWarningComponents).Count `
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
     $sendSuccessNotification = [bool]$successNotificationPlan.Send
     $successNotificationSeverity = [string]$successNotificationPlan.Severity
     # 5.2.1: semantic + recovery-aware дедуплікація зелених звітів.
@@ -6739,7 +6785,8 @@ if ($healthIssues.Count -eq 0) {
         -SftpDeferred ([bool]$script:BRAVOHealthSftpCheckDeferredByBusyWinSCP) `
         -EnabledCheckNames $successEnabledCheckNames `
         -ArchiveIdentities $successArchiveIdentities `
-        -EmptySourceWarningComponents @($script:healthEmptySourceWarningComponents)
+        -EmptySourceWarningComponents @($script:healthEmptySourceWarningComponents) `
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
 
     # Operations: НАВМИСНО ПОЗА $sendSuccessNotification/success-dedup
     # гейтингом нижче (review finding) — healthy-подія на dashboard не
@@ -6789,6 +6836,7 @@ if ($healthIssues.Count -eq 0) {
                     # $emptyDirs (BRAVO.Maintenance.Runtime.ps1). Спрацьовувало на кожному
                     # прогоні: подія в Operations не доходила взагалі.
                     stages = $script:BRAVOHealthStepHistory.ToArray()
+                    exitCode = $operationsHealthVerdict.ExitCode
                     okCount = $script:BRAVOHealthStepOkCount
                     warnCount = $script:BRAVOHealthStepWarningCount
                     errorCount = $script:BRAVOHealthStepErrorCount
@@ -7045,6 +7093,9 @@ if ($null -ne $operationsReportingSettings) {
             -Services (Get-BRAVOManagedServiceStatusSnapshot) `
             -Details @{
                 issueCount = $healthIssues.Count
+                exitCode = Get-BRAVOHealthProblemExitCode `
+                    -SftpHostKeyRejected ([bool](Get-Variable -Scope Script -Name BRAVOHealthSftpHostKeyRejected -ValueOnly -ErrorAction SilentlyContinue)) `
+                    -ToolIntegrityShouldBlock ([bool]($null -ne $script:BRAVOToolManifest -and $script:BRAVOToolManifest.ShouldBlock))
                 # .ToArray(), а НЕ @($script:BRAVOHealthStepHistory): у Windows
                 # PowerShell 5.1 (і в PowerShell 7) загортання
                 # System.Collections.Generic.List[object] у @() кидає ArgumentException

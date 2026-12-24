@@ -520,6 +520,12 @@ function Get-BRAVODefaultConfiguration {
                 At = "04:00"
                 ExecutionTimeLimitHours = 4
             }
+            # Heartbeat в Operations. Лише інтервал; решту вузла (Enabled з
+            # operationsReportingSettings.Enabled, TaskName, ScriptPath тощо)
+            # додає BRAVO_CONFIG_LOADER.ps1.
+            OperationsHeartbeat = @{
+                RepeatEveryMinutes = 30
+            }
         }
 
         restoreVerifySettings = @{

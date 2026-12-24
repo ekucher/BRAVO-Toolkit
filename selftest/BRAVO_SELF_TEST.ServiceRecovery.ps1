@@ -2309,7 +2309,7 @@ function Get-BRAVOManagedServiceCondition {
     $uninstallTextForTask = [IO.File]::ReadAllText((Join-Path $root 'BRAVO_TASKS_UNINSTALL.ps1'), [Text.Encoding]::UTF8)
     $derivationTextForTask = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.Derivation.psm1'), [Text.Encoding]::UTF8)
     $loaderTextForTask = [IO.File]::ReadAllText((Join-Path $root 'BRAVO_CONFIG_LOADER.ps1'), [Text.Encoding]::UTF8)
-    $taskTypeSet = '"Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery"'
+    $taskTypeSet = '"Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat"'
     $taskWiringChecks = [ordered]@{
         'Install: ValidateSet' = ([regex]::Matches($installTextForTask, [regex]::Escape("[ValidateSet($taskTypeSet)]")).Count -eq 2)
         'Install: план задачі' = $installTextForTask.Contains('[pscustomobject]@{ Type = "ServiceRecovery"; Settings = $serviceRecoverySettings }')

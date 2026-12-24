@@ -7718,12 +7718,14 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         # --- пауза завдань ----------------------------------------------------
         $script:QTasks = [ordered]@{}
         $script:QEnableFails = ''
+        $script:QDisableFails = ''
         function Get-ScheduledTask {
             [CmdletBinding()] param([string]$TaskPath)
             foreach ($name in @($script:QTasks.Keys)) { $script:QTasks[$name] }
         }
         function Disable-ScheduledTask {
             [CmdletBinding()] param([string]$TaskPath, [string]$TaskName)
+            if ($TaskName -eq $script:QDisableFails) { throw 'відмовлено в доступі' }
             $script:QTasks[$TaskName].Settings.Enabled = $false
         }
         $script:QUnregisterFails = ''
@@ -7974,6 +7976,46 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Condition ($qNext.CanContinue -and (& $qOn) -eq 'A,FOREIGN' -and -not (Test-Path -LiteralPath $qMarker)) `
             -Name 'Deploy/InterruptedUpdateKeepsOperatorDisabledTask' `
             -Failure "після переривання завдання, вимкнене оператором, лишається вимкненим, хоч BRAVO_SETUP його ввімкнув (on=$(& $qOn))"
+
+        # збій повторного вимкнення: позначка мусить пам'ятати, що B вимкнув оператор
+        & $qTwo
+        $q = & $qBegin
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        & $qSetupNew
+        $script:QDisableFails = 'B'
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Untouched
+        $script:QDisableFails = ''
+        $qKeptMarker = Test-Path -LiteralPath $qMarker
+        $qLeftOn = & $qOn
+        $qNext = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and $qKeptMarker -and $qLeftOn -match '(^|,)B(,|$)' -and $qNext.CanContinue -and
+                (& $qOn) -notmatch '(^|,)B(,|$)' -and -not (Test-Path -LiteralPath $qMarker)) `
+            -Name 'Deploy/FailedDisableKeepsMarkerForRetry' `
+            -Failure "не вимкнене знову завдання лишає позначку, і наступний запуск його вимикає (marker=$qKeptMarker before=$qLeftOn after=$(& $qOn))"
+
+        # після повернення файлів завдання реєструються з повернутого комплекту
+        $qInterrupt = {
+            & $qTwo
+            $q = & $qBegin
+            [void](Suspend-BRAVODeployKitTask -State $q)
+            & $qSetupNew
+            Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+            $q.LockStream.Dispose()
+        }
+        $script:QRegistered = 0
+        $qRegister = { $script:QRegistered++; $script:QTasks['A'].Settings.Enabled = $true; $script:QTasks['B'].Settings.Enabled = $true }
+        & $qInterrupt
+        $qBad = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -TaskRegistration { [void](& $qRegister); 'код 1' }
+        $qBadOn = & $qOn
+        $qBadMarker = Test-Path -LiteralPath $qMarker
+        $qGood = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -TaskRegistration $qRegister
+        Test-BRAVOCondition `
+            -Condition (-not $qBad.CanContinue -and $qBadMarker -and $qBadOn -eq 'A,FOREIGN' -and
+                $qGood.CanContinue -and $script:QRegistered -eq 2 -and (& $qOn) -eq 'A,FOREIGN' -and
+                -not (Test-Path -LiteralPath $qMarker) -and $qUpdater.Contains('} -TaskRegistration {')) `
+            -Name 'Deploy/InterruptedUpdateReregistersRestoredTasks' `
+            -Failure "після переривання завдання реєструються з повернутого комплекту; збій лишає позначку, але не бекапи без завдань (bad=$qBadOn marker=$qBadMarker calls=$($script:QRegistered) after=$(& $qOn))"
 
         # --- точне відновлення наступним запуском (лише deploy\) ---------------
         $qStaged = Join-Path $qBox 'staged'

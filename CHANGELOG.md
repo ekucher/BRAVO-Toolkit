@@ -20,9 +20,10 @@
   перерваного оновлення.
 - Завдання `BRAVO_RESTORE_VERIFY` (щотижнева перевірка відновлення), `BRAVO_SERVICE_RECOVERY` (запуск впалих
   служб), `BRAVO_ARCHIV_CATCHUP` (пропущена нічна копія).
-- Перевірка відновлення враховує вільне місце перед розпакуванням (PR #617).
+- Перевірка відновлення враховує вільне місце перед розпакуванням.
 - Сповіщення показують стан кожного етапу, навіть коли частина завершилась помилкою.
-- Звітування на дашборд BSYSTEM Operations, типово вимкнене (окремий PR #618).
+- Звітування на дашборд BSYSTEM Operations, типово вимкнене. Коли його ввімкнено, з'являється завдання
+  `BRAVO_OPERATIONS_HEARTBEAT`.
 
 **Змінилося в поведінці**
 
@@ -43,6 +44,10 @@
 - **Change: `deploy\Update-BRAVOServer.ps1` вимагає `-Tag` і не ставить нижчу версію.** Без `-Tag` і з цільовою
   версією, нижчою за встановлену чи вже запущену на сервері (з урахуванням `-dev.N`/`-rc.N`), скрипт зупиняється
   без змін. Свідомий відкат — `BRAVO_ALLOW_DOWNGRADE=1`.
+- **Fix: після перерваного оновлення завдання реєструються з відновленого комплекту.** Раніше поверталися лише файли, а
+  завдання могли лишитися з параметрами нової версії. Якщо вимкнене до оновлення завдання не вдалося знову вимкнути,
+  позначка лишається, і наступний запуск його вимикає. Self-test: `Deploy/InterruptedUpdateReregistersRestoredTasks`,
+  `Deploy/FailedDisableKeepsMarkerForRetry`.
 - **Change: `Update-BRAVOServer.ps1` спершу перевіряє встановлений комплект.** Якщо його `BRAVO_SETUP -ValidateOnly`
   не проходить ще до оновлення, скрипт зупиняється без змін (код `1`); `-Force` продовжує свідомо. Якщо після відкату
   файли відновлено, а не пройшла лише перевірка, повідомлення каже саме це. Self-test:
@@ -61,6 +66,34 @@
   (`deploy/README.md`). Код `2` тепер означає будь-яку потребу ручного втручання. Беріть `deploy\` цілком.
   Self-test: `Deploy/TargetVersionOrderHonoursPrerelease`, `Deploy/QuiesceRestoresOnlyEnabledAndKeepsSetupDecision`,
   `Deploy/InterruptedReplaceKeepsTasksDisabled`.
+- **Change: Operations: регулярний heartbeat за розкладом.** При `operationsReportingSettings.Enabled = $true`
+  `BRAVO_TASKS_INSTALL.ps1` створює `BRAVO_OPERATIONS_HEARTBEAT` (кожні 30 хв,
+  `schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes`, 5..60; SYSTEM); при `$false` наявне завдання
+  вимикається. Типово вимкнено. Увімкнення й перевірка — `OPERATIONS.md`, «BSYSTEM Operations». Self-test:
+  `ConfigLoader/OperationsHeartbeat*`, `Operations/HeartbeatTaskDefinition`.
+- **Change: Operations: більше даних для дашборду.** Кожна подія несе `bravoVersion`; події Maintenance і Health —
+  `exitCode`; знімок служб — `name`, `status`, `startMode`; усі події `-SyncBAZA`, зокрема ранні виходи, —
+  `syncBaza=true`; події й heartbeat — `serverProfile` (`working-hours` / `always-on`). Поля додаткові: елементи, що вже лежать у черзі, надсилаються як є. Self-test:
+  `Operations/EventEnvelopeCarriesVersionAndOldItemsStillDrain`, `Operations/ServiceSnapshotShape`.
+- **Fix: Operations: кожен прогін heartbeat без надсилання пише причину в журнал**, а знімок служб не містить не
+  встановлених служб. Self-test: `Operations/HeartbeatSkipIsAlwaysLogged`, `Operations/ServiceSnapshotShape`.
+- **Fix: Operations: heartbeat не ставиться в локальну чергу** (накопичення витісняло б події копій); запити з
+  секретними заголовками не виконують редиректів; отримання API-ключа захищене міжпроцесним локом, щоб два
+  процеси не скасовували ключі один одного. Self-test: `Operations/HeartbeatIsNeverQueued`,
+  `Operations/RedirectIsNotFollowed`, `Operations/ApiKeyFetchIsSerialized`.
+- **Fix: Operations: події з Archive, Health і Maintenance не знаходили API-ключ і лишались у черзі.** Модуль не
+  імпортував Credential Manager і TLS. Self-test: `Operations/ImportChain*SeesDependencies`.
+- **Fix: щотижнева перевірка відновлюваності (`BRAVO_RESTORE_VERIFY`) більше не може заповнити системний диск.** Перед
+  розпакуванням кожного компонента визначається його розпакований розмір: після розпакування на диску
+  має лишитися не менше `maintenanceSettings.Limits.MinimumFreeSpaceGB`. Коли на диску `%ProgramData%` не вміщується,
+  компонент розпаковується в `<BackupRoot>\RESTORE_DRILL` (лише локальний фіксований диск). Якщо не вміщується ніде
+  або розмір не визначено, компонент перевіряється лише `7za t`, результат — `WARN` (код 10) з тим, скільки треба і скільки є,
+  а дата останньої успішної перевірки не оновлюється. Self-test: `RestoreDrill/*`.
+- **Fix: видно, коли сервер працює на вбудованих дефолтах замість своїх налаштувань.** Якщо поруч лежить
+  `BRAVO.config`, а `BRAVO.local.config` немає, Archive, Maintenance і Health пишуть `WARNING` у журнал з дією, а
+  звіт чи алерт Health містить це попередження (Health завершується кодом 10, якщо немає тяжчого). Код завершення
+  Archive й Maintenance не змінюється. Self-test: `ConfigLoader/IgnoredLegacyConfigWarningOnlyWithoutLocalConfig`,
+  `Health/IgnoredLegacyConfigIsReported`.
 - **Fix: Scheduler: на сервері робочого часу (`HoldServices`) BRAVO Web теж стартує із затримкою.** Вона залежить від
   BRAVO, тому Windows піднімала BRAVO одразу після старту, раніше за `BRAVO_RESTORE_RECOVERY`, і користувачі могли
   зайти в програму до реставрації. `Disabled` і `Manual` не змінюються; на серверах 24/7 тип запуску BRAVO Web не

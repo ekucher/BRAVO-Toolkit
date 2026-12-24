@@ -743,7 +743,7 @@ function New-BRAVOTaskDefinition {
     param(
         $TaskService,
         [hashtable]$TaskSettings,
-        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery")]
+        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")]
         [string]$TaskType,
         [string]$ResolvedConfigPath,
 
@@ -788,8 +788,10 @@ function New-BRAVOTaskDefinition {
         -not [bool]$schedulerSettings.AllowStartIfOnBatteries
     $definition.Settings.StopIfGoingOnBatteries =
         -not [bool]$schedulerSettings.DontStopIfGoingOnBatteries
+    # Heartbeat ніколи не накладається сам на себе, незалежно від глобальної
+    # політики.
     $definition.Settings.MultipleInstances = ConvertTo-BRAVOMultipleInstancesPolicy `
-        -Value ([string]$schedulerSettings.MultipleInstances)
+        -Value $(if ($TaskType -eq "OperationsHeartbeat") { "IgnoreNew" } else { [string]$schedulerSettings.MultipleInstances })
     # Та сама конверсія, з якої Get-BRAVOOperationLockWaitBudget бере ліміт
     # задачі для очікування операційного lock (T025, BRAVO.System).
     $definition.Settings.ExecutionTimeLimit = [System.Xml.XmlConvert]::ToString(
@@ -810,7 +812,7 @@ function New-BRAVOTaskDefinition {
     $definition.Principal.LogonType = $expectedPrincipal.LogonType
     $definition.Principal.RunLevel = $expectedPrincipal.RunLevel
 
-    $triggerTime = if ($TaskType -eq "Health" -or $TaskType -eq "BAZASync") {
+    $triggerTime = if ($TaskType -eq "Health" -or $TaskType -eq "BAZASync" -or $TaskType -eq "OperationsHeartbeat") {
         ConvertTo-ScheduleTime `
             -Value $TaskSettings.StartAt `
             -SettingName "$TaskType.StartAt"
@@ -871,7 +873,7 @@ function New-BRAVOTaskDefinition {
         $trigger.DaysInterval = 1
     }
 
-    if ($TaskType -eq "Health") {
+    if ($TaskType -eq "Health" -or $TaskType -eq "OperationsHeartbeat") {
         $trigger.Repetition.Interval = [System.Xml.XmlConvert]::ToString(
             [timespan]::FromMinutes([int]$TaskSettings.RepeatEveryMinutes)
         )
@@ -942,7 +944,7 @@ function New-BRAVOTaskDefinition {
 
 function Format-BRAVOInstalledTaskSummaryNextRun {
     param(
-        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery")]
+        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")]
         [string]$TaskType,
         $TaskSettings,
         $NextRunTime
@@ -966,6 +968,17 @@ function Get-BRAVOServiceRecoveryTaskSettings {
         $schedulerSettings.Contains('ServiceRecovery') -and
         $schedulerSettings.ServiceRecovery -is [System.Collections.IDictionary]) {
         return $schedulerSettings.ServiceRecovery
+    }
+    return $null
+}
+
+function Get-BRAVOOperationsHeartbeatTaskSettings {
+    # Вузол schedulerSettings.OperationsHeartbeat (увімкнений лише разом з
+    # operationsReportingSettings.Enabled) або $null, якщо його немає.
+    if ($schedulerSettings -is [System.Collections.IDictionary] -and
+        $schedulerSettings.Contains('OperationsHeartbeat') -and
+        $schedulerSettings.OperationsHeartbeat -is [System.Collections.IDictionary]) {
+        return $schedulerSettings.OperationsHeartbeat
     }
     return $null
 }
@@ -1086,6 +1099,10 @@ function Test-SchedulerConfiguration {
     if ($null -ne $serviceRecoverySettings) {
         Test-TaskName -TaskName $serviceRecoverySettings.TaskName -SettingName "ServiceRecovery.TaskName"
     }
+    $operationsHeartbeatSettings = Get-BRAVOOperationsHeartbeatTaskSettings
+    if ($null -ne $operationsHeartbeatSettings) {
+        Test-TaskName -TaskName $operationsHeartbeatSettings.TaskName -SettingName "OperationsHeartbeat.TaskName"
+    }
     $taskNames = @(
         [string]$schedulerSettings.Backup.TaskName,
         [string]$schedulerSettings.Maintenance.TaskName,
@@ -1100,8 +1117,11 @@ function Test-SchedulerConfiguration {
     if ($null -ne $serviceRecoverySettings) {
         $taskNames += [string]$serviceRecoverySettings.TaskName
     }
+    if ($null -ne $operationsHeartbeatSettings) {
+        $taskNames += [string]$operationsHeartbeatSettings.TaskName
+    }
     if (@($taskNames | Select-Object -Unique).Count -ne $taskNames.Count) {
-        throw "Імена Backup, Maintenance, Health, Recovery, BAZASync, RestoreVerify, BackupCatchUp і ServiceRecovery завдань повинні відрізнятися"
+        throw "Імена Backup, Maintenance, Health, Recovery, BAZASync, RestoreVerify, BackupCatchUp, ServiceRecovery і OperationsHeartbeat завдань повинні відрізнятися"
     }
 
     foreach ($taskSettings in @(
@@ -1112,7 +1132,8 @@ function Test-SchedulerConfiguration {
         $schedulerSettings.BAZASync,
         $schedulerSettings.RestoreVerify,
         $backupCatchUpSettings,
-        $serviceRecoverySettings
+        $serviceRecoverySettings,
+        $operationsHeartbeatSettings
     )) {
         if ($null -eq $taskSettings) { continue }
         if ($taskSettings.Enabled -and -not (Test-Path -Path $taskSettings.ScriptPath -PathType Leaf)) {
@@ -1337,6 +1358,10 @@ try {
     $serviceRecoverySettings = Get-BRAVOServiceRecoveryTaskSettings
     if ($null -ne $serviceRecoverySettings) {
         $taskPlans += [pscustomobject]@{ Type = "ServiceRecovery"; Settings = $serviceRecoverySettings }
+    }
+    $operationsHeartbeatSettings = Get-BRAVOOperationsHeartbeatTaskSettings
+    if ($null -ne $operationsHeartbeatSettings) {
+        $taskPlans += [pscustomobject]@{ Type = "OperationsHeartbeat"; Settings = $operationsHeartbeatSettings }
     }
 
     $requireProtectedRuntime = (
