@@ -10983,6 +10983,8 @@ $restoreMainModelValid = $true
 # ownership-маркера в suppressed (fail-closed, критична помилка вже
 # зарапортована в місці скасування).
 $restoreAbortedBeforeDestructivePhase = $false
+# true = скасування саме через клієнт BIS, відкритий під час архівації моделі.
+$restoreAbortedByReopenedClient = $false
 # true = реставрацію скасовано безпосередньо перед bravocmd.exe, бо повторне
 # читання стану (бар'єр 2, #476) показало, що слот уже виконано чи заблоковано
 # іншим прогоном. Це не збій: bravocmd.exe не викликався, модель не торкнута,
@@ -11212,6 +11214,16 @@ if ($bravoFilePhaseAllowed) {
                         Send-SlackAlert -Message $errorMsg -IsCritical
                         $script:criticalErrorOccurred = $true
                         $script:restoreArchiveFailed = $true
+                    }
+                    # Клієнти BIS: ворота (#316) відпрацювали до зупинки служб, а
+                    # архівація моделі могла тривати довго. Перевірка стоїть ДО
+                    # suppression і write-ahead: маркер лишається з правом
+                    # автостарту, а лічильник спроб не зростає.
+                    if ($quiescenceSuppressionReady -and -not (Test-BRAVOMaintenanceClientsStillClosed)) {
+                        $quiescenceSuppressionReady = $false
+                        $restoreAbortedBeforeDestructivePhase = $true
+                        $restoreAbortedByReopenedClient = $true
+                        $exitCode = $null
                     }
                     if ($quiescenceSuppressionReady -and $script:quiescenceMarkerWrittenThisRun) {
                         try {
@@ -11576,7 +11588,10 @@ if ($bravoFilePhaseAllowed) {
         $restoreSessionUnsafeForRetention = (
             ($script:restoreArchiveFailed -and -not $restoreArchiveFailedBefore) -or
             ($script:restoreIntegrityFailed -and -not $restoreIntegrityFailedBefore) -or
-            (-not $script:modelIntegrityEstablished)
+            (-not $script:modelIntegrityEstablished) -or
+            # BIS могла писати під час архівації: цей before-архів не має витіснити
+            # старіші точки. Окремо від restoreArchiveFailed, бо той змінив би код 60.
+            $restoreAbortedByReopenedClient
         )
         # Компактні деталі кроку (task item 13) — повний файловий список
         # лишається лише в Write-Log/Send-SlackAlert вище (authoritative log).
@@ -11593,6 +11608,9 @@ if ($bravoFilePhaseAllowed) {
         }
         if ($restoreVetoedBeforeBravocmd) {
             $restoreStepDetails += " | скасовано перед bravocmd: $($preDestructiveVeto.ShortReason)"
+        }
+        if ($restoreAbortedByReopenedClient) {
+            $restoreStepDetails += " | скасовано перед bravocmd: BIS знову відкрито"
         }
         Write-BRAVOMaintenanceStep `
             -Name 'Реставрація моделі' `

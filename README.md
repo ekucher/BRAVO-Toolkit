@@ -1,4 +1,4 @@
-# BRAVO 5.3.0-rc.3 — архівація, обслуговування та контроль резервних копій
+# BRAVO 5.3.0-rc.4 — архівація, обслуговування та контроль резервних копій
 
 Цей комплект автоматизує:
 
@@ -1180,7 +1180,7 @@ manifest, SHA512 sidecar, фактичний хеш архіву, `7za t` і в�
 ```powershell
 .\BRAVO_DATA_RESTORE.ps1 -GenerationId "20260808_154300" -Source SFTP `
     -Mode OutOfPlace -TargetPath "D:\RESTORE\20260808" `
-    -StagingPath "D:\RESTORE_STAGING" -ConfigPath ".\BRAVO.config"
+    -StagingPath "D:\RESTORE_STAGING"
 ```
 
 Інваріанти, на які можна покладатися:

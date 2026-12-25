@@ -391,6 +391,8 @@
 # ------------------------------------------------------------
 & {
     function Write-Log { param([string]$Message, [string]$Level = "INFO") }
+    $script:clientGateStepAlerts = New-Object System.Collections.Generic.List[string]
+    function Send-SlackAlert { param([string]$Message, [switch]$IsCritical) if ($IsCritical) { $script:clientGateStepAlerts.Add($Message) } }
     $script:clientGateStepOperations = New-Object System.Collections.Generic.List[object]
     function Write-BRAVOMaintenanceOperation {
         param([string]$Name, [string]$Status = 'OK', [Nullable[timespan]]$Duration, [string]$Details)
@@ -409,6 +411,11 @@
         $script:clientGateStepOperations.Count -eq 1 -and $script:clientGateStepOperations[0].Status -eq 'FAIL'
     ) -Name 'ClientGate/StepReturnsFalseAndSetsCriticalOnStillRunning' `
         -Failure "StillRunning -> крок мусить повернути `$false, встановити `$script:criticalErrorOccurred=`$true і Write-BRAVOMaintenanceOperation Status='FAIL'; факт return=$stepReturn critical=$script:criticalErrorOccurred ops=$($script:clientGateStepOperations.Count)"
+    Test-BRAVOCondition -Condition (
+        $script:clientGateStepAlerts.Count -eq 1 -and $script:clientGateStepAlerts[0].Contains('BIS не вдалося закрити') -and
+        $script:clientGateStepAlerts[0].Contains('сесія 1 PID 1')
+    ) -Name 'ClientGate/StepAlertsWithReasonOnStillRunning' `
+        -Failure "незакрита BIS мусить один раз потрапити в підсумкове сповіщення з причиною; факт: $($script:clientGateStepAlerts -join ' | ')"
 
     $script:criticalErrorOccurred = $false
     $script:clientGateStepOperations.Clear()
@@ -443,7 +450,50 @@
     ) -Name 'ClientGate/StepSkippedStatusWhenNothingFound' `
         -Failure "жодного BIS-процесу -> Write-BRAVOMaintenanceOperation Status='SKIPPED'; факт: $($script:clientGateStepOperations[0].Status)"
 
-    Remove-Variable -Name clientGateStepOperations, criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue
+    Remove-Variable -Name clientGateStepOperations, clientGateStepAlerts, criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue
+}
+
+# ------------------------------------------------------------
+# Повторна перевірка безпосередньо перед зміною моделі: ті самі ProcessNames із
+# налаштувань; 0 / 1 / N клієнтів; процеси не закриваються.
+# ------------------------------------------------------------
+& {
+    $script:clientRecheckLog = New-Object System.Collections.Generic.List[string]
+    $script:clientRecheckOperations = New-Object System.Collections.Generic.List[string]
+    $script:clientRecheckNames = @()
+    $script:clientRecheckAlerts = New-Object System.Collections.Generic.List[string]
+    function Send-SlackAlert { param([string]$Message, [switch]$IsCritical) if ($IsCritical) { $script:clientRecheckAlerts.Add($Message) } }
+    function Write-Log { param([string]$Message, [string]$Level = "INFO") $script:clientRecheckLog.Add("$Level $Message") }
+    function Write-BRAVOMaintenanceOperation {
+        param([string]$Name, [string]$Status = 'OK', [Nullable[timespan]]$Duration, [string]$Details)
+        $script:clientRecheckOperations.Add("$Status $Details")
+    }
+    $maintenanceSettings = @{ Restore = @{ ClientClose = @{ WaitMinutes = 5; ReminderMinutes = 1; PollSeconds = 10; ProcessNames = @('Bis', 'BisX') } } }
+    $facts = @(
+        foreach ($count in @(0, 1, 2)) {
+            $script:criticalErrorOccurred = $false
+            $script:clientRecheckLog.Clear(); $script:clientRecheckOperations.Clear()
+            $answer = Test-BRAVOMaintenanceClientsStillClosed -InventoryProvider {
+                param($ProcessNames)
+                $script:clientRecheckNames = $ProcessNames
+                for ($i = 1; $i -le $count; $i++) {
+                    [pscustomobject]@{ ProcessId = 100 + $i; ProcessName = 'Bis'; SessionId = $i; UserName = ''; Classification = 'Active' }
+                }
+            }
+            '{0}/{1}/{2}/{3}' -f [int]$answer, [int]$script:criticalErrorOccurred, ($script:clientRecheckOperations -join ','),
+                @($script:clientRecheckLog | Where-Object { $_.StartsWith('ERROR ') -and $_.Contains('bravocmd.exe НЕ викликано') }).Count
+        })
+    Test-BRAVOCondition -Condition (
+        ($facts -join '|') -ceq '1/0//0|0/1/FAIL сесія 1 PID 101/1|0/1/FAIL сесія 1 PID 101; сесія 2 PID 102/1' -and
+        ($script:clientRecheckNames -join ',') -ceq 'Bis,BisX'
+    ) -Name 'ClientGate/RecheckBeforeModelChangeCancelsOnReopenedClient' `
+        -Failure "0 клієнтів -> продовжити; 1 чи N -> `$false, критична відмова, операція FAIL і ERROR у журналі, за ProcessNames із налаштувань; факт: $($facts -join '|') names=$($script:clientRecheckNames -join ',')"
+    Test-BRAVOCondition -Condition (
+        $script:clientRecheckAlerts.Count -eq 2 -and
+        @($script:clientRecheckAlerts | Where-Object { $_.Contains('BIS знову відкрито') -and $_.Contains('сесія 1 PID 101') }).Count -eq 2
+    ) -Name 'ClientGate/RecheckAlertsWithReason' `
+        -Failure "кожне скасування через BIS мусить один раз потрапити в підсумкове сповіщення з причиною, а продовження - ні; факт: $($script:clientRecheckAlerts -join ' | ')"
+    Remove-Variable -Name clientRecheckAlerts, clientRecheckLog, clientRecheckOperations, clientRecheckNames, criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue
 }
 
 # ------------------------------------------------------------

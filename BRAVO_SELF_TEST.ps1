@@ -15149,6 +15149,8 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                 "-Status 'Pending'",
                 'Invoke-BRAVOMaintenanceClientCloseStep',
                 '$preDestructiveRestoreSnapshot =',
+                'Test-BRAVOMaintenanceClientsStillClosed',
+                'Set-BRAVOServiceQuiescenceRestartSuppressed',
                 'Register-BRAVORestoreAttemptBegin `',
                 '$script:modelIntegrityEstablished = $false',
                 'Invoke-CommandWithLog -Command $BRAVOCMD_PATH',
@@ -18599,6 +18601,12 @@ function Invoke-BRAVOMaintenanceOwnLogUpload { Add-ProbeEvent 'OWNLOG-UPLOAD' }
 # $shouldRestore=$true), не реальна WTS-логіка закриття BIS; реальна функція
 # (Get-BRAVOClientGateInventory/Get-BRAVOWTSSessionInfo) тут НЕ викликається.
 function Invoke-BRAVOMaintenanceClientCloseStep { Add-ProbeEvent 'CLIENT-CLOSE-GATE'; return $true }
+# Повторна перевірка перед bravocmd: справжню функцію покриває suite ClientGate.
+function Test-BRAVOMaintenanceClientsStillClosed {
+    Add-ProbeEvent 'CLIENT-RECHECK'
+    if ($script:ProbeClientReopened) { $script:criticalErrorOccurred = $true; return $false }
+    return $true
+}
 # #364: той самий принцип, що Invoke-BRAVOMaintenanceOwnLogUpload вище —
 # пробу цікавить порядок кроків, не реальна SFTP-синхронізація; реальна
 # функція (ідемпотентний прапорець $script:maintenanceRuntimeLogSyncAttempted)
@@ -18886,7 +18894,7 @@ try {
     }
     # #476/#477 (B1): сценарії з реставрацією БЕЗ -ForceRestore (рішення після lock,
     # бар'єр 2, виняток після bravocmd).
-    $probeB1Scenarios = @('PostLockVetoSucceeded', 'RecoveryPostLockVetoNoWork', 'RecoveryPostLockVetoRetryBlocked', 'PreDestructiveVetoBlocked', 'ThrowAfterBravocmd', 'ThrowBeforeBravocmd', 'RollbackFailed')
+    $probeB1Scenarios = @('PostLockVetoSucceeded', 'RecoveryPostLockVetoNoWork', 'RecoveryPostLockVetoRetryBlocked', 'PreDestructiveVetoBlocked', 'ThrowAfterBravocmd', 'ThrowBeforeBravocmd', 'RollbackFailed', 'ClientReopenedBeforeBravocmd')
     $probeScenarioSeed = @(
         ('$script:ProbeEventsPath = ''{0}''' -f $probeEventsPath.Replace("'", "''")),
         ('$probeWorkRoot = ''{0}''' -f $ProbeRoot.Replace("'", "''")),
@@ -18900,6 +18908,7 @@ try {
             })),
         ('$script:ProbeNativeExitCodeByDescription = {0}' -f $(if ($probeB1Scenarios -contains $Scenario) { "@{ 'Архівація моделі перед реставрацією' = 0; 'Виконання реставрації моделі' = $(if ($Scenario -eq 'RollbackFailed') { 1 } else { 0 }) }" } else { '$null' })),
         ('$script:ProbeNativeThrowByDescription = {0}' -f $(if ($Scenario -eq 'ThrowBeforeBravocmd') { "@('Архівація моделі перед реставрацією')" } else { '@()' })),
+        ('$script:ProbeClientReopened = {0}' -f $(if ($Scenario -eq 'ClientReopenedBeforeBravocmd') { '$true' } else { '$false' })),
         ('$script:ProbeRecoveryThrows = {0}' -f $(if ($Scenario -eq 'ThrowAfterBravocmd') { '$true' } else { '$false' })),
         ('$script:ProbeRecoveryRollbackFailed = {0}' -f $(if ($Scenario -eq 'RollbackFailed') { '$true' } else { '$false' })),
         ('$script:ProbeThrowInSizeCheck = {0}' -f $(if ($Scenario -eq 'ThrowInSizeCheck' -or $Scenario -eq 'LateStartThrow') { '$true' } else { '$false' })),
@@ -19111,7 +19120,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
             [IO.File]::WriteAllText($maintenanceOrchestrationProbePath, $maintenanceOrchestrationProbeScript, (New-Object Text.UTF8Encoding($true)))
             $maintenanceOrchestrationHost = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
             $maintenanceOrchestrationResults = @{}
-            $maintenanceOrchestrationScenarios = @('Happy', 'ThrowInSizeCheck', 'StopFailure', 'StartModeOther', 'StartModeUnreadable', 'StartModeOtherAndUnreadable', 'StartModeQueryThrows', 'StartModeHeld', 'StartModeOperatorDisabled', 'StartModeOtherInitiallyStopped', 'StartModeHeldInitiallyStopped', 'StartModeOrphanIntentInitiallyStopped', 'StartModeSuppressedIntentInitiallyStopped', 'LateStartAllStopped', 'LateStartPartial', 'LateStartPending', 'InitiallyStartPending', 'LateStartThrow', 'LateStartOperatorDisabled', 'LateStartAfterMarker', 'StartModeLateStartInitiallyStopped', 'StartModeLateAfterMarkerInitiallyStopped', 'StartModeSuppressedLateStartInitiallyStopped', 'StartModeLateAfterStopInitiallyStopped', 'BootRecoveryLateStart', 'StuckStartPending', 'StartModeLateAfterStopMarkerFailInitiallyStopped', 'StartModeLatePendingAfterStopInitiallyStopped', 'PausedServicesPreserved', 'BravoPausedPreserved', 'StartModePausedHeld', 'PausedAfterSnapshot', 'LateStartBeforeTrace', 'PausedBeforeStop', 'LateStartSelfStoppedBeforeStop', 'StartModeAllStoppedLateAfterStop', 'LateStartPendingFailsBeforeStop', 'InitiallyStartPendingFails', 'LateStartStopPendingBeforeStop', 'LateStartStopRejectedSelfStopped', 'LateStartStopPendingStuck', 'StartModeLateBeforeBarrierInitiallyStopped', 'ExchangeApiUnreadableAtStop', 'PausePendingBeforeRestart', 'BravoPausePendingBeforeRestart', 'StartModeAllStoppedLateAfterMarker', 'AllStoppedExchangeApiUnreadable', 'PostLockVetoSucceeded', 'RecoveryPostLockVetoNoWork', 'RecoveryPostLockVetoRetryBlocked', 'PreDestructiveVetoBlocked', 'ThrowAfterBravocmd', 'ThrowBeforeBravocmd', 'RollbackFailed')
+            $maintenanceOrchestrationScenarios = @('Happy', 'ThrowInSizeCheck', 'StopFailure', 'StartModeOther', 'StartModeUnreadable', 'StartModeOtherAndUnreadable', 'StartModeQueryThrows', 'StartModeHeld', 'StartModeOperatorDisabled', 'StartModeOtherInitiallyStopped', 'StartModeHeldInitiallyStopped', 'StartModeOrphanIntentInitiallyStopped', 'StartModeSuppressedIntentInitiallyStopped', 'LateStartAllStopped', 'LateStartPartial', 'LateStartPending', 'InitiallyStartPending', 'LateStartThrow', 'LateStartOperatorDisabled', 'LateStartAfterMarker', 'StartModeLateStartInitiallyStopped', 'StartModeLateAfterMarkerInitiallyStopped', 'StartModeSuppressedLateStartInitiallyStopped', 'StartModeLateAfterStopInitiallyStopped', 'BootRecoveryLateStart', 'StuckStartPending', 'StartModeLateAfterStopMarkerFailInitiallyStopped', 'StartModeLatePendingAfterStopInitiallyStopped', 'PausedServicesPreserved', 'BravoPausedPreserved', 'StartModePausedHeld', 'PausedAfterSnapshot', 'LateStartBeforeTrace', 'PausedBeforeStop', 'LateStartSelfStoppedBeforeStop', 'StartModeAllStoppedLateAfterStop', 'LateStartPendingFailsBeforeStop', 'InitiallyStartPendingFails', 'LateStartStopPendingBeforeStop', 'LateStartStopRejectedSelfStopped', 'LateStartStopPendingStuck', 'StartModeLateBeforeBarrierInitiallyStopped', 'ExchangeApiUnreadableAtStop', 'PausePendingBeforeRestart', 'BravoPausePendingBeforeRestart', 'StartModeAllStoppedLateAfterMarker', 'AllStoppedExchangeApiUnreadable', 'PostLockVetoSucceeded', 'RecoveryPostLockVetoNoWork', 'RecoveryPostLockVetoRetryBlocked', 'PreDestructiveVetoBlocked', 'ThrowAfterBravocmd', 'ThrowBeforeBravocmd', 'RollbackFailed', 'ClientReopenedBeforeBravocmd')
             foreach ($maintenanceOrchestrationScenario in $maintenanceOrchestrationScenarios) {
                 [void][IO.Directory]::CreateDirectory((Join-Path $maintenanceOrchestrationRoot $maintenanceOrchestrationScenario))
             }
@@ -20033,6 +20042,28 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                 ) `
                 -Name "Maintenance/RestoreVetoedBeforeBravocmdLeavesModelUntouched" `
                 -Failure ("#476: бар'єр 2 перечитує стан реставрації: якщо за час архівації моделі слот виконано іншим прогоном, bravocmd.exe не викликається, write-ahead/облік не пишуться, ERROR немає (WARNING -> код 10), служби підіймаються; exit=$($maintenancePreDestructiveVeto.ExitCode); події: " + ($maintenancePreDestructiveVeto.Events -join ' | '))
+
+            # ClientReopenedBeforeBravocmd: BIS відкрили знову, поки архівувалась модель ->
+            # bravocmd НЕ викликається, спроба не рахується, служби повертаються, код 60
+            # (та сама семантика, що у воротах, коли BIS не вдалося закрити).
+            $maintenanceClientReopened = & $maintenanceStartModeOutcome 'ClientReopenedBeforeBravocmd'
+            $maintenanceClientArchive = (& $maintenanceOrchestrationEventIndex $maintenanceClientReopened.Events '^NATIVE Архівація моделі перед')
+            $maintenanceClientRecheck = (& $maintenanceOrchestrationEventIndex $maintenanceClientReopened.Events '^CLIENT-RECHECK$')
+            Test-BRAVOCondition `
+                -Condition (
+                    $maintenanceClientReopened.ProbeOk -and $maintenanceClientReopened.StepOrderOk -and
+                    $maintenanceClientReopened.ExitCode -eq 60 -and
+                    $maintenanceClientArchive -ge 0 -and $maintenanceClientRecheck -gt $maintenanceClientArchive -and
+                    @($maintenanceClientReopened.Events | Where-Object { $_ -like 'NATIVE*Виконання реставрації*' }).Count -eq 0 -and
+                    @($maintenanceClientReopened.Events | Where-Object { $_ -ceq 'RESTORE-BEGIN' -or $_ -like 'RESTORE-ACCOUNTING*' -or $_ -ceq 'RECOVERY-CALL' }).Count -eq 0 -and
+                    @($maintenanceClientReopened.Events | Where-Object { $_ -ceq 'STEP 4/8 Реставрація моделі FAIL' }).Count -eq 1 -and
+                    # BIS могла писати під час архівації: сумнівний архів не має витіснити старі точки.
+                    @($maintenanceClientReopened.Events | Where-Object { $_ -like 'LOG-WARNING Retention архівів реставрації пропущено*' }).Count -eq 1 -and
+                    $maintenanceClientReopened.ServicesStarted -and $maintenanceClientReopened.MarkerCleared -and
+                    (& $maintenanceOrchestrationFinallyTail $maintenanceClientReopened.Events)
+                ) `
+                -Name "Maintenance/RestoreCancelledWhenClientReopenedDuringArchive" `
+                -Failure ("BIS, відкрита після воріт, має скасувати реставрацію безпосередньо перед bravocmd.exe: без виклику bravocmd і без витраченої спроби, служби повернуто, код 60; exit=$($maintenanceClientReopened.ExitCode); події: " + ($maintenanceClientReopened.Events -join ' | '))
 
             # ThrowAfterBravocmd: виняток ПІСЛЯ запуску bravocmd.exe (recovery кидає) ->
             # цілісність не перевірена: код 43, служби НЕ стартують, маркер лишається

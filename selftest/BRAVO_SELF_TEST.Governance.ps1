@@ -7342,7 +7342,9 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         # Паузу завдань перевіряє блок Deploy/Quiesce* нижче.
         $script:OrchRunning = @()
         $script:OrchNewer = $null
+        $script:OrchNotDisabled = @()
         function Suspend-BRAVODeployUpdaterTask { param([switch]$AfterSetup)
+            $script:OrchNotDisabled
             if ($AfterSetup) { [IO.File]::AppendAllText($env:BRAVO_RB_LOG, ('suspend-after-setup' + [Environment]::NewLine)) } }
         function Wait-BRAVODeployUpdaterTask { $script:OrchRunning }
         $script:OrchRemoveFailed = @()
@@ -7448,9 +7450,42 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Name "Rollback/FailedNewTaskRemovalKeepsMarker" `
             -Failure "неприбране нове завдання - проблема відкату з позначкою, але не «невизначений стан» (flags=$removeFlags)"
 
+        # --- стан комплекту після відкату вирішує, чи вмикати завдання ---
+        $stateFn = $orchAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-BRAVODeployUpdaterKitState' }, $true)
+        . ([scriptblock]::Create($stateFn.Extent.Text))
+        $kitStates = @(
+            foreach ($case in @(
+                    @(0, 0, 0, '', '', ''), @(0, 1, 0, '', '', ''), @(0, 0, 0, '', 'X', ''),
+                    @(33, 0, 0, '', '', ''), @(0, 0, 0, '5.3.0', '', ''),
+                    @(0, 0, 0, '', '', '5.3.0'), @(0, 0, 0, '5.3.0', '', '5.3.0'))) {
+                $script:VersionBlocked = $false
+                $script:OrchRemoveFailed = @(if ($case[4]) { 'не прибрано нове завдання ' + $case[4] })
+                $script:OrchNewer = $(if ($case[5]) { $case[5] } else { $null })
+                [void](& $orchRun $case[0] $case[1] $case[2] $case[3])
+                Get-BRAVODeployUpdaterKitState
+            }) -join ','
+        $script:OrchRemoveFailed = @(); $script:OrchNewer = $null; $script:VersionBlocked = $false
+        Test-BRAVOCondition `
+            -Condition ($kitStates -eq 'Consistent,Untouched,RestoredWithNewTasks,Broken,Broken,VersionBlocked,Broken') `
+            -Name "Rollback/OnlyConfirmedKitGetsItsTasksBack" `
+            -Failure "стан комплекту після відкату (успіх; збій BRAVO_SETUP; неприбране завдання; збій guard; непідтверджені файли; записана вища версія; вища версія й непідтверджені файли): $kitStates"
+
+        # Проблеми самих завдань про файли нічого не кажуть: хеші й guard у порядку.
+        $script:OrchNotDisabled = @('BRAVO_HEALTH (відмовлено)')
+        [void](& $orchRun 0 0 0 '')
+        $notDisabledState = Get-BRAVODeployUpdaterKitState
+        $notDisabledShown = @($script:RollbackProblems | Where-Object { $_ -like 'не вимкнено завдання BRAVO_HEALTH*' }).Count
+        $script:OrchNotDisabled = @()
         $script:OrchRunning = @('BRAVO_ARCHIV')
+        [void](& $orchRun 0 0 0 '5.3.0')
+        $busyBrokenState = Get-BRAVODeployUpdaterKitState
         $busyRun = & $orchRun 0 0 0 ''
+        $busyState = Get-BRAVODeployUpdaterKitState
         $script:OrchRunning = @()
+        Test-BRAVOCondition `
+            -Condition ($notDisabledState -eq 'Untouched' -and $notDisabledShown -gt 0 -and $busyState -eq 'Untouched' -and $busyBrokenState -eq 'Broken') `
+            -Name "Rollback/TaskProblemsDoNotMakeConfirmedKitBroken" `
+            -Failure "підтверджений комплект повертає завдання, навіть якщо якесь виконувалося чи не вимкнулося (проблему показано); непідтверджений - ні (notDisabled=$notDisabledState/$notDisabledShown busy=$busyState busyBroken=$busyBrokenState)"
         $script:OrchNewer = '5.3.0'
         $script:VersionBlocked = $false
         $newerRun = & $orchRun 0 0 0 ''
@@ -7594,7 +7629,7 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         -Failure "після відкату мусить повторно виконуватись BRAVO_SETUP -Action Scheduler + -ValidateOnly зі старого комплекту, а будь-який збій відкату — exit 2 'ВІДКАТ НЕ ВДАВСЯ' (#289)"
 
     # Збій після початку розгортання теж відкочується тим самим шляхом.
-    $backupPos = $updaterText.IndexOf('robocopy backup завершився')
+    $backupPos = $updaterText.IndexOf('$rcBackup = New-BRAVODeployBackupCopy')
     $flagPos = $updaterText.IndexOf('$script:DeployStarted = $true')
     $deployPos = $updaterText.IndexOf('$rcDeploy = robocopy')
     $catchPos = $updaterText.LastIndexOf('} catch {')
@@ -7610,6 +7645,162 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         ) `
         -Name "Rollback/UpdaterRollsBackOnFailureAfterDeployStarted" `
         -Failure "виняток/збій robocopy після backup і до проходження гейтів мусить запускати той самий точний відкат (прапорець DeployStarted між backup і розгортанням, відкат у catch, exit 2 при невдачі) — інакше лишається напіврозгорнутий комплект із exit 33 (#289)"
+}
+
+# =====================================================================
+# Update-BRAVOServer.ps1: копія комплекту перед заміною
+# =====================================================================
+# За типового BackupRoot = "" резервні копії баз лежать у самому каталозі
+# комплекту: копія мусить містити комплект, але не їх. robocopy тут справжній.
+& {
+    $bDeploy = Join-Path $root 'deploy'
+    $bUpdater = [IO.File]::ReadAllText((Join-Path $bDeploy 'Update-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
+    . (Join-Path $bDeploy 'BRAVO.Deploy.Rollback.ps1')
+    . (Join-Path $bDeploy 'BRAVO.Deploy.Backup.ps1')
+    $bAst = [System.Management.Automation.Language.Parser]::ParseInput($bUpdater, [ref]$null, [ref]$null)
+    $bNames = @($bAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $n.Left.Extent.Text -eq '$excludeDirs' }, $true).Right.Expression.SafeGetValue())
+
+    # Канонічні назви - у модулях; новий каталог даних не має тихо потрапити в копію.
+    $bCanonical = @(
+        foreach ($pair in @(
+                @('modules\BRAVO.Configuration\BRAVO.Configuration.Derivation.psm1', 'Combine\(\$backupRootPath, "([^"]+)"\)'),
+                @('modules\BRAVO.ArchiveHelpers\BRAVO.ArchiveHelpers.psm1', "Join-Path \`$BackupRoot '([^']+)'"),
+                @('modules\BRAVO.RestoreVerify\BRAVO.RestoreVerify.psm1', "Combine\(\`$BackupRoot, '([^']+)'\)"),
+                @('modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1', "Join-Path \`$backupRootPath '([^']+)'"))) {
+            $found = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $root $pair[0]), [Text.Encoding]::UTF8), $pair[1]) |
+                ForEach-Object { $_.Groups[1].Value })
+            if ($found.Count -eq 0) { 'НЕ ЗНАЙДЕНО в ' + $pair[0] } else { $found }
+        }) | Sort-Object -Unique
+    $bMissing = @($bCanonical | Where-Object { $bNames -notcontains $_ })
+    Test-BRAVOCondition -Condition ($bCanonical.Count -ge 8 -and $bMissing.Count -eq 0) `
+        -Name 'Deploy/BackupCopyKnowsEveryDataDirectory' `
+        -Failure "`$excludeDirs оновлювача мусить містити всі каталоги, які модулі створюють у BackupRoot; бракує: $($bMissing -join ', ')"
+
+    $bBox = Join-Path ([IO.Path]::GetTempPath()) ('bravo_копія комплекту_' + [guid]::NewGuid().ToString('N'))
+    try {
+        $bRuntime = Join-Path $bBox 'ARCHIV'
+        $bWrite = {
+            param([string]$Relative, [string]$Text)
+            $path = Join-Path $bRuntime $Relative
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+            [IO.File]::WriteAllText($path, $Text)
+        }
+        # Однойменні з каталогами даних каталоги глибше - частина комплекту.
+        $bKit = @('A.ps1', 'modules\BRAVO.X\MODEL\x.psm1', 'docs\LOGS\y.md', 'BRAVO.local.config')
+        foreach ($name in $bKit) { & $bWrite $name 'kit-old' }
+        & $bWrite 'RUNTIME_MANIFEST.json' (@{ files = @{ 'A.ps1' = (Get-BRAVODeployFileSha256 -Path (Join-Path $bRuntime 'A.ps1')) } } | ConvertTo-Json)
+        $bKit += 'RUNTIME_MANIFEST.json'
+        $bBig = 'd' * 300000
+        foreach ($name in $bNames) { & $bWrite ($name + '\data.7z') $bBig }
+        & $bWrite 'STORE\MODEL\data.7z' $bBig
+        & $bWrite 'STORE\BAZA_APP\2026\data.pdf' $bBig
+        $bKitBytes = (@($bKit | ForEach-Object { (Get-Item -LiteralPath (Join-Path $bRuntime $_)).Length }) | Measure-Object -Sum).Sum
+
+        $bExclude = @(Get-BRAVODeployBackupExcludePath -RuntimeRoot $bRuntime -DataRoot (Join-Path $bRuntime 'store') -DirectoryNames $bNames)
+        $bCopy = $bRuntime + '.old_1'
+        $bPlan = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot $bCopy -ExcludePath $bExclude -FreeByteProvider { [long]10GB }
+        $bPlanWrote = Test-Path -LiteralPath $bCopy
+        [void](New-BRAVODeployBackupCopy -RuntimeRoot $bRuntime -BackupRoot $bCopy -ExcludePath $bExclude)
+        $bCopied = @(Get-ChildItem -LiteralPath $bCopy -Recurse -File | ForEach-Object { $_.FullName.Substring($bCopy.Length + 1) } | Sort-Object) -join '|'
+        Test-BRAVOCondition -Condition ($bCopied -eq (@($bKit | Sort-Object) -join '|')) `
+            -Name 'Deploy/BackupCopyHoldsKitWithoutDataDirectories' `
+            -Failure "копія мусить містити весь комплект (і вкладені однойменні каталоги) без каталогів даних верхнього рівня та підкаталогу BackupRoot; у копії: $bCopied"
+        Test-BRAVOCondition -Condition ($bPlan.Allowed -and $bPlan.Bytes -eq $bKitBytes -and -not $bPlanWrote) `
+            -Name 'Deploy/BackupPlanMeasuresExactlyWhatIsCopied' `
+            -Failure "обсяг рахується з тими самими виключеннями й нічого не створює (план $($bPlan.Bytes), комплект $bKitBytes, wrote=$bPlanWrote)"
+
+        # Відкат за такою копією: файли комплекту повернуто, дані не зачеплено.
+        $bStaged = Join-Path $bBox 'staged'
+        foreach ($name in @('A.ps1', 'NEW.ps1')) {
+            [void][IO.Directory]::CreateDirectory($bStaged)
+            [IO.File]::WriteAllText((Join-Path $bStaged $name), 'kit-new')
+            & $bWrite $name 'kit-new'
+        }
+        $bRestore = Invoke-BRAVODeployExactRestore -RuntimeRoot $bRuntime -BackupRoot $bCopy -StagedRoot $bStaged `
+            -ExcludeFiles @('BRAVO.local.config') -ExcludeDirs $bNames
+        $bMatch = Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $bRuntime -ManifestPath (Join-Path $bCopy 'RUNTIME_MANIFEST.json') -ExcludeDirs ($bNames + 'modules')
+        $bDataLost = @(@($bNames | ForEach-Object { $_ + '\data.7z' }) + @('STORE\MODEL\data.7z', 'STORE\BAZA_APP\2026\data.pdf') |
+            Where-Object { -not (Test-Path -LiteralPath (Join-Path $bRuntime $_)) -or (Get-Item -LiteralPath (Join-Path $bRuntime $_)).Length -ne $bBig.Length })
+        Test-BRAVOCondition -Condition (@($bRestore.Errors).Count -eq 0 -and $bMatch.IsMatch -and $bDataLost.Count -eq 0 -and
+                [IO.File]::ReadAllText((Join-Path $bRuntime 'A.ps1')) -eq 'kit-old' -and -not (Test-Path -LiteralPath (Join-Path $bRuntime 'NEW.ps1'))) `
+            -Name 'Deploy/RollbackFromKitOnlyCopyLeavesDataUntouched' `
+            -Failure "відкат за копією без даних повертає комплект і не змінює каталогів даних (errors=$(@($bRestore.Errors) -join '; '); problems=$(@($bMatch.Problems) -join '; '); втрачено: $($bDataLost -join ', '))"
+
+        # Форма шляху не має значення: '/', подвійні '\', кінцевий '\', відносний.
+        $bForms = @(
+            foreach ($form in @($bRuntime.Replace('\', '/'), $bRuntime.Replace('\', '\\'), ($bRuntime + '\'), '.\ARCHIV')) {
+                Push-Location -LiteralPath $bBox
+                try {
+                    $paths = @(Get-BRAVODeployBackupExcludePath -RuntimeRoot $form -DataRoot (Join-Path $bRuntime 'store') -DirectoryNames $bNames)
+                    $target = '.\копія форми\'
+                    [void](New-BRAVODeployBackupCopy -RuntimeRoot $form -BackupRoot $target -ExcludePath $paths)
+                    [string](Get-BRAVODeployBackupSize -RuntimeRoot $form -BackupRoot '.\інша\' -ExcludePath $paths) + '/' +
+                        @(Get-ChildItem -LiteralPath (Join-Path $bBox 'копія форми') -Recurse -File | Where-Object { $_.Name -like 'data.*' }).Count
+                } catch { 'ВИНЯТОК ' + $_.Exception.Message } finally {
+                    Pop-Location
+                    if (Test-Path -LiteralPath (Join-Path $bBox 'копія форми')) { Remove-Item -LiteralPath (Join-Path $bBox 'копія форми') -Recurse -Force }
+                }
+            })
+        $bSize = [string](Get-BRAVODeployBackupSize -RuntimeRoot $bRuntime -BackupRoot ($bRuntime + '.old_3') -ExcludePath $bExclude) + '/0'
+        Push-Location -LiteralPath $bRuntime
+        try { $bRelativeInside = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot '.\old' -ExcludePath $bExclude -FreeByteProvider { [long]10GB } } finally { Pop-Location }
+        Test-BRAVOCondition -Condition (@($bForms | Where-Object { $_ -ne $bSize }).Count -eq 0 -and -not $bRelativeInside.Allowed) `
+            -Name 'Deploy/BackupCopyDoesNotDependOnPathForm' `
+            -Failure "'/', подвійні '\', кінцевий '\' і відносні шляхи (від `$PWD) дають ту саму копію без даних, а відносний -BackupRoot усередині комплекту відхиляється (очікувано $bSize; факт $($bForms -join ' ; '); inside=$($bRelativeInside.Allowed))"
+
+        # Сам оновлювач зводить параметри до повних шляхів до UAC-перезапуску.
+        $bNormalize = $bAst.Find({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $n.Variable.Extent.Text -eq '$pathParameter' }, $true)
+        $bParameters = ''
+        if ($null -ne $bNormalize) {
+            Push-Location -LiteralPath $bBox
+            try {
+                $bParameters = & {
+                    $RuntimeRoot = 'ARCHIV/'; $BackupRoot = '\\server.invalid\share\kit copy\'; $ZipPath = '..\kit.zip'; $StagingRoot = ''
+                    . ([scriptblock]::Create($bNormalize.Extent.Text))
+                    @($RuntimeRoot, $BackupRoot, $ZipPath, $StagingRoot) -join '|'
+                }
+            } finally { Pop-Location }
+        }
+        $bExpected = @($bRuntime, '\\server.invalid\share\kit copy', (Join-Path (Split-Path -Parent $bBox) 'kit.zip'), '') -join '|'
+        Test-BRAVOCondition -Condition ($bParameters -eq $bExpected -and
+                $bNormalize.Extent.StartOffset -lt $bUpdater.IndexOf('if (-not $isElevated) {')) `
+            -Name 'Deploy/UpdaterResolvesPathsBeforeElevation' `
+            -Failure "RuntimeRoot, BackupRoot і ZipPath мають стати повними до UAC-перезапуску, UNC лишається UNC; факт: $bParameters; очікувано: $bExpected"
+
+        # Місце: нестача, невідоме (UNC), копія всередині комплекту.
+        $bNew = $bRuntime + '.old_2'
+        $bShort = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot $bNew -ExcludePath $bExclude -FreeByteProvider { [long]100MB }
+        $bUnknown = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot $bNew -ExcludePath $bExclude `
+            -FreeByteProvider { Get-BRAVODeployFreeByte -Path '\\server.invalid\share\kit' }
+        $bInside = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot (Join-Path $bRuntime 'old') -ExcludePath $bExclude -FreeByteProvider { [long]10GB }
+        $bPlanAt = $bUpdater.IndexOf('$backupPlan = Get-BRAVODeployBackupPlan')
+        $bRecheckAt = $bUpdater.LastIndexOf('$backupPlan = Get-BRAVODeployBackupPlan')
+        Test-BRAVOCondition -Condition (-not $bShort.Allowed -and $bShort.Message.Contains('100 MB') -and $bShort.Message.Contains('513 MB') -and
+                $bUnknown.Allowed -and $bUnknown.Severity -eq 'Warning' -and -not $bInside.Allowed -and
+                [long](Get-BRAVODeployFreeByte -Path $bNew) -gt 0 -and
+                $bPlanAt -gt 0 -and $bPlanAt -lt $bUpdater.IndexOf("Write-Step 'ЗУПИНЕНО — блокери preflight'") -and
+                $bRecheckAt -gt $bPlanAt -and $bRecheckAt -lt $bUpdater.IndexOf('$script:Quiesce = New-BRAVODeployQuiesce')) `
+            -Name 'Deploy/BackupSpaceIsCheckedBeforeTasksAreDisabled' `
+            -Failure "нестача місця зупиняє з числами ще до вимкнення завдань, невизначене місце - попередження, копія всередині комплекту - відмова (short=$($bShort.Message); unknown=$($bUnknown.Message); inside=$($bInside.Message))"
+
+        # Збій копіювання: зайнятий файл дає robocopy код 8 і більше.
+        $bLocked = [IO.File]::Open((Join-Path $bRuntime 'A.ps1'), [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $bError = ''
+        try { [void](New-BRAVODeployBackupCopy -RuntimeRoot $bRuntime -BackupRoot $bNew -ExcludePath $bExclude) } catch { $bError = $_.Exception.Message } finally { $bLocked.Dispose() }
+        $bForeign = Join-Path $bBox 'foreign'
+        [void][IO.Directory]::CreateDirectory($bForeign)
+        [IO.File]::WriteAllText((Join-Path $bForeign 'keep.txt'), 'x')
+        $bForeignError = ''
+        try { [void](New-BRAVODeployBackupCopy -RuntimeRoot $bRuntime -BackupRoot $bForeign -ExcludePath $bExclude) } catch { $bForeignError = $_.Exception.Message }
+        Test-BRAVOCondition -Condition ($bError.Contains('robocopy backup завершився з кодом') -and $bError.Contains($bNew) -and
+                -not (Test-Path -LiteralPath $bNew) -and $bForeignError -and (Test-Path -LiteralPath (Join-Path $bForeign 'keep.txt'))) `
+            -Name 'Deploy/FailedBackupCopyIsNamedAndRemoved' `
+            -Failure "невдала копія названа й прибрана, а наявний каталог не чіпається (error=$bError; foreign=$bForeignError)"
+    } finally {
+        if (Test-Path -LiteralPath $bBox) { Remove-Item -LiteralPath $bBox -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 # =====================================================================
@@ -7873,6 +8064,25 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
                 -not $qMixed.CanContinue -and $qMixedFlags -eq '000' -and (Test-Path -LiteralPath $qMarker)) `
             -Name 'Deploy/InterruptedReplaceKeepsTasksDisabled' `
             -Failure "перервана заміна: завдання вимкнені, позначка лишається, наступний запуск зупиняється (flags=$qMixedFlags)"
+
+        # відкат не вдався: те саме, і оператор знає, що копій немає й що робити
+        Remove-Item -LiteralPath $qMarker -Force
+        & $qReset
+        $q = & $qStart
+        [void](Suspend-BRAVODeployKitTask -State $q)
+        Set-BRAVODeployQuiesceStage -State $q -Stage Replacing
+        $qDone = Complete-BRAVODeployQuiesce -State $q -KitState Broken
+        $qBrokenFlags = & $qFlags
+        $qBrokenText = @($qDone.Messages | ForEach-Object { $_.Message }) -join ' '
+        $qAgain = Resolve-BRAVODeployInterruptedUpdate -MarkerPath $qMarker -RuntimeRoot $qRuntime -ReadOnly
+        $qAgainText = @($qAgain.Messages | ForEach-Object { $_.Message }) -join ' '
+        Test-BRAVOCondition `
+            -Condition ($qDone.HasFailure -and $qBrokenFlags -eq '000' -and (Test-Path -LiteralPath $qMarker) -and
+                $qBrokenText.Contains('РЕЗЕРВНІ КОПІЇ НЕ СТВОРЮВАТИМУТЬСЯ') -and $qBrokenText.Contains('запустіть цей скрипт ще раз') -and
+                $qBrokenText.Contains("-TaskName 'A'") -and $qBrokenText.Contains($qBackup) -and
+                -not $qAgain.CanContinue -and $qAgainText.Contains('Відкат того оновлення не вдався')) `
+            -Name 'Deploy/FailedRollbackKeepsTasksDisabledWithInstructions' `
+            -Failure "після невдалого відкату комплект не підтверджено: завдання лишаються вимкненими, позначка й інструкція є, наступний запуск пояснює стан (flags=$qBrokenFlags; $qBrokenText; again: $qAgainText)"
 
         [IO.File]::WriteAllText((Join-Path $qRuntime 'A.ps1'), 'old')
         $script:QTasks['A'].Settings.Enabled = $true
@@ -8151,7 +8361,7 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             param([string]$Needle, [int]$From = 0)
             $qUpdater.IndexOf($Needle, $From)
         }
-        $qBackupAt = & $qAt '$rcBackup = robocopy'
+        $qBackupAt = & $qAt '$rcBackup = New-BRAVODeployBackupCopy'
         Test-BRAVOCondition `
             -Condition (
                 (& $qAt '$notDisabled = @(Suspend-BRAVODeployUpdaterTask)') -ge 0 -and
@@ -8573,7 +8783,7 @@ function Import-BravoConfiguration {
     $stgUpdaterThrow = $stgUpdaterText.IndexOf('if (-not $stagedIntegrity.IsMatch) {')
     $stgUpdaterFlag = $stgUpdaterText.IndexOf('$script:DeployStarted = $true')
     $stgUpdaterDeploy = $stgUpdaterText.IndexOf('$rcDeploy = robocopy')
-    $stgUpdaterBackup = $stgUpdaterText.IndexOf('$rcBackup = robocopy')
+    $stgUpdaterBackup = $stgUpdaterText.IndexOf('$rcBackup = New-BRAVODeployBackupCopy')
     $stgInstallerCheck = $stgInstallerText.IndexOf('Assert-BRAVOInstallBundleIntegrity -BundleRoot $staged -BeforeDeploy')
     $stgInstallerMkdir = $stgInstallerText.IndexOf('[void](New-Item -ItemType Directory -Path $RuntimeRoot -Force)')
     $stgInstallerCopy = $stgInstallerText.IndexOf('& robocopy.exe $staged $RuntimeRoot')
