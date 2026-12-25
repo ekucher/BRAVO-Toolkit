@@ -188,13 +188,16 @@ function Invoke-BRAVODeployUpdaterRollback {
     $script:NewTaskRemovalFailed = $false
     $filesRestored = $false
     $removalFailures = @()
+    # Проблеми із завданнями оператор має побачити, але про файли вони нічого не кажуть:
+    # чи комплект цілий, вирішують помилки відновлення, маніфест, версія і guard.
+    $taskProblems = New-Object System.Collections.Generic.List[string]
     try {
         # BRAVO_SETUP нового комплекту вже міг увімкнути завдання.
-        foreach ($t in @(Suspend-BRAVODeployUpdaterTask)) { [void]$rollbackProblems.Add('не вимкнено завдання ' + $t) }
+        foreach ($t in @(Suspend-BRAVODeployUpdaterTask)) { $taskProblems.Add('не вимкнено завдання ' + $t) }
         # Вимкнення не зупиняє вже запущене; процеси не завершуються примусово.
         $running = @(Wait-BRAVODeployUpdaterTask)
         if ($running.Count -gt 0) {
-            [void]$rollbackProblems.Add('файли відкочено, поки виконувалися завдання: ' + ($running -join ', ') +
+            $taskProblems.Add('файли відкочено, поки виконувалися завдання: ' + ($running -join ', ') +
                 ' - перевірте їхні журнали й результат')
         }
 
@@ -239,7 +242,7 @@ function Invoke-BRAVODeployUpdaterRollback {
                 # Задачі Планувальника перереєстровуються з ВІДНОВЛЕНОГО комплекту:
                 # крок 6 уже міг зареєструвати їх за визначенням нового релізу.
                 $s2 = Invoke-BRAVODeployKitScript -Path (Join-Path $RuntimeRoot 'BRAVO_SETUP.ps1') -Arguments @('-Action', 'Scheduler', '-NoPause')
-                foreach ($t in @(Suspend-BRAVODeployUpdaterTask -AfterSetup)) { [void]$rollbackProblems.Add('не вимкнено завдання ' + $t) }
+                foreach ($t in @(Suspend-BRAVODeployUpdaterTask -AfterSetup)) { $taskProblems.Add('не вимкнено завдання ' + $t) }
                 if ((Get-BRAVODeploySetupExitVerdict -ExitCode $s2) -eq 'FAIL') { [void]$rollbackProblems.Add('BRAVO_SETUP -Action Scheduler після відкату exit ' + $s2) }
 
                 $v2 = Invoke-BRAVODeployKitScript -Path (Join-Path $RuntimeRoot 'BRAVO_SETUP.ps1') -Arguments @('-ValidateOnly', '-NoPause')
@@ -253,10 +256,10 @@ function Invoke-BRAVODeployUpdaterRollback {
     }
     # Через змінну скрипта, а не return: вивід дочірніх скриптів гейтів потрапляє
     # у конвеєр функції і зіпсував би повернуте значення.
-    $script:RollbackProblems = @($rollbackProblems.ToArray())
-    # Файли повернуто й підтверджено; не пройшли лише перевірки BRAVO_SETUP чи
-    # прибирання нових завдань.
-    $script:RollbackKitRestored = ($filesRestored -and $rollbackProblems.Count -gt 0 -and
+    $script:RollbackProblems = @($rollbackProblems.ToArray()) + @($taskProblems.ToArray())
+    # Файли повернуто й підтверджено; не пройшли лише перевірки BRAVO_SETUP,
+    # прибирання нових завдань чи пауза завдань.
+    $script:RollbackKitRestored = ($filesRestored -and $script:RollbackProblems.Count -gt 0 -and
         @($rollbackProblems | Where-Object { $_ -notlike 'BRAVO_SETUP *' -and $removalFailures -notcontains $_ }).Count -eq 0)
 }
 
@@ -312,6 +315,15 @@ foreach ($helperName in @('BRAVO.Deploy.Version.ps1', 'BRAVO.Deploy.Quiesce.ps1'
             '). Нічого не змінено — скопіюйте весь каталог deploy\, а не один скрипт.')
     }
     . $helperPath
+}
+
+# Шляхи - повні й в одному вигляді ще до UAC: перезапущений процес має інший поточний
+# каталог, а виключення даних з копії порівнюються як текст.
+foreach ($pathParameter in @('RuntimeRoot', 'BackupRoot', 'ZipPath', 'StagingRoot')) {
+    $pathValue = [string](Get-Variable -Name $pathParameter -ValueOnly)
+    if (-not [string]::IsNullOrWhiteSpace($pathValue)) {
+        Set-Variable -Name $pathParameter -Value (Resolve-BRAVODeployPath -Path $pathValue)
+    }
 }
 
 # БЕЗ /MIR: нічого не видаляємо. /XF і /XD — site-specific стан, який є в runtime
@@ -986,7 +998,7 @@ if ($gateFailures.Count -gt 0) {
     $tasksFailed = Complete-BRAVODeployUpdaterTask
     if ($rollbackProblems.Count -gt 0) {
         Write-Bad $(if ($script:RollbackKitRestored) {
-            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми. Усуньте причину й повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
+            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми (нижче). Усуньте їх; якщо не пройшов BRAVO_SETUP, повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
         } else { 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.' })
         foreach ($p in $rollbackProblems) { Write-Bad $p }
         Write-Bad ('Backup лишається тут: ' + $BackupRoot)
@@ -1042,7 +1054,7 @@ exit 0
         $script:KitState = Get-BRAVODeployUpdaterKitState
         if ($catchProblems.Count -gt 0) {
             Write-Bad $(if ($script:RollbackKitRestored) {
-            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми. Усуньте причину й повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
+            'ФАЙЛИ ВІДНОВЛЕНО (збігаються з RUNTIME_MANIFEST.json попереднього комплекту), але після відкату лишилися проблеми (нижче). Усуньте їх; якщо не пройшов BRAVO_SETUP, повторіть BRAVO_SETUP.ps1 -Action Scheduler та -ValidateOnly.'
         } else { 'ВІДКАТ НЕ ВДАВСЯ. Комплект у невизначеному стані, потрібне ручне втручання.' })
             foreach ($p in $catchProblems) { Write-Bad $p }
             Write-Bad ('Backup лишається тут: ' + $BackupRoot)

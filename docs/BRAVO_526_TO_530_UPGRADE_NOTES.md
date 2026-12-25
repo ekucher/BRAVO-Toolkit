@@ -395,6 +395,10 @@ $excludePaths = @($excludeDirs | ForEach-Object { "$runtime\$_" })
 $oldVersion = (Get-Content -LiteralPath "$backup\VERSION.json" -Raw -Encoding UTF8 | ConvertFrom-Json).packageVersion
 ```
 
+Якщо `pathSettings.BackupRoot` вказує на підкаталог комплекту (наприклад,
+`<каталог комплекту>\STORE`), додайте його, інакше копія на кроці 3 забере й резервні
+копії баз: `$excludePaths += "$runtime\STORE"`.
+
 Очікувано: жодного повідомлення. Якщо Windows блокує скрипт, а SHA-256 архіву ви
 звірили, виконайте `Get-ChildItem -LiteralPath $kit53 -Recurse -File | Unblock-File`
 і повторіть.

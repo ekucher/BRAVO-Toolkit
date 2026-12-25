@@ -10,6 +10,21 @@
 
 Set-StrictMode -Version 2.0
 
+function Resolve-BRAVODeployPath {
+    # Один вигляд шляху: повний, лише з '\', без подвійних і кінцевого. robocopy
+    # порівнює /XD як текст, а '\' перед закривальною лапкою псує йому аргументи.
+    # Відносний шлях рахується від $PWD: каталог процесу .NET за cd не змінюється.
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $provider = $null
+    $drive = $null
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path.Trim(), [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem') { throw ('Шлях не вказує на файлову систему: ' + $Path) }
+    $full = [System.IO.Path]::GetFullPath($resolved)
+    $trimmed = $full.TrimEnd('\')
+    if ($trimmed.Length -lt [System.IO.Path]::GetPathRoot($full).Length) { return $full }
+    return $trimmed
+}
+
 function Get-BRAVODeployBackupExcludePath {
     # Повні шляхи, а не імена: robocopy /XD <ім'я> відкинув би однойменний каталог
     # на будь-якій глибині, тобто й усередині modules\ чи docs\.
@@ -19,10 +34,10 @@ function Get-BRAVODeployBackupExcludePath {
         [AllowNull()][AllowEmptyString()][string]$DataRoot,
         [Parameter(Mandatory = $true)][string[]]$DirectoryNames
     )
-    $runtime = $RuntimeRoot.TrimEnd('\', '/')
+    $runtime = (Resolve-BRAVODeployPath -Path $RuntimeRoot).TrimEnd('\')
     $roots = @($runtime)
     if (-not [string]::IsNullOrWhiteSpace($DataRoot)) {
-        $data = [System.IO.Path]::GetFullPath($DataRoot).TrimEnd('\')
+        $data = Resolve-BRAVODeployPath -Path $DataRoot
         if ($data.StartsWith($runtime + '\', [StringComparison]::OrdinalIgnoreCase)) {
             $roots += $runtime + $data.Substring($runtime.Length)
         }
@@ -46,7 +61,7 @@ function Get-BRAVODeployBackupSize {
         [Parameter(Mandatory = $true)][string]$BackupRoot,
         [Parameter(Mandatory = $true)][string[]]$ExcludePath
     )
-    $arguments = @($RuntimeRoot.TrimEnd('\', '/'), $BackupRoot, '/E', '/L', '/BYTES', '/R:0', '/W:0',
+    $arguments = @((Resolve-BRAVODeployPath -Path $RuntimeRoot), (Resolve-BRAVODeployPath -Path $BackupRoot), '/E', '/L', '/BYTES', '/R:0', '/W:0',
         '/NDL', '/NC', '/NJH', '/NJS', '/XD') + $ExcludePath
     $output = @(robocopy.exe @arguments)
     $code = $LASTEXITCODE
@@ -64,9 +79,10 @@ function Get-BRAVODeployFreeByte {
     # UNC-шлях, неготовий диск, каталог за junction чи точкою монтування (літера
     # диска тоді показала б інший том).
     param([Parameter(Mandatory = $true)][string]$Path)
-    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return $null }
     try {
-        $directory = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($Path))
+        $full = Resolve-BRAVODeployPath -Path $Path
+        if ($full -notmatch '^[A-Za-z]:\\') { return $null }
+        $directory = [System.IO.Path]::GetDirectoryName($full)
         $volume = [System.IO.Path]::GetPathRoot($directory)
         while ($directory -and $directory -ne $volume) {
             if ([System.IO.Directory]::Exists($directory) -and
@@ -93,8 +109,10 @@ function Get-BRAVODeployBackupPlan {
         param([bool]$Allowed, [string]$Severity, [string]$Message, [long]$Bytes)
         [pscustomobject]@{ Allowed = $Allowed; Severity = $Severity; Message = $Message; Bytes = $Bytes }
     }
-    $runtime = [System.IO.Path]::GetFullPath($RuntimeRoot).TrimEnd('\') + '\'
-    if (([System.IO.Path]::GetFullPath($BackupRoot).TrimEnd('\') + '\').StartsWith($runtime, [StringComparison]::OrdinalIgnoreCase)) {
+    $RuntimeRoot = Resolve-BRAVODeployPath -Path $RuntimeRoot
+    $BackupRoot = Resolve-BRAVODeployPath -Path $BackupRoot
+    $runtime = $RuntimeRoot.TrimEnd('\') + '\'
+    if (($BackupRoot.TrimEnd('\') + '\').StartsWith($runtime, [StringComparison]::OrdinalIgnoreCase)) {
         return (& $plan $false 'Error' ('Каталог копії комплекту ' + $BackupRoot + ' лежить усередині самого комплекту. ' +
             'Вкажіть у -BackupRoot каталог поза ' + $RuntimeRoot + '.') 0)
     }
@@ -129,11 +147,13 @@ function New-BRAVODeployBackupCopy {
         [Parameter(Mandatory = $true)][string]$BackupRoot,
         [Parameter(Mandatory = $true)][string[]]$ExcludePath
     )
+    $RuntimeRoot = Resolve-BRAVODeployPath -Path $RuntimeRoot
+    $BackupRoot = Resolve-BRAVODeployPath -Path $BackupRoot
     [void](New-Item -ItemType Directory -Path $BackupRoot -ErrorAction Stop)
     $problem = 'копіювання перервано'
     $leftover = ''
     try {
-        $arguments = @($RuntimeRoot.TrimEnd('\', '/'), $BackupRoot, '/E', '/R:2', '/W:2', '/NFL', '/NDL', '/NJH', '/NJS', '/XD') + $ExcludePath
+        $arguments = @($RuntimeRoot, $BackupRoot, '/E', '/R:2', '/W:2', '/NFL', '/NDL', '/NJH', '/NJS', '/XD') + $ExcludePath
         $output = @(robocopy.exe @arguments)
         $code = $LASTEXITCODE
         if ($code -ge 8) {

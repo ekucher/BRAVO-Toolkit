@@ -7342,7 +7342,9 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         # Паузу завдань перевіряє блок Deploy/Quiesce* нижче.
         $script:OrchRunning = @()
         $script:OrchNewer = $null
+        $script:OrchNotDisabled = @()
         function Suspend-BRAVODeployUpdaterTask { param([switch]$AfterSetup)
+            $script:OrchNotDisabled
             if ($AfterSetup) { [IO.File]::AppendAllText($env:BRAVO_RB_LOG, ('suspend-after-setup' + [Environment]::NewLine)) } }
         function Wait-BRAVODeployUpdaterTask { $script:OrchRunning }
         $script:OrchRemoveFailed = @()
@@ -7468,9 +7470,22 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
             -Name "Rollback/OnlyConfirmedKitGetsItsTasksBack" `
             -Failure "стан комплекту після відкату (успіх; збій BRAVO_SETUP; неприбране завдання; збій guard; непідтверджені файли; записана вища версія; вища версія й непідтверджені файли): $kitStates"
 
+        # Проблеми самих завдань про файли нічого не кажуть: хеші й guard у порядку.
+        $script:OrchNotDisabled = @('BRAVO_HEALTH (відмовлено)')
+        [void](& $orchRun 0 0 0 '')
+        $notDisabledState = Get-BRAVODeployUpdaterKitState
+        $notDisabledShown = @($script:RollbackProblems | Where-Object { $_ -like 'не вимкнено завдання BRAVO_HEALTH*' }).Count
+        $script:OrchNotDisabled = @()
         $script:OrchRunning = @('BRAVO_ARCHIV')
+        [void](& $orchRun 0 0 0 '5.3.0')
+        $busyBrokenState = Get-BRAVODeployUpdaterKitState
         $busyRun = & $orchRun 0 0 0 ''
+        $busyState = Get-BRAVODeployUpdaterKitState
         $script:OrchRunning = @()
+        Test-BRAVOCondition `
+            -Condition ($notDisabledState -eq 'Untouched' -and $notDisabledShown -gt 0 -and $busyState -eq 'Untouched' -and $busyBrokenState -eq 'Broken') `
+            -Name "Rollback/TaskProblemsDoNotMakeConfirmedKitBroken" `
+            -Failure "підтверджений комплект повертає завдання, навіть якщо якесь виконувалося чи не вимкнулося (проблему показано); непідтверджений - ні (notDisabled=$notDisabledState/$notDisabledShown busy=$busyState busyBroken=$busyBrokenState)"
         $script:OrchNewer = '5.3.0'
         $script:VersionBlocked = $false
         $newerRun = & $orchRun 0 0 0 ''
@@ -7711,6 +7726,48 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
                 [IO.File]::ReadAllText((Join-Path $bRuntime 'A.ps1')) -eq 'kit-old' -and -not (Test-Path -LiteralPath (Join-Path $bRuntime 'NEW.ps1'))) `
             -Name 'Deploy/RollbackFromKitOnlyCopyLeavesDataUntouched' `
             -Failure "відкат за копією без даних повертає комплект і не змінює каталогів даних (errors=$(@($bRestore.Errors) -join '; '); problems=$(@($bMatch.Problems) -join '; '); втрачено: $($bDataLost -join ', '))"
+
+        # Форма шляху не має значення: '/', подвійні '\', кінцевий '\', відносний.
+        $bForms = @(
+            foreach ($form in @($bRuntime.Replace('\', '/'), $bRuntime.Replace('\', '\\'), ($bRuntime + '\'), '.\ARCHIV')) {
+                Push-Location -LiteralPath $bBox
+                try {
+                    $paths = @(Get-BRAVODeployBackupExcludePath -RuntimeRoot $form -DataRoot (Join-Path $bRuntime 'store') -DirectoryNames $bNames)
+                    $target = '.\копія форми\'
+                    [void](New-BRAVODeployBackupCopy -RuntimeRoot $form -BackupRoot $target -ExcludePath $paths)
+                    [string](Get-BRAVODeployBackupSize -RuntimeRoot $form -BackupRoot '.\інша\' -ExcludePath $paths) + '/' +
+                        @(Get-ChildItem -LiteralPath (Join-Path $bBox 'копія форми') -Recurse -File | Where-Object { $_.Name -like 'data.*' }).Count
+                } catch { 'ВИНЯТОК ' + $_.Exception.Message } finally {
+                    Pop-Location
+                    if (Test-Path -LiteralPath (Join-Path $bBox 'копія форми')) { Remove-Item -LiteralPath (Join-Path $bBox 'копія форми') -Recurse -Force }
+                }
+            })
+        $bSize = [string](Get-BRAVODeployBackupSize -RuntimeRoot $bRuntime -BackupRoot ($bRuntime + '.old_3') -ExcludePath $bExclude) + '/0'
+        Push-Location -LiteralPath $bRuntime
+        try { $bRelativeInside = Get-BRAVODeployBackupPlan -RuntimeRoot $bRuntime -BackupRoot '.\old' -ExcludePath $bExclude -FreeByteProvider { [long]10GB } } finally { Pop-Location }
+        Test-BRAVOCondition -Condition (@($bForms | Where-Object { $_ -ne $bSize }).Count -eq 0 -and -not $bRelativeInside.Allowed) `
+            -Name 'Deploy/BackupCopyDoesNotDependOnPathForm' `
+            -Failure "'/', подвійні '\', кінцевий '\' і відносні шляхи (від `$PWD) дають ту саму копію без даних, а відносний -BackupRoot усередині комплекту відхиляється (очікувано $bSize; факт $($bForms -join ' ; '); inside=$($bRelativeInside.Allowed))"
+
+        # Сам оновлювач зводить параметри до повних шляхів до UAC-перезапуску.
+        $bNormalize = $bAst.Find({ param($n) $n -is [System.Management.Automation.Language.ForEachStatementAst] -and
+                $n.Variable.Extent.Text -eq '$pathParameter' }, $true)
+        $bParameters = ''
+        if ($null -ne $bNormalize) {
+            Push-Location -LiteralPath $bBox
+            try {
+                $bParameters = & {
+                    $RuntimeRoot = 'ARCHIV/'; $BackupRoot = '\\server.invalid\share\kit copy\'; $ZipPath = '..\kit.zip'; $StagingRoot = ''
+                    . ([scriptblock]::Create($bNormalize.Extent.Text))
+                    @($RuntimeRoot, $BackupRoot, $ZipPath, $StagingRoot) -join '|'
+                }
+            } finally { Pop-Location }
+        }
+        $bExpected = @($bRuntime, '\\server.invalid\share\kit copy', (Join-Path (Split-Path -Parent $bBox) 'kit.zip'), '') -join '|'
+        Test-BRAVOCondition -Condition ($bParameters -eq $bExpected -and
+                $bNormalize.Extent.StartOffset -lt $bUpdater.IndexOf('if (-not $isElevated) {')) `
+            -Name 'Deploy/UpdaterResolvesPathsBeforeElevation' `
+            -Failure "RuntimeRoot, BackupRoot і ZipPath мають стати повними до UAC-перезапуску, UNC лишається UNC; факт: $bParameters; очікувано: $bExpected"
 
         # Місце: нестача, невідоме (UNC), копія всередині комплекту.
         $bNew = $bRuntime + '.old_2'

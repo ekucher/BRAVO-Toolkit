@@ -436,7 +436,10 @@ function Test-BRAVOMaintenanceClientsStillClosed {
     if ($reopened.Count -eq 0) { return $true }
 
     $reopenedDetails = (($reopened | ForEach-Object { "сесія $($_.SessionId) PID $($_.ProcessId)" }) -join '; ')
-    Write-Log -Message "BIS знову відкрито перед зміною моделі: $reopenedDetails -- реставрацію скасовано, bravocmd.exe НЕ викликано, модель не торкнута. Плановий слот лишається невиконаним, наступний плановий прогін повторить спробу; після -ForceRestore повторіть запуск, коли BIS закрито" -Level "ERROR"
+    $errorMsg = "BIS знову відкрито перед зміною моделі: $reopenedDetails -- реставрацію скасовано, bravocmd.exe НЕ викликано, модель не торкнута. Плановий слот лишається невиконаним, наступний плановий прогін повторить спробу; після -ForceRestore повторіть запуск, коли BIS закрито"
+    Write-Log -Message $errorMsg -Level "ERROR"
+    # Окремо не надсилається: іде причиною в підсумкове сповіщення прогону.
+    Send-SlackAlert -Message $errorMsg -IsCritical
     $script:criticalErrorOccurred = $true
     Write-BRAVOMaintenanceOperation -Name 'Перевірка клієнтів BIS перед зміною моделі' -Status 'FAIL' -Details $reopenedDetails
     return $false
@@ -502,7 +505,10 @@ function Invoke-BRAVOMaintenanceClientCloseStep {
     $stillRunningEntries = $clientGateResult.StillRunning
     if ($stillRunningEntries.Count -gt 0) {
         $stillRunningDetails = (($stillRunningEntries | ForEach-Object { "сесія $($_.SessionId) PID $($_.ProcessId)" }) -join '; ')
-        Write-Log -Message "BIS не вдалося закрити перед реставрацією: $stillRunningDetails -- реставрацію скасовано" -Level "ERROR"
+        $errorMsg = "BIS не вдалося закрити перед реставрацією: $stillRunningDetails -- реставрацію скасовано"
+        Write-Log -Message $errorMsg -Level "ERROR"
+        # Окремо не надсилається: іде причиною в підсумкове сповіщення прогону.
+        Send-SlackAlert -Message $errorMsg -IsCritical
         $script:criticalErrorOccurred = $true
         Write-BRAVOMaintenanceOperation -Name 'Закриття клієнтів BIS' -Status 'FAIL' -Details $stillRunningDetails
         return $false
