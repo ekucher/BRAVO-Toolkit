@@ -167,7 +167,7 @@ exit $LASTEXITCODE
             foreach ($key in $previous.Keys) { [Environment]::SetEnvironmentVariable($key, $previous[$key]) }
         }
         # Прибирається наприкінці: відновлення після переривання бере зі staging комплект.
-        foreach ($match in [regex]::Matches($output, 'BRAVO_UPDATE_[0-9a-f]{32}')) { $drLeftovers.Add((Join-Path $env:SystemRoot ('Temp\' + $match.Value))) }
+        foreach ($match in [regex]::Matches(($output -replace '\r?\n', ''), 'BRAVO_UPDATE_[0-9a-f]{32}')) { $drLeftovers.Add((Join-Path $env:SystemRoot ('Temp\' + $match.Value))) }
         # Консоль переносить довгі рядки посеред слова.
         return [pscustomobject]@{ ExitCode = $exitCode; Output = ($output -replace '\r?\n', ''); Raw = $output
             Tasks = (@([IO.File]::ReadAllText((Join-Path $Case 'tasks.json')) | ConvertFrom-Json | ForEach-Object { $_ } | ForEach-Object { $_.enabled }) -join ',') }

@@ -5,27 +5,20 @@
 # Update-BRAVOConfiguratorEffective/Invoke-BRAVOConfiguratorValidation/
 # Invoke-BRAVOConfiguratorApply — так само, як для будь-якої іншої зміни.
 #
-# Master-switch semantics (P1.6): LocalPlusSMB, Current і Manual
-# торкаються ЛИШЕ componentSettings.SFTP.Enabled/SMB.Enabled (або
-# взагалі нічого) — ніколи дочірніх прапорців (ArchiveUpload/ArchiveCopy).
-# Це узгоджується з canonical дизайном 5.2.2: master НІКОЛИ не мутує
-# дочірні прапорці; вимикання/вмикання SFTP чи SMB через preset — лише
-# перемикання master, а не "стирання"/"відновлення" child-налаштувань.
-#
-# feat/bravo-configurator-preset-baza-local: LocalOnly, LocalPlusSFTP і
-# LocalPlusSFTPAndSMB ДОДАТКОВО виставляють до 4 незалежних BAZA-прапорців
-# (componentSettings.Synchronization.BAZA_APP_LOCAL/BAZA_APP_SFTP/
-# BAZA_WWW_LOCAL/BAZA_WWW_SFTP) — свідоме розширення контракту, не
-# порушення "master не мутує дочірні прапорці" (ArchiveUpload/ArchiveCopy
-# і далі не чіпаються жодним preset). Детальне обґрунтування — у
-# докстрінгу Invoke-BRAVOConfiguratorPreset нижче.
+# Preset описує напрямок копіювання цілком: не лише головний вимикач SFTP/SMB,
+# а й усе, без чого напрямок нічого не копіює. Раніше preset не торкався
+# ArchiveUpload/ArchiveCopy, і «Локально + SMB» вмикав SMB без жодної копії
+# на ньому, а документи BAZA лишав узагалі без копії. Головний вимикач, як і
+# раніше, сам не змінює дочірніх прапорців: LocalOnly лишає ArchiveUpload/
+# ArchiveCopy такими, якими вони були. Детально — у докстрінгу
+# Invoke-BRAVOConfiguratorPreset нижче.
 #
 # Хвиля 2 «куди копіювати» (#282): набір значень кожного preset-а винесено
 # в чисту Get-BRAVOConfiguratorPresetOverrideSet; профілі напрямків
 # інсталятора (Get-BRAVOConfiguratorBackupDestinationProfile:
 # Cloud/CloudAndSamba/SambaOnly/LocalOnly) мають власні явні набори, бо
-# свідомо відрізняються від UI-пресетів: BAZA_*_SFTP лишаються на
-# конфігураційних дефолтах (див. докстрінг функції).
+# свідомо відрізняються від UI-пресетів: BAZA_*_SFTP і ArchiveUpload
+# лишаються на конфігураційних дефолтах (див. докстрінг функції).
 
 Set-StrictMode -Version 2.0
 
@@ -44,9 +37,9 @@ function Get-BRAVOConfiguratorPresetCatalog {
 
     return @(
         [pscustomobject]@{ Name = 'LocalOnly'; Label = 'Тільки локально'; Description = 'SFTP і SMB вимкнено глобально (обидва master-switches = $false); BAZA APP/WWW синхронізуються локально — валідна production-конфігурація.' }
-        [pscustomobject]@{ Name = 'LocalPlusSMB'; Label = 'Локально + SMB'; Description = 'SFTP вимкнено, SMB увімкнено глобально.' }
-        [pscustomobject]@{ Name = 'LocalPlusSFTP'; Label = 'Локально + SFTP'; Description = 'SFTP увімкнено, SMB вимкнено глобально.' }
-        [pscustomobject]@{ Name = 'LocalPlusSFTPAndSMB'; Label = 'Локально + SFTP + SMB'; Description = 'SFTP і SMB увімкнено глобально.' }
+        [pscustomobject]@{ Name = 'LocalPlusSMB'; Label = 'Локально + SMB'; Description = 'SFTP вимкнено; архіви копіюються на SMB, документи BAZA APP/WWW — у локальну копію (копіювання BAZA на SMB немає).' }
+        [pscustomobject]@{ Name = 'LocalPlusSFTP'; Label = 'Локально + SFTP'; Description = 'SMB вимкнено; архіви й документи BAZA APP/WWW копіюються на SFTP.' }
+        [pscustomobject]@{ Name = 'LocalPlusSFTPAndSMB'; Label = 'Локально + SFTP + SMB'; Description = 'Архіви копіюються на SFTP і SMB, документи BAZA APP/WWW — на SFTP.' }
         [pscustomobject]@{ Name = 'Current'; Label = 'Поточна конфігурація'; Description = 'Нічого не змінює — лишає модель як є.' }
         [pscustomobject]@{ Name = 'Manual'; Label = 'Вручну'; Description = 'Нічого не змінює — оператор редагує окремі поля самостійно.' }
     )
@@ -62,13 +55,16 @@ function Invoke-BRAVOConfiguratorPreset {
         трансформованої моделі дає ту саму пару override-значень (Set
         override — детермінована операція, не накопичувальна).
 
-        LocalPlusSMB/Current/Manual торкаються ЛИШЕ
-        componentSettings.SFTP.Enabled/SMB.Enabled (або взагалі нічого).
+        Current/Manual не змінюють нічого. Решта виставляють головні
+        вимикачі SFTP.Enabled/SMB.Enabled і копіювання архівів у ввімкнений
+        напрямок: з SFTP — SFTP.ArchiveUpload=true, з SMB —
+        SMB.ArchiveCopy=true. Дефолт ArchiveCopy — $false, а ArchiveUpload
+        міг бути вимкнений раніше: без цих значень preset обіцяв би копію,
+        якої немає. Прапорець вимкненого напрямку не змінюється.
 
-        LocalOnly/LocalPlusSFTP/LocalPlusSFTPAndSMB (feat/bravo-configurator-
-        preset-baza-local) ДОДАТКОВО виставляють до 4 BAZA-прапорців:
-          - LocalOnly: BAZA_APP_LOCAL=true, BAZA_WWW_LOCAL=true — "усі
-            локальні опції увімкнено", коли SFTP/SMB глобально вимкнені
+        Додатково виставляються до 4 BAZA-прапорців:
+          - LocalOnly і LocalPlusSMB: BAZA_APP_LOCAL=true, BAZA_WWW_LOCAL=true — "усі
+            локальні опції увімкнено", коли SFTP глобально вимкнено
             (BAZA_*_SFTP не чіпається — master і так вимкнений, тому їх
             raw-значення не впливає на Effective).
           - LocalPlusSFTP/LocalPlusSFTPAndSMB: BAZA_APP_LOCAL=false,
@@ -80,15 +76,11 @@ function Invoke-BRAVOConfiguratorPreset {
             default = $false ("вмикайте свідомо") — без цього форсування
             вимкнення BAZA_WWW_LOCAL лишило б WWW-компонент БЕЗ жодного
             активного каналу синхронізації (ні локально, ні по SFTP).
-          - LocalPlusSMB навмисно НЕ входить у цей список: BAZA-over-SMB
-            transport не існує в кодовій базі (лише BAZA_*_LOCAL і
-            BAZA_*_SFTP) — вимкнення BAZA_*_LOCAL тут осиротило б BAZA
-            без жодного каналу. Побудова BAZA-over-SMB — окрема, значно
-            більша backend-задача, свідомо поза межами цієї зміни.
+        BAZA-over-SMB transport не існує (лише BAZA_*_LOCAL і BAZA_*_SFTP),
+        тому без SFTP локальна синхронізація — єдина копія BAZA.
 
-        У кожному разі preset і далі НІКОЛИ не торкається ArchiveUpload/
-        ArchiveCopy — жоден інший override у моделі, крім явно
-        перелічених вище шляхів, не змінюється й не видаляється.
+        Жоден інший override у моделі, крім явно перелічених вище шляхів,
+        не змінюється й не видаляється.
     #>
     [CmdletBinding()]
     param(
@@ -122,10 +114,9 @@ function Get-BRAVOConfiguratorPresetOverrideSet {
         який виставляє preset. Нічого не читає й не пише.
     .DESCRIPTION
         Канонічне визначення пресетів (контракт описано в докстрінгу
-        Invoke-BRAVOConfiguratorPreset): master-вимикачі SFTP/SMB і, для
-        LocalOnly/LocalPlusSFTP/LocalPlusSFTPAndSMB, BAZA-прапорці.
-        ArchiveUpload/ArchiveCopy не входять у жоден набір. Current і
-        Manual повертають порожній набір.
+        Invoke-BRAVOConfiguratorPreset): головні вимикачі SFTP/SMB,
+        ArchiveUpload/ArchiveCopy для ввімкненого напрямку і BAZA-прапорці.
+        Current і Manual повертають порожній набір.
     .OUTPUTS
         [System.Collections.Specialized.OrderedDictionary]
     #>
@@ -144,12 +135,13 @@ function Get-BRAVOConfiguratorPresetOverrideSet {
         'LocalPlusSFTPAndSMB'  { $overrideSet['componentSettings.SFTP.Enabled'] = $true;  $overrideSet['componentSettings.SMB.Enabled'] = $true }
     }
 
-    # feat/bravo-configurator-preset-baza-local: 3 з 4 нетривіальних
-    # пресетів (крім LocalPlusSMB — див. докстрінг Invoke-BRAVOConfiguratorPreset
-    # щодо відсутності BAZA-over-SMB transport) додатково виставляють явні
-    # BAZA-override, узгоджені з обраною топологією синхронізації.
+    # Архіви мають справді потрапляти в кожен увімкнений напрямок.
+    if ($PresetName -in @('LocalPlusSFTP', 'LocalPlusSFTPAndSMB')) { $overrideSet['componentSettings.SFTP.ArchiveUpload'] = $true }
+    if ($PresetName -in @('LocalPlusSMB', 'LocalPlusSFTPAndSMB')) { $overrideSet['componentSettings.SMB.ArchiveCopy'] = $true }
+
+    # BAZA-over-SMB немає: без SFTP єдина копія BAZA — локальна.
     switch ($PresetName) {
-        'LocalOnly' {
+        { $_ -in @('LocalOnly', 'LocalPlusSMB') } {
             $overrideSet['componentSettings.Synchronization.BAZA_APP_LOCAL'] = $true
             $overrideSet['componentSettings.Synchronization.BAZA_WWW_LOCAL'] = $true
         }
@@ -162,6 +154,33 @@ function Get-BRAVOConfiguratorPresetOverrideSet {
     }
 
     return $overrideSet
+}
+
+function Get-BRAVOConfiguratorPresetChange {
+    <#
+    .SYNOPSIS
+        Чиста функція: що саме змінить preset у поточній моделі — для
+        переліку «було -> стане» перед застосуванням. Порожній результат —
+        усі значення вже такі.
+    .OUTPUTS
+        [pscustomobject] { Path; Label; Before; After }
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][array]$Model,
+        [Parameter(Mandatory = $true)]
+        [ValidateSet('LocalOnly', 'LocalPlusSMB', 'LocalPlusSFTP', 'LocalPlusSFTPAndSMB', 'Current', 'Manual')]
+        [string]$PresetName
+    )
+
+    $overrideSet = Get-BRAVOConfiguratorPresetOverrideSet -PresetName $PresetName
+    foreach ($path in @($overrideSet.Keys)) {
+        foreach ($setting in @($Model | Where-Object { [string]$_.Path -eq $path })) {
+            $before = if ([bool]$setting.OverridePresent) { $setting.OverrideValue } else { $setting.DefaultValue }
+            if (Test-BRAVOConfiguratorValueEquality -Left $before -Right $overrideSet[$path]) { continue }
+            [pscustomobject]@{ Path = $path; Label = [string]$setting.Metadata.Label; Before = $before; After = $overrideSet[$path] }
+        }
+    }
 }
 
 function Get-BRAVOConfiguratorBackupDestinationProfile {
@@ -181,7 +200,7 @@ function Get-BRAVOConfiguratorBackupDestinationProfile {
 
         Набори значень профілів визначено ЯВНО, а не похідно від
         Get-BRAVOConfiguratorPresetOverrideSet, бо вони свідомо
-        відрізняються від UI-пресетів (сам UI-preset лишається без змін):
+        відрізняються від UI-пресетів:
 
           * правило власника: дефолти нової інсталяції дорівнюють
             дефолтам конфігурації, крім вимикачів напрямків. Тому профілі
@@ -189,7 +208,8 @@ function Get-BRAVOConfiguratorBackupDestinationProfile {
             конфігураційних дефолтах (BAZA_WWW_SFTP за замовчуванням
             $false і вмикається свідомо для конкретного сервера), тоді як
             UI-пресети LocalPlusSFTP/LocalPlusSFTPAndSMB вмикають
-            BAZA_APP_SFTP/BAZA_WWW_SFTP;
+            BAZA_APP_SFTP/BAZA_WWW_SFTP і ArchiveUpload: на налаштованому
+            сервері ці прапорці могли бути вимкнені раніше;
           * профілі з Samba пишуть componentSettings.SMB.ArchiveCopy =
             $true. Дефолт ArchiveCopy — $false, а SMB.Enabled сам по собі
             нічого не копіює (Get-BRAVOEffectiveStorageConfiguration:
@@ -443,6 +463,7 @@ Export-ModuleMember -Function @(
     'Get-BRAVOConfiguratorPresetCatalog',
     'Invoke-BRAVOConfiguratorPreset',
     'Get-BRAVOConfiguratorPresetOverrideSet',
+    'Get-BRAVOConfiguratorPresetChange',
     'Get-BRAVOConfiguratorBackupDestinationProfile',
     'Test-BRAVOConfiguratorBackupDestinationEffective'
 )

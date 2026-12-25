@@ -103,6 +103,8 @@ function Get-BRAVOConfiguratorPreview {
         CredentialChanges  = $credentialChanges.ToArray()
         Warnings           = $warnings
         BlockingErrors     = $blockingErrors
+        # Наслідки, які оператор мусить підтвердити явно перед збереженням.
+        ConsentFindings    = @($validation.Findings | Where-Object { $_.RequiresConsent })
         HasBlockingErrors  = ($blockingErrors.Count -gt 0)
         HasChanges         = ($rawChanges.Count -gt 0 -or $effectiveChanges.Count -gt 0)
     }

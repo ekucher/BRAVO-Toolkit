@@ -694,6 +694,29 @@ function Show-BRAVOConfiguratorUIMessage {
     [void][System.Windows.Forms.MessageBox]::Show($Text, $Caption, [System.Windows.Forms.MessageBoxButtons]::OK, $Icon)
 }
 
+function Confirm-BRAVOConfiguratorUIQuestion {
+    # Запитання Так/Ні; початково вибрано «Ні» — випадковий Enter нічого не
+    # змінює. Повертає $true лише на «Так».
+    param([Parameter(Mandatory = $true)][string]$Text)
+    $answer = [System.Windows.Forms.MessageBox]::Show(
+        $Text, 'BRAVO Configurator',
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Warning,
+        [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    return ($answer -eq [System.Windows.Forms.DialogResult]::Yes)
+}
+
+function Invoke-BRAVOConfiguratorUIModal {
+    # Єдине місце, де вікно справді показується: self-test підміняє його й
+    # перевіряє побудовану форму без показу.
+    param(
+        [Parameter(Mandatory = $true)]$Form,
+        $Owner
+    )
+    if ($null -ne $Owner) { return $Form.ShowDialog($Owner) }
+    return $Form.ShowDialog()
+}
+
 function Set-BRAVOConfiguratorUISplitterDistanceSafe {
     <#
     .SYNOPSIS
@@ -1092,7 +1115,9 @@ function Show-BRAVOConfiguratorUIPreviewDialog {
         Показує модальний preview-діалог (RawChanges/EffectiveChanges/
         CredentialChanges/Warnings/BlockingErrors) перед реальним Apply.
         Повертає $true лише якщо оператор підтвердив І HasBlockingErrors=false
-        (кнопка підтвердження вимкнена, коли є blocking errors).
+        (кнопка підтвердження вимкнена, коли є blocking errors). Наслідки з
+        ConsentFindings показано окремо вгорі: кнопка вимкнена, доки
+        оператор не поставить позначку згоди.
     .DESCRIPTION
         P2-B.11: resizable, MinimumSize, стартовий розмір затиснутий до
         WorkingArea власника (той самий Get-BRAVOConfiguratorUIStartupSize,
@@ -1173,7 +1198,8 @@ function Show-BRAVOConfiguratorUIPreviewDialog {
     $confirmButton.Text = 'Застосувати'
     $confirmButton.AutoSize = $true
     $confirmButton.Margin = New-Object System.Windows.Forms.Padding(6)
-    $confirmButton.Enabled = -not [bool]$Preview.HasBlockingErrors
+    $consentFindings = @($Preview.ConsentFindings)
+    $confirmButton.Enabled = (-not [bool]$Preview.HasBlockingErrors) -and $consentFindings.Count -eq 0
     $confirmButton.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $buttonPanel.Controls.Add($confirmButton)
 
@@ -1186,11 +1212,39 @@ function Show-BRAVOConfiguratorUIPreviewDialog {
 
     $dialog.Controls.Add($textBox)
     $dialog.Controls.Add($buttonPanel)
+
+    $consentCheckBox = $null
+    if ($consentFindings.Count -gt 0) {
+        $consentPanel = New-Object System.Windows.Forms.TableLayoutPanel
+        $consentPanel.Dock = [System.Windows.Forms.DockStyle]::Top
+        $consentPanel.AutoSize = $true
+        $consentPanel.ColumnCount = 1
+        $consentPanel.Padding = New-Object System.Windows.Forms.Padding(8)
+        [void]$consentPanel.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+
+        $consentLabel = New-Object System.Windows.Forms.Label
+        $consentLabel.AutoSize = $true
+        $consentLabel.Dock = [System.Windows.Forms.DockStyle]::Fill
+        $consentLabel.ForeColor = [System.Drawing.Color]::Firebrick
+        $consentLabel.Text = 'УВАГА' + [Environment]::NewLine +
+            [string]::Join([Environment]::NewLine, @($consentFindings | ForEach-Object { [string]$_.Message }))
+        $consentPanel.Controls.Add($consentLabel, 0, 0)
+
+        $consentCheckBox = New-Object System.Windows.Forms.CheckBox
+        $consentCheckBox.AutoSize = $true
+        $consentCheckBox.Text = 'Я розумію наслідки й хочу зберегти саме так'
+        $consentCheckBox.AccessibleDescription = $consentLabel.Text
+        $consentCheckBox.Enabled = -not [bool]$Preview.HasBlockingErrors
+        $consentCheckBox.Add_CheckedChanged({ $confirmButton.Enabled = $consentCheckBox.Checked })
+        $consentPanel.Controls.Add($consentCheckBox, 0, 1)
+        $dialog.Controls.Add($consentPanel)
+    }
     $dialog.AcceptButton = $confirmButton
     $dialog.CancelButton = $cancelButton
 
-    $result = if ($null -ne $Owner) { $dialog.ShowDialog($Owner) } else { $dialog.ShowDialog() }
-    return ($result -eq [System.Windows.Forms.DialogResult]::OK) -and (-not [bool]$Preview.HasBlockingErrors)
+    $result = Invoke-BRAVOConfiguratorUIModal -Form $dialog -Owner $Owner
+    return ($result -eq [System.Windows.Forms.DialogResult]::OK) -and (-not [bool]$Preview.HasBlockingErrors) -and
+        ($null -eq $consentCheckBox -or $consentCheckBox.Checked)
 }
 
 function Confirm-BRAVOConfiguratorUIDiscardChanges {
@@ -1731,6 +1785,17 @@ function Show-BRAVOConfiguratorMainForm {
     $presetApplyButton.Add_Click({
         if ($presetComboBox.SelectedIndex -lt 0) { return }
         $selectedPreset = $presetCatalog[$presetComboBox.SelectedIndex]
+        $presetChanges = @(Get-BRAVOConfiguratorPresetChange -Model $state.Model -PresetName $selectedPreset.Name)
+        if ($presetChanges.Count -eq 0) {
+            Show-BRAVOConfiguratorUIMessage -Text "Пресет «$($selectedPreset.Label)» нічого не змінить: усі його значення вже такі."
+            return
+        }
+        $presetLines = @($presetChanges | ForEach-Object {
+            "$($_.Label): $(if ([bool]$_.Before) { 'так' } else { 'ні' }) → $(if ([bool]$_.After) { 'так' } else { 'ні' })"
+        })
+        $presetQuestion = "Пресет «$($selectedPreset.Label)» змінить (було → стане):`n`n" + ($presetLines -join "`n") +
+            "`n`nЗастосувати? У файл нічого не запишеться, доки ви не натиснете «Застосувати...»."
+        if (-not (Confirm-BRAVOConfiguratorUIQuestion -Text $presetQuestion)) { return }
         $state.Model = Invoke-BRAVOConfiguratorPreset -Model $state.Model -PresetName $selectedPreset.Name
         $state.EffectiveStale = $true
         & $refreshCenterPanel
@@ -1948,7 +2013,7 @@ function Show-BRAVOConfiguratorMainForm {
         }
     })
 
-    [void]$form.ShowDialog()
+    [void](Invoke-BRAVOConfiguratorUIModal -Form $form)
 
     # P2-A.4 (correction): outcome оцінюється проти ПОТОЧНОГО
     # $state.ProductionBaseline (Get-BRAVOConfiguratorSessionOutcome,

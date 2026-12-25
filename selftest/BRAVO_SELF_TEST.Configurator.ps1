@@ -972,10 +972,8 @@ Test-BRAVOCondition (
     'Configurator Presets: LocalOnly НЕ виставляє override для BAZA_APP_SFTP/BAZA_WWW_SFTP' `
     "AppSftpOverridePresent=$($configuratorPresetLocalOnlyBazaAppSftp[0].OverridePresent) WwwSftpOverridePresent=$($configuratorPresetLocalOnlyBazaWwwSftp[0].OverridePresent)"
 
-# AC4: LocalPlusSMB регресія (критичний негативний тест) — застосування
-# LocalPlusSMB до моделі з ПОПЕРЕДНЬО виставленими BAZA-override НЕ
-# змінює їх. Немає BAZA-over-SMB transport у кодовій базі — вимкнення
-# BAZA_*_LOCAL тут осиротило б BAZA без жодного каналу синхронізації.
+# AC4: LocalPlusSMB не вимикає локальну копію BAZA (BAZA-over-SMB немає) і
+# не змінює сирі BAZA_*_SFTP: їх усе одно вимикає головний вимикач SFTP.
 $configuratorPresetSmbBazaBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.Synchronization.BAZA_APP_LOCAL' -Value $true
 $configuratorPresetSmbBazaBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetSmbBazaBase -Path 'componentSettings.Synchronization.BAZA_WWW_SFTP' -Value $true
 $configuratorPresetLocalPlusSmb = Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetSmbBazaBase -PresetName 'LocalPlusSMB'
@@ -985,7 +983,7 @@ Test-BRAVOCondition (
     [bool]$configuratorPresetLocalPlusSmbBazaAppLocal[0].OverrideValue -eq $true -and
     [bool]$configuratorPresetLocalPlusSmbBazaWwwSftp[0].OverrideValue -eq $true
 ) `
-    'Configurator Presets: LocalPlusSMB НЕ змінює раніше виставлені BAZA-overrides (немає BAZA-over-SMB каналу)' `
+    'Configurator Presets: LocalPlusSMB лишає локальну копію BAZA і не змінює сирий BAZA_WWW_SFTP' `
     "BAZA_APP_LOCAL=$($configuratorPresetLocalPlusSmbBazaAppLocal[0].OverrideValue) BAZA_WWW_SFTP=$($configuratorPresetLocalPlusSmbBazaWwwSftp[0].OverrideValue)"
 
 # AC5: LocalPlusSFTP / LocalPlusSFTPAndSMB -> BAZA_APP_LOCAL=false,
@@ -1023,6 +1021,90 @@ $configuratorPresetSftpBothTwiceBazaWwwSftp = @($configuratorPresetSftpBothTwice
 Test-BRAVOCondition ([bool]$configuratorPresetSftpBothTwiceBazaWwwSftp[0].OverrideValue -eq $true) `
     'Configurator Presets: повторне застосування LocalPlusSFTPAndSMB — ідемпотентне для BAZA_WWW_SFTP' `
     "BAZA_WWW_SFTP=$($configuratorPresetSftpBothTwiceBazaWwwSftp[0].OverrideValue)"
+
+# Пресет мусить давати копії, які обіцяє його назва: рахується чинний стан
+# через справжній loader, а не самі прапорці. Старт — модель, де вивантаження
+# архіву на SFTP раніше вимкнули, а документи BAZA копіюються лише на SFTP.
+$configuratorCopyBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.SFTP.ArchiveUpload' -Value $false
+$configuratorCopyAfterSftp = Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyBase -PresetName 'LocalPlusSFTP'
+$configuratorCopyExpected = [ordered]@{
+    'LocalPlusSFTP'                = @{ Model = $configuratorCopyAfterSftp; Upload = $true; SmbCopy = $false }
+    'LocalPlusSFTPAndSMB'          = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyBase -PresetName 'LocalPlusSFTPAndSMB'); Upload = $true; SmbCopy = $true }
+    'LocalPlusSMB'                 = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB'); Upload = $false; SmbCopy = $true }
+    'LocalPlusSFTP->LocalPlusSMB'  = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyAfterSftp -PresetName 'LocalPlusSMB'); Upload = $false; SmbCopy = $true }
+    'LocalPlusSFTP->LocalOnly'     = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyAfterSftp -PresetName 'LocalOnly'); Upload = $false; SmbCopy = $false }
+}
+$configuratorCopyFailures = @()
+foreach ($configuratorCopyCase in $configuratorCopyExpected.Keys) {
+    $configuratorCopyEntry = $configuratorCopyExpected[$configuratorCopyCase]
+    $configuratorCopyEffective = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $configuratorFixtureRuntimeRoot `
+        -CandidateOverrides (ConvertTo-BRAVOConfiguratorOverrideHashtable -Model $configuratorCopyEntry.Model)
+    $configuratorCopyUncovered = @($configuratorCopyEffective.bazaSyncEffective.Components | Where-Object { -not $_.AnyEnabled } | ForEach-Object { $_.Name })
+    if ([bool]$configuratorCopyEffective.storageEffective.SFTP.ArchiveUpload -ne $configuratorCopyEntry.Upload -or
+        [bool]$configuratorCopyEffective.storageEffective.SMB.ArchiveCopy -ne $configuratorCopyEntry.SmbCopy -or
+        $configuratorCopyUncovered.Count -gt 0) {
+        $configuratorCopyFailures += "${configuratorCopyCase}: ArchiveUpload=$($configuratorCopyEffective.storageEffective.SFTP.ArchiveUpload) ArchiveCopy=$($configuratorCopyEffective.storageEffective.SMB.ArchiveCopy) BAZA без копії=$($configuratorCopyUncovered -join ',')"
+    }
+}
+Test-BRAVOCondition ($configuratorCopyFailures.Count -eq 0) `
+    'Configurator Presets: кожен пресет справді дає копії архівів і BAZA у своїх напрямках (також після іншого пресета)' `
+    ($configuratorCopyFailures -join ' | ')
+
+# Компонент BAZA без жодної копії -> WARNING зі згодою, незалежно від пресета.
+# Матриця чистого правила: типова конфігурація й свідомо вимкнена BAZA WWW
+# тривоги не дають.
+Import-Module (Join-Path $root 'modules\BRAVO.Discovery\BRAVO.Discovery.psd1') -Force
+Import-Module (Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.psd1') -Force
+$configuratorBazaDefaults = (Get-BRAVODefaultConfiguration).componentSettings.Synchronization
+$configuratorBazaCases = @(
+    @{ Name = 'типова'; Sftp = $true; Set = @{}; Presence = 'Present'; Expected = '' }
+    @{ Name = 'SFTP вимкнено'; Sftp = $false; Set = @{}; Presence = 'Present'; Expected = 'BAZA_APP' }
+    @{ Name = 'SFTP вимкнено, WWW хотіли в хмару'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Present'; Expected = 'BAZA_APP,BAZA_WWW' }
+    @{ Name = 'те саме, WWW на сервері немає'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Absent'; Expected = 'BAZA_APP' }
+    @{ Name = 'те саме, WWW не вдалося визначити'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Error'; Expected = 'BAZA_APP,BAZA_WWW' }
+    @{ Name = 'SFTP вимкнено, APP локально'; Sftp = $false; Set = @{ BAZA_APP_LOCAL = $true }; Presence = 'Present'; Expected = '' }
+    @{ Name = 'APP вимкнено обома прапорцями'; Sftp = $true; Set = @{ BAZA_APP_SFTP = $false }; Presence = 'Present'; Expected = 'BAZA_APP' }
+)
+$configuratorBazaFailures = @()
+foreach ($configuratorBazaCase in $configuratorBazaCases) {
+    $configuratorBazaSync = @{}
+    foreach ($configuratorBazaKey in $configuratorBazaDefaults.Keys) { $configuratorBazaSync[$configuratorBazaKey] = $configuratorBazaDefaults[$configuratorBazaKey] }
+    foreach ($configuratorBazaKey in $configuratorBazaCase.Set.Keys) { $configuratorBazaSync[$configuratorBazaKey] = $configuratorBazaCase.Set[$configuratorBazaKey] }
+    $configuratorBazaActual = @(Get-BRAVOBazaComponentWithoutCopy `
+        -EffectiveSynchronization (Get-BRAVOEffectiveSynchronizationConfiguration -Synchronization $configuratorBazaSync -GlobalSftpEnabled $configuratorBazaCase.Sftp) `
+        -Synchronization $configuratorBazaSync -DefaultSynchronization $configuratorBazaDefaults -BazaWWWPresence $configuratorBazaCase.Presence |
+        ForEach-Object { $_.Name }) -join ','
+    if ($configuratorBazaActual -ne $configuratorBazaCase.Expected) { $configuratorBazaFailures += "$($configuratorBazaCase.Name): '$configuratorBazaActual' замість '$($configuratorBazaCase.Expected)'" }
+}
+Test-BRAVOCondition ($configuratorBazaFailures.Count -eq 0) `
+    'Discovery/BazaComponentWithoutCopy: тривога лише там, де копія очікується, а жоден канал не діє' `
+    ($configuratorBazaFailures -join ' | ')
+
+$configuratorBazaOffModel = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.SFTP.Enabled' -Value $false
+$configuratorBazaOffModel = Update-BRAVOConfiguratorEffective -Model $configuratorBazaOffModel -RuntimeRoot $configuratorFixtureRuntimeRoot
+$configuratorBazaDefaultModel = Update-BRAVOConfiguratorEffective -Model $configuratorPresetBaseModel -RuntimeRoot $configuratorFixtureRuntimeRoot
+$configuratorBazaOffPreview = Get-BRAVOConfiguratorPreview -ModelBefore $configuratorBazaDefaultModel -ModelAfter $configuratorBazaOffModel
+$configuratorBazaDefaultPreview = Get-BRAVOConfiguratorPreview -ModelBefore $configuratorBazaDefaultModel -ModelAfter $configuratorBazaDefaultModel
+Test-BRAVOCondition (
+    @($configuratorBazaOffPreview.ConsentFindings).Count -eq 1 -and
+    [string]$configuratorBazaOffPreview.ConsentFindings[0].Path -eq 'componentSettings.Synchronization.BAZA_APP_LOCAL' -and
+    [string]$configuratorBazaOffPreview.ConsentFindings[0].Severity -eq 'WARNING' -and
+    @($configuratorBazaDefaultPreview.ConsentFindings).Count -eq 0
+) `
+    'Configurator Preview: вимкнений вручну SFTP лишає BAZA APP без копії -> потрібна згода; на типовій конфігурації згоди не треба' `
+    "Off=$(@($configuratorBazaOffPreview.ConsentFindings | ForEach-Object { $_.Path }) -join ',') Default=$(@($configuratorBazaDefaultPreview.ConsentFindings).Count)"
+
+# Перелік «було -> стане» перед пресетом: лише значення, що справді зміняться.
+$configuratorPresetChanges = @(Get-BRAVOConfiguratorPresetChange -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB')
+$configuratorPresetChangesText = @($configuratorPresetChanges | ForEach-Object { "$($_.Path):$($_.Before)->$($_.After)" } | Sort-Object) -join ' '
+$configuratorPresetRepeat = @(Get-BRAVOConfiguratorPresetChange -Model (Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB') -PresetName 'LocalPlusSMB')
+Test-BRAVOCondition (
+    $configuratorPresetChangesText -eq ('componentSettings.SFTP.Enabled:True->False componentSettings.SMB.ArchiveCopy:False->True ' +
+        'componentSettings.Synchronization.BAZA_APP_LOCAL:False->True componentSettings.Synchronization.BAZA_WWW_LOCAL:False->True') -and
+    $configuratorPresetRepeat.Count -eq 0
+) `
+    'Configurator Presets: перелік змін містить лише те, що зміниться; повторно — порожній' `
+    "Changes=$configuratorPresetChangesText Repeat=$($configuratorPresetRepeat.Count)"
 
 # ===== P1.8 Preview: семантичний diff =====
 

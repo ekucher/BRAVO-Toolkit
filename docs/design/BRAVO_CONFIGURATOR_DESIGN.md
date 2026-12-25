@@ -388,10 +388,20 @@ UI-логіку в CI без інтерактивного desktop/ShowDialog().
 ### 10.2. Presets (`BRAVO.Configurator.Presets`)
 
 Чисті model-трансформації — `Invoke-BRAVOConfiguratorPreset -Model -PresetName`
-повертає НОВИЙ Model[], торкаючись ЛИШЕ `componentSettings.SFTP.Enabled`/
-`componentSettings.SMB.Enabled` (master-switches; ніколи дочірніх
-прапорців — вони лишаються тим, чим були, канонічний master AND child
-контракт сам вирішує ефективну поведінку). `Current`/`Manual` — no-op.
+повертає НОВИЙ Model[]. Пресет виставляє головні вимикачі
+`componentSettings.SFTP.Enabled`/`SMB.Enabled` і все, без чого ввімкнений
+напрямок нічого не копіює: `SFTP.ArchiveUpload`, `SMB.ArchiveCopy`, прапорці
+BAZA (без SFTP — `BAZA_*_LOCAL`, бо BAZA-over-SMB немає). Прапорці архівів
+вимкненого напрямку не змінюються. Початковий контракт «ніколи дочірніх
+прапорців» скасовано: з ним «Локально + SMB» не копіював на SMB нічого, а
+документи BAZA лишав без жодної копії. `Current`/`Manual` — no-op.
+Перед застосуванням UI показує `Get-BRAVOConfiguratorPresetChange` («було →
+стане») і питає згоди.
+
+Незалежно від пресета, компонент BAZA без жодної чинної копії
+(`Get-BRAVOBazaComponentWithoutCopy`, `BRAVO.Discovery`) дає WARNING з
+`RequiresConsent`: у попередньому перегляді кнопка збереження вимкнена, доки
+оператор не поставить позначку згоди.
 Жоден preset не пише файл; результат іде через звичайний
 Update-BRAVOConfiguratorEffective -> Preview -> Apply той самий шлях, що
 й ручне редагування.
