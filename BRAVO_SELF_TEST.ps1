@@ -11058,25 +11058,25 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     $operationsSafelyTotalCount = $operationsSafelyArchiveCount + $operationsSafelyHealthCount + $operationsSafelyMaintenanceCount
     Test-BRAVOCondition `
         -Condition (
-            $operationsSafelyArchiveCount -eq 4 -and
+            $operationsSafelyArchiveCount -eq 5 -and
             $operationsSafelyHealthCount -eq 3 -and
             $operationsSafelyMaintenanceCount -eq 1 -and
-            $operationsSafelyTotalCount -eq 8 -and
+            $operationsSafelyTotalCount -eq 9 -and
             # #448 (real regression, fixed): зовнішній null-check НА CALL
             # SITE лишається навмисно, попри дедуплікацію — PowerShell
             # обчислює ВСІ аргументи викову (включно з
             # $credentialSettings.Targets) ДО входу в
             # Send-BRAVOOperationsEventSafely, тож внутрішній null-check
             # обгортки НЕ рятує від обчислення аргументів, коли звітність
-            # вимкнена. 3 простих сайти Archive (з 4; четвертий — Main-
+            # вимкнена. 4 простих сайти Archive (з 5; п'ятий — Main-
             # fallback із власним Test-Path-гейтом, інша форма) і всі 3
             # Health-сайти мають зберегти літеральний зовнішній if.
-            ([regex]::Matches($archiveScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 3 -and
+            ([regex]::Matches($archiveScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 4 -and
             ([regex]::Matches($healthScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 3
         ) `
         -Name 'OperationsHooks/NotificationCallSiteCountMatchesRecord' `
-        -Failure ("кількість викликів Send-BRAVOOperationsEventSafely мусить лишатися Archive=4/Health=3/" +
-            "Maintenance=1 (разом 8), і 3 простих сайти Archive + усі 3 Health-сайти мусять зберігати " +
+        -Failure ("кількість викликів Send-BRAVOOperationsEventSafely мусить лишатися Archive=5/Health=3/" +
+            "Maintenance=1 (разом 9), і 4 простих сайти Archive + усі 3 Health-сайти мусять зберігати " +
             "зовнішній 'if (`$null -ne `$operationsReportingSettings) {' (аргументи викову обчислюються " +
             "ДО входу в обгортку — внутрішній null-check сам не рятує); " +
             "фактично Archive=$operationsSafelyArchiveCount, Health=$operationsSafelyHealthCount, " +
