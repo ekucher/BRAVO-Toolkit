@@ -20057,6 +20057,8 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     @($maintenanceClientReopened.Events | Where-Object { $_ -like 'NATIVE*Виконання реставрації*' }).Count -eq 0 -and
                     @($maintenanceClientReopened.Events | Where-Object { $_ -ceq 'RESTORE-BEGIN' -or $_ -like 'RESTORE-ACCOUNTING*' -or $_ -ceq 'RECOVERY-CALL' }).Count -eq 0 -and
                     @($maintenanceClientReopened.Events | Where-Object { $_ -ceq 'STEP 4/8 Реставрація моделі FAIL' }).Count -eq 1 -and
+                    # BIS могла писати під час архівації: сумнівний архів не має витіснити старі точки.
+                    @($maintenanceClientReopened.Events | Where-Object { $_ -like 'LOG-WARNING Retention архівів реставрації пропущено*' }).Count -eq 1 -and
                     $maintenanceClientReopened.ServicesStarted -and $maintenanceClientReopened.MarkerCleared -and
                     (& $maintenanceOrchestrationFinallyTail $maintenanceClientReopened.Events)
                 ) `

@@ -11588,7 +11588,10 @@ if ($bravoFilePhaseAllowed) {
         $restoreSessionUnsafeForRetention = (
             ($script:restoreArchiveFailed -and -not $restoreArchiveFailedBefore) -or
             ($script:restoreIntegrityFailed -and -not $restoreIntegrityFailedBefore) -or
-            (-not $script:modelIntegrityEstablished)
+            (-not $script:modelIntegrityEstablished) -or
+            # BIS могла писати під час архівації: цей before-архів не має витіснити
+            # старіші точки. Окремо від restoreArchiveFailed, бо той змінив би код 60.
+            $restoreAbortedByReopenedClient
         )
         # Компактні деталі кроку (task item 13) — повний файловий список
         # лишається лише в Write-Log/Send-SlackAlert вище (authoritative log).
