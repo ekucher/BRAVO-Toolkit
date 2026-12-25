@@ -441,6 +441,9 @@ function Write-BRAVOServiceQuiescenceState {
         [Parameter(Mandatory = $true)][object[]]$Services,
         [string]$LogFile,
         [switch]$RestartSuppressed,
+        # Необов'язково: компоненти, які власник змінює (DataRestore). Після
+        # обриву показує, що саме треба відновити, перш ніж зняти маркер.
+        [string[]]$Components = @(),
         # #297: точні початкові start type служб, які власник тимчасово
         # переводить у Disabled на час restore (@{ Name; StartMode }).
         # Пишеться ДО зміни (write-ahead) — див. Suspend-BRAVOServiceAutostart.
@@ -499,6 +502,7 @@ function Write-BRAVOServiceQuiescenceState {
             [ordered]@{ Name = [string]$_.Name; StartMode = [string]$_.StartMode }
         })
     }
+    if ($Components.Count -gt 0) { $state['components'] = @($Components) }
     $temporaryStatePath = Join-Path $stateDirectory ('.BRAVO_SERVICE_QUIESCENCE_{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     $backupStatePath = Join-Path $stateDirectory ('.BRAVO_SERVICE_QUIESCENCE_{0}.bak' -f [guid]::NewGuid().ToString('N'))
     $stateReplaced = $false

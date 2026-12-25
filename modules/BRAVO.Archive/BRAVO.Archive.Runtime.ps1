@@ -11144,7 +11144,8 @@ function Main {
         }
     }
 
-    if ($enableLunchArchiveCleanup) {
+    # Після обірваного відновлення старі копії не видаляються зовсім.
+    if ($enableLunchArchiveCleanup -and $null -eq $interruptedRestore) {
         $effectiveLunchArchiveRetentionMonths = 2
         try {
             if ($null -ne $lunchArchiveRetentionMonths -and [int]$lunchArchiveRetentionMonths -gt 0) {

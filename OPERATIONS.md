@@ -930,7 +930,12 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk','Ntfs'} -M
 - Maintenance не зупиняє й не запускає служби BRAVO, тож їхні журнали не
   обробляються; якщо служба BRAVO при цьому працює, код — `60`;
 - архіви реставрації не видаляються;
-- нічна копія створюється, але зі статусом `INCOMPLETE` (код `40`).
+- кожна нова копія створюється, але зі статусом `INCOMPLETE` (код `40`). Якщо
+  архівацію запускає сам Maintenance (`ArchiveAfterMaintenance`), його код через
+  це — `60`;
+- `BRAVO_DATA_RESTORE.ps1 -Mode InPlace` відмовляє (код `30`), якщо не охоплює
+  компоненти, які змінював обірваний прогін: інакше відновлення лише BLOG
+  «підтвердило» б пошкоджену MODEL.
 
 Видалення маркера означає, що ви підтвердили цілісність MODEL. Не видаляйте
 його, доки модель не відновлено.
@@ -939,8 +944,11 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk','Ntfs'} -M
 `BRAVO_MAINTENANCE.ps1`; якщо обірвався `BRAVO_DATA_RESTORE.ps1`, дійте за
 «Окремий випадок: процес перервано під час InPlace-відновлення» нижче):
 
-1. Переконайтеся, що `bravocmd.exe` і BIS закрито, а служби BRAVO зупинено:
-   `Get-Process bravocmd, Bis -ErrorAction SilentlyContinue`.
+1. Закрийте вікно PowerShell обірваного запуску, якщо воно ще відкрите.
+   Переконайтеся, що `bravocmd.exe` і BIS закрито, а служби BRAVO зупинено:
+   `Get-Process bravocmd, Bis -ErrorAction SilentlyContinue`. Скопіюйте маркер
+   `BRAVO_SERVICE_QUIESCENCE.json` убік: з нього беруться типи запуску й перелік
+   служб для кроків 6–7.
 2. Знайдіть у журналі `BRAVO_MAINTENANCE_*.log` саме того прогону шлях
    before-архіву. Скопіюйте `.mdz` і `.mdz.sha512` в інше місце.
 3. Перевірте архів (пароль введіть на запит):
@@ -950,9 +958,11 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk','Ntfs'} -M
    ```
 
    Код, відмінний від `0`, — зупиніться: цей архів непридатний, відновлюйте з
-   придатної копії через `BRAVO_DATA_RESTORE.ps1`.
-4. Перенесіть **вміст** каталогу MODEL в окремий порожній каталог на тому ж
-   диску. Сам каталог лишіть: на ньому права доступу служби.
+   придатної копії через `BRAVO_DATA_RESTORE.ps1 -Mode InPlace -Component All`;
+   після успіху він сам прибере маркер і поверне служби, кроки 4–7 не потрібні.
+4. Перевірте, що на диску є місце для ще однієї повної MODEL. Перенесіть
+   **вміст** каталогу MODEL в окремий порожній каталог на тому ж диску. Сам
+   каталог лишіть: на ньому права доступу служби.
 5. Розпакуйте архів у порожній MODEL:
 
    ```powershell
@@ -962,7 +972,8 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk','Ntfs'} -M
    Продовжуйте лише за коду `0`.
 6. Поверніть службам типи запуску з поля `startTypeSnapshot` маркера
    (команди `sc.exe config` — у кроці 6 розділу нижче) і видаліть маркер.
-7. Запустіть служби, перевірте LIMS, потім виконайте `.\BRAVO_ARCHIV.ps1` і
+7. Запустіть лише служби, які в копії маркера мають `"RestartIntent": true`,
+   перевірте LIMS, потім виконайте `.\BRAVO_ARCHIV.ps1` і
    `.\BRAVO_HEALTH.ps1 -NoPause`.
 
 **Ліміт повторів автоматичної реставрації (`BRAVO_MAINTENANCE.ps1`, Issue

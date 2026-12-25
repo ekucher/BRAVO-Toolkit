@@ -1978,6 +1978,30 @@ function Get-BRAVODataRestorePartialSetWarning {
         ($SelectedComponentTypes -join ', '), ($remaining -join ', '), $adviceText)
 }
 
+function Get-BRAVODataRestoreUncoveredInterruptedComponents {
+    # Компоненти, які обірваний прогін міг лишити частковими, а це відновлення
+    # не охоплює. Успішний InPlace знімає маркер restartSuppressed і запускає
+    # служби, тож непорожній результат забороняє прогін: відновлення лише BLOG
+    # інакше «підтвердило» б пошкоджену MODEL. Maintenance змінює тільки MODEL;
+    # DataRestore пише свій набір у маркер; маркер без набору (старіша версія)
+    # вимагає всіх компонентів обраної копії.
+    param(
+        [Parameter(Mandatory = $true)][object]$MarkerState,
+        [Parameter(Mandatory = $true)][object]$Manifest,
+        [Parameter(Mandatory = $true)][string[]]$SelectedComponentTypes
+    )
+
+    $recorded = $MarkerState.PSObject.Properties['components']
+    $interrupted = if ([string]$MarkerState.owner -ne 'BRAVO_DATA_RESTORE') {
+        @('MODEL')
+    } elseif ($null -ne $recorded -and @($recorded.Value).Count -gt 0) {
+        @($recorded.Value | ForEach-Object { [string]$_ })
+    } else {
+        @(Get-BRAVODataRestoreComponentSelection -Manifest $Manifest -RequestedComponent 'All')
+    }
+    return @($interrupted | Where-Object { $SelectedComponentTypes -notcontains $_ })
+}
+
 function Invoke-BRAVODataRestoreServiceStateChange {
     # Дзеркало Invoke-ServiceStateChange (Maintenance): команда + очікування
     # фактичного стану з таймаутом, без довіри до проміжних помилок cmdlet.
@@ -4030,6 +4054,19 @@ try {
             if ($orphanContext.OwnerAlive -or [string]$orphanRepair.Status -eq 'OwnerAlive') {
                 Stop-BRAVODataRestoreRun -Category RestoreFailed -Reason ("ownership-маркер служб належить живому процесу ({0}) — одночасний restore заборонено (#333); дочекайтеся його завершення" -f $orphanContext.Owner)
             }
+            $interruptedMarkerState = Read-BRAVOServiceQuiescenceState
+            if ($null -ne $interruptedMarkerState -and [bool]$interruptedMarkerState.restartSuppressed) {
+                # Маркер цього самого процесу — слід невдалого прогону в тій
+                # самій консолі; контекст вище власних маркерів не показує.
+                if ([int]$interruptedMarkerState.pid -eq $PID) {
+                    Stop-BRAVODataRestoreRun -Category InvalidConfiguration -Reason 'попереднє відновлення в цьому вікні PowerShell не завершилося — жодних змін не внесено. Закрийте вікно й запустіть команду в новому'
+                }
+                $uncoveredComponents = @(Get-BRAVODataRestoreUncoveredInterruptedComponents `
+                        -MarkerState $interruptedMarkerState -Manifest $selectedManifest -SelectedComponentTypes $componentTypes)
+                if ($uncoveredComponents.Count -gt 0) {
+                    Stop-BRAVODataRestoreRun -Category InvalidConfiguration -Reason ("попередній прогін {0} обірвався під час зміни {1}, а це відновлення їх не охоплює — жодних змін не внесено. Відновіть їх разом (-Component All, копія з цими компонентами) або вручну за OPERATIONS.md, код 43" -f [string]$interruptedMarkerState.owner, ($uncoveredComponents -join ', '))
+                }
+            }
             if ([bool]$orphanContext.RestartSuppressed -or [string]$orphanRepair.Status -eq 'HeldSuppressed') {
                 $script:dataRestoreInheritedSuppression = $true
             }
@@ -4118,7 +4155,8 @@ try {
             # Restart-intent для оператора продубльовано в лог-файлі цього
             # прогону (аудиторський запис вище). Збій запису = аборт
             # (fail-closed). Маркер не пишеться лише коли немає ні наміру
-            # відновлення, ні знімка типів запуску (власного чи чужого) —
+            # відновлення, ні знімка типів запуску (власного чи чужого), ні
+            # успадкованого маркера (його успішний прогін має прибрати) —
             # типово для тестових/ізольованих прогонів: без маркера watchdog
             # і так ніколи не діє.
             #
@@ -4162,7 +4200,8 @@ try {
                 Stop-BRAVODataRestoreRun -Category RestoreFailed -Reason "не вдалося очистити чужий маркер служб від записів поза керованим набором (#333): $($_.Exception.Message)"
             }
             $orphanHeldSnapshot = @($orphanContext.HeldSnapshot)
-            if ($servicesWithRestartIntent.Count -gt 0 -or $script:dataRestoreStartTypeSnapshot.Count -gt 0 -or $orphanHeldSnapshot.Count -gt 0) {
+            if ($servicesWithRestartIntent.Count -gt 0 -or $script:dataRestoreStartTypeSnapshot.Count -gt 0 -or $orphanHeldSnapshot.Count -gt 0 -or
+                $script:dataRestoreInheritedSuppression) {
                 try {
                     $markerServices = @($servicesWithRestartIntent)
                     if ($markerServices.Count -eq 0) { $markerServices = @($managedServicesForQuiescence) }
@@ -4174,6 +4213,7 @@ try {
                         }) `
                         -LogFile ([string]$script:dataRestoreLogFile) `
                         -RestartSuppressed `
+                        -Components $componentTypes `
                         -StartTypeSnapshot $script:dataRestoreStartTypeSnapshot `
                         -PreserveForeignStartTypeSnapshot
                     $script:dataRestoreQuiescenceMarkerWritten = $true

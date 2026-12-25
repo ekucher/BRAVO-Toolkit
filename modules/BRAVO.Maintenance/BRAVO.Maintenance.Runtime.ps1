@@ -11342,6 +11342,12 @@ if ($bravoFilePhaseAllowed) {
                             }
                             $script:quiescenceMarkerSuppressedForRestore = $true
                         } catch {
+                            # Маркер, записаний саме тут, міг лягти на диск до збою:
+                            # модель не торкнута, тож сліду аварії лишати не можна
+                            # (Clear прибирає лише власний маркер).
+                            if (-not $script:quiescenceMarkerWrittenThisRun) {
+                                try { [void](Clear-BRAVOServiceQuiescenceState) } catch { Write-Log -Message "Не вдалося прибрати ownership-маркер: $($_.Exception.Message)" -Level "WARNING" }
+                            }
                             $quiescenceSuppressionReady = $false
                             $restoreAbortedBeforeDestructivePhase = $true
                             $exitCode = $null
