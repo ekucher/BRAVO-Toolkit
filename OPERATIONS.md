@@ -952,8 +952,8 @@ Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='disk','Ntfs'} -M
    Get-Process bravocmd, Bis -ErrorAction SilentlyContinue
    ```
 
-   Скопіюйте маркер `BRAVO_SERVICE_QUIESCENCE.json` убік: з нього беруться типи
-   запуску й перелік служб для кроків 6–7.
+   Скопіюйте файл маркера убік: з нього беруться типи запуску й перелік служб
+   для кроків 6–7.
 2. Знайдіть у журналі `BRAVO_MAINTENANCE_*.log` саме того прогону шлях
    before-архіву. Скопіюйте `.mdz` і `.mdz.sha512` в інше місце.
 3. Перевірте архів (пароль введіть на запит):
