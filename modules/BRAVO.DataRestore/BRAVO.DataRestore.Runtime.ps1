@@ -1923,6 +1923,61 @@ function Remove-BRAVODataRestoreDisallowedMarkerSnapshotEntries {
     return @($rejected | ForEach-Object { [string]$_.Name })
 }
 
+function Get-BRAVODataRestoreOpenProcessWarnings {
+    # Попередження в плані InPlace ДО підтвердження: клієнтські програми
+    # (KillProcesses, напр. Bis), відкриті просто зараз. Лише читає. Доля
+    # процесу залежить від Managed того самого знімка, за яким діє
+    # Stop-BRAVODataRestoreServices: некерований запис (служба Disabled або не
+    # встановлена) він пропускає, тож такий процес ніхто не закриє — текст це
+    # каже прямо. Імен користувачів немає навмисно: лише номери сесій.
+    param([AllowEmptyCollection()][object[]]$Snapshot = @())
+
+    foreach ($entry in $Snapshot) {
+        foreach ($processName in @($entry.KillProcesses)) {
+            $openProcesses = @(Get-Process -Name $processName -ErrorAction SilentlyContinue)
+            if ($openProcesses.Count -eq 0) { continue }
+            $sessionText = @($openProcesses | ForEach-Object { [int]$_.SessionId } | Sort-Object -Unique) -join ', '
+            $openText = "УВАГА: зараз відкрито $processName — процесів: $($openProcesses.Count), сесії Windows: $sessionText."
+            if ([bool]$entry.Managed) {
+                "$openText Одразу після підтвердження (з -Force — без паузи) їх буде закрито примусово, незбережені в них дані пропадуть. Спершу попросіть користувачів зберегти роботу й вийти."
+            } else {
+                "$openText Службу $($entry.Name) вимкнено (Disabled) або не встановлено, тому відновлення ці процеси НЕ закриє. Закрийте їх самі до підтвердження: відкрита програма може зірвати відновлення або далі працювати зі старими даними."
+            }
+        }
+    }
+}
+
+function Get-BRAVODataRestorePartialSetWarning {
+    # Попередження в плані InPlace: частина компонентів сервера не входить у
+    # це відновлення й лишиться поточною. Рахуються лише компоненти, чий
+    # live-каталог існує і не порожній — решті нема з чим розійтися.
+    # Повертає один рядок або $null.
+    param(
+        [Parameter(Mandatory = $true)][object]$Manifest,
+        [Parameter(Mandatory = $true)][string[]]$SelectedComponentTypes,
+        [Parameter(Mandatory = $true)][hashtable]$LiveSources
+    )
+
+    $remaining = @(foreach ($componentType in @('MODEL', 'BLOG', 'BRAVOEXCH')) {
+        if ($SelectedComponentTypes -contains $componentType) { continue }
+        $liveDirectory = [string]$LiveSources[$componentType]
+        if ([string]::IsNullOrWhiteSpace($liveDirectory)) { continue }
+        if (@(Get-ChildItem -LiteralPath $liveDirectory -Force -ErrorAction SilentlyContinue | Select-Object -First 1).Count -eq 0) { continue }
+        $componentType
+    })
+    if ($remaining.Count -eq 0) { return $null }
+
+    $available = @(Get-BRAVODataRestoreComponentSelection -Manifest $Manifest -RequestedComponent 'All')
+    $missing = @($remaining | Where-Object { $available -notcontains $_ })
+    $adviceText = if ($missing.Count -eq 0) {
+        "Радимо відновити всі компоненти однієї копії: -Component All -GenerationId $([string]$Manifest.generationId)."
+    } else {
+        "У цій копії немає: $($missing -join ', '). Радимо обрати копію, де є всі компоненти (перелік — -ListGenerations), і відновити їх разом: -Component All."
+    }
+    return ("УВАГА: відновлюється лише {0}; {1} — без змін, поточні дані. Дати даних між компонентами можуть розійтися. {2}" -f
+        ($SelectedComponentTypes -join ', '), ($remaining -join ', '), $adviceText)
+}
+
 function Invoke-BRAVODataRestoreServiceStateChange {
     # Дзеркало Invoke-ServiceStateChange (Maintenance): команда + очікування
     # фактичного стану з таймаутом, без довіри до проміжних помилок cmdlet.
@@ -4021,6 +4076,20 @@ try {
                 -Name 'Знімок стану служб' `
                 -Status 'OK' `
                 -Duration ((Get-Date) - $stageStartedAt)
+
+            # Останнє перед підтвердженням: що втратять користувачі й що
+            # лишиться поточним. Рівень WARNING показує рядок і в журналі, і в
+            # консолі (ConsoleLevel), зокрема з -Force. $dataRestoreWarningCount
+            # навмисно не змінюється: оператор іде на це свідомо, результат
+            # відновлення від цього не гірший — код завершення той самий.
+            $inPlacePlanWarnings = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($script:dataRestoreServiceSnapshot)) +
+                @(Get-BRAVODataRestorePartialSetWarning `
+                    -Manifest $selectedManifest `
+                    -SelectedComponentTypes $componentTypes `
+                    -LiveSources $dataRestoreStagingLiveSources | Where-Object { $_ })
+            foreach ($inPlacePlanWarning in $inPlacePlanWarnings) {
+                Write-DataRestoreLog -Message $inPlacePlanWarning -Level 'WARNING' -Console
+            }
 
             # Підтвердження — після повного плану, до першої деструктивної дії.
             if (-not (Request-BRAVODataRestoreConfirmation `
