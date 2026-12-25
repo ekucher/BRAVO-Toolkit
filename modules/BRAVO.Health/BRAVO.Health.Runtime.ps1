@@ -108,10 +108,12 @@ function Get-BRAVOHealthCleanRunNotificationPlan {
         [string]$NotificationMode,
         [int]$EmptySourceWarningCount,
         # Проігнорований BRAVO.config без BRAVO.local.config — той самий WARNING-маршрут.
-        [bool]$LegacyConfigIgnored
+        [bool]$LegacyConfigIgnored,
+        # Давно не було ремонту моделі — так само.
+        [bool]$ModelRestoreOverdue
     )
 
-    $warned = $EmptySourceWarningCount -gt 0 -or $LegacyConfigIgnored
+    $warned = $EmptySourceWarningCount -gt 0 -or $LegacyConfigIgnored -or $ModelRestoreOverdue
     $send = (-not $NoSlack) -and (
         (($NotifyOnSuccess -or $ForceNotification) -and $NotificationMode -eq 'all') -or
         ($warned -and @('all', 'errors_only') -contains $NotificationMode)
@@ -5082,6 +5084,8 @@ function New-SlackAlertMessage {
     }
     $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
+    $modelRestoreWarning = Get-Variable -Name healthModelRestoreWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($modelRestoreWarning) { $resultLines.Add(":warning: $modelRestoreWarning") }
 
     if ($serviceIssues.Count -gt 0) {
         $resultLines.Add("")
@@ -5347,10 +5351,13 @@ function New-SlackSuccessMessage {
     # попередження у звіті, але код завершення лишається 0.
     $legacyConfigWarning = Get-Variable -Name healthLegacyConfigWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
     if ($legacyConfigWarning) { $resultLines.Add(":warning: $legacyConfigWarning") }
+    $modelRestoreWarning = Get-Variable -Name healthModelRestoreWarning -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if ($modelRestoreWarning) { $resultLines.Add(":warning: $modelRestoreWarning") }
 
     $reportActions = @(
         if ($legacyConfigWarning) { "перенести налаштування з BRAVO.config у BRAVO.local.config (docs\BRAVO_526_TO_530_UPGRADE_NOTES.md, розділ 1)" }
         if ($emptySourceWarningComponents.Count -gt 0) { "перевірити порожній каталог джерела або підтвердити новий baseline (BRAVO_SETUP.ps1 -Action Test -ValidateOnly -ConfirmDiscoveryBaseline)" }
+        if ($modelRestoreWarning) { "перевірити журнали BRAVO_MAINTENANCE_*.log і час нічного запуску задачі обслуговування: він має припадати на вікно реставрації (maintenanceSettings.Restore.WindowStart/WindowEnd)" }
         if ($BazaAutoArchiveEvents.Count -gt 0) { $BazaAutoArchiveEvents[0].ActionText }
     )
     return New-BRAVOOperatorNotificationMessage `
@@ -5606,12 +5613,15 @@ function Get-BRAVOHealthSuccessFingerprint {
         # список непорожній, тож відбиток без них не змінився.
         [string[]]$EmptySourceWarningComponents = @(),
         # Так само: без проігнорованого BRAVO.config відбиток не змінюється.
-        [bool]$LegacyConfigIgnored
+        [bool]$LegacyConfigIgnored,
+        # Лише ознака, без дати й віку: вони не мають обходити дедуплікацію.
+        [bool]$ModelRestoreOverdue
     )
 
     $canonicalLines = New-Object System.Collections.Generic.List[string]
     $canonicalLines.Add('schema=1')
     if ($LegacyConfigIgnored) { $canonicalLines.Add('legacyConfigIgnored=True') }
+    if ($ModelRestoreOverdue) { $canonicalLines.Add('modelRestoreOverdue=True') }
     $canonicalLines.Add("localVerified=$([bool]$DestinationSummary.LocalVerified)")
     $canonicalLines.Add("sftpVerified=$([bool]$DestinationSummary.SftpVerified)")
     $canonicalLines.Add("smbVerified=$([bool]$DestinationSummary.SmbVerified)")
@@ -6506,6 +6516,125 @@ function Write-BRAVOHealthCloudFilesWarnings {
     return $warnings
 }
 
+function Get-BRAVOHealthModelRestoreAge {
+    # Вік останнього успішного ремонту моделі за BRAVO_RESTORE_STATE.json.
+    # Файл пише BRAVO.Maintenance; LastSuccessfulRestoreAt оновлюють обидва
+    # успішні шляхи — плановий і -ForceRestore. Тут лише читання однієї дати:
+    # політику слотів, квоти й повторів Health не повторює.
+    # Status: Missing | NoDate | Corrupt | Future | Fresh | Overdue. Не кидає.
+    param(
+        [Parameter(Mandatory = $true)][string]$StateRoot,
+        [Parameter(Mandatory = $true)][datetime]$Now,
+        # Успішний -ForceRestore покриває наступний тижневий слот, тож між
+        # двома штатними ремонтами буває 14 діб і кілька годин (вікно й
+        # тривалість реставрації); 16 — із запасом.
+        [int]$MaxAgeDays = 16
+    )
+
+    $result = [pscustomobject]@{ Status = 'Missing'; LastRestoreAt = $null; MaxAgeDays = $MaxAgeDays; Error = '' }
+    $statePath = Join-Path $StateRoot 'BRAVO_RESTORE_STATE.json'
+    if (-not (Test-Path -LiteralPath $statePath -PathType Leaf)) { return $result }
+    try {
+        # Спільний доступ із Delete: Maintenance атомарно замінює цей файл, і
+        # читання Health не має зірвати їй запис успішного ремонту.
+        $stateStream = New-Object IO.FileStream($statePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+        try {
+            $stateText = (New-Object IO.StreamReader($stateStream, [Text.Encoding]::UTF8)).ReadToEnd()
+        } finally {
+            $stateStream.Dispose()
+        }
+        if ([string]::IsNullOrWhiteSpace($stateText)) { throw 'файл порожній' }
+        $state = ConvertFrom-BRAVOJson -InputObject $stateText
+        if ($state -isnot [System.Management.Automation.PSCustomObject]) { throw 'вміст не є JSON-об''єктом' }
+        $dateProperty = $state.PSObject.Properties['LastSuccessfulRestoreAt']
+        if ($null -eq $dateProperty -or [string]::IsNullOrWhiteSpace([string]$dateProperty.Value)) {
+            $result.Status = 'NoDate'
+            return $result
+        }
+        $result.LastRestoreAt = [datetime]::Parse(
+            [string]$dateProperty.Value,
+            [Globalization.CultureInfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::RoundtripKind)
+    } catch {
+        $result.Status = 'Corrupt'
+        $result.Error = $_.Exception.Message
+        return $result
+    }
+    $age = $Now.ToUniversalTime() - $result.LastRestoreAt.ToUniversalTime()
+    $result.Status = if ($age.TotalMinutes -lt -5) {
+        'Future'
+    } elseif ($age.TotalDays -gt $MaxAgeDays) {
+        'Overdue'
+    } else {
+        'Fresh'
+    }
+    return $result
+}
+
+function Get-BRAVOHealthModelRestoreWarning {
+    # Текст попередження «ремонту моделі давно не було» або $null. Кожен
+    # випадок, коли тривоги немає, але дату не підтверджено, лишає рядок у
+    # журналі. Стан служби читається лише для простроченої дати.
+    param(
+        [Parameter(Mandatory = $true)][string]$StateRoot,
+        [Parameter(Mandatory = $true)][datetime]$Now,
+        [Parameter(Mandatory = $true)][string]$BravoServiceName,
+        [bool]$MaintenanceTaskEnabled = $true
+    )
+
+    $restoreAge = Get-BRAVOHealthModelRestoreAge -StateRoot $StateRoot -Now $Now
+    $dateText = if ($null -ne $restoreAge.LastRestoreAt) { $restoreAge.LastRestoreAt.ToString('dd.MM.yyyy HH:mm') } else { '' }
+    switch ($restoreAge.Status) {
+        'Fresh' {
+            Write-HealthLog "Ремонт моделі: останній успішний $dateText"
+            return $null
+        }
+        { $_ -in @('Missing', 'NoDate') } {
+            Write-HealthLog 'Ремонт моделі: дати останнього успішного ремонту ще немає (нова інсталяція або стан старої версії) — вік не перевірено'
+            return $null
+        }
+        'Corrupt' {
+            Write-HealthLog "Ремонт моделі: BRAVO_RESTORE_STATE.json не читається ($($restoreAge.Error)) — вік не перевірено; що робити, пише журнал BRAVO_MAINTENANCE" -Level WARNING -Environmental
+            return $null
+        }
+        'Future' {
+            Write-HealthLog "Ремонт моделі: дата останнього успішного ремонту в майбутньому ($dateText) — вік не перевірено; перевірте годинник сервера" -Level WARNING -Environmental
+            return $null
+        }
+    }
+
+    if (-not $MaintenanceTaskEnabled) {
+        Write-HealthLog "Ремонт моделі: останній успішний $dateText; планове обслуговування вимкнено конфігурацією (schedulerSettings.Maintenance.Enabled) — без попередження"
+        return $null
+    }
+    # Тимчасовий Disabled на час роботи BRAVO має Condition = OwnedByBravo і
+    # перевірку не вимикає; Disabled від оператора чи відсутня служба — так
+    # само вимикають ремонт і в самій Maintenance.
+    $serviceCondition = [string](Get-BRAVOManagedServiceCondition -Name $BravoServiceName).Condition
+    if ($serviceCondition -in @('Disabled', 'NotInstalled')) {
+        Write-HealthLog "Ремонт моделі: останній успішний $dateText; службу $BravoServiceName вимкнено або не встановлено — без попередження"
+        return $null
+    }
+    return "Ремонту моделі не було понад $($restoreAge.MaxAgeDays) діб: останній успішний $dateText. Перевірте журнали BRAVO_MAINTENANCE_*.log і чи запускається нічне обслуговування у вікні реставрації."
+}
+
+# Дешева локальна перевірка: один файл стану. Її збій не зупиняє решту Health.
+$script:healthModelRestoreWarning = $null
+try {
+    $modelRestoreMaintenanceEnabled = -not ($schedulerSettings.Contains('Maintenance') -and
+        -not (Test-BRAVOSettingEnabled -Value $schedulerSettings.Maintenance.Enabled))
+    $script:healthModelRestoreWarning = Get-BRAVOHealthModelRestoreWarning `
+        -StateRoot $stateRoot `
+        -Now $healthCheckStarted `
+        -BravoServiceName ([string]$maintenanceSettings.Services.BravoName) `
+        -MaintenanceTaskEnabled $modelRestoreMaintenanceEnabled
+} catch {
+    Write-HealthLog "Ремонт моделі: перевірку віку не виконано: $($_.Exception.Message)" -Level WARNING -Environmental
+}
+if ($script:healthModelRestoreWarning) {
+    Write-HealthLog $script:healthModelRestoreWarning -Level WARNING
+}
+
 # Без -Environmental: як інші попередження Health (код 10, WARNING-звіт).
 # Присвоюється щоразу: модуль живе довше за один прогін.
 $script:healthLegacyConfigWarning = $null
@@ -6748,7 +6877,8 @@ if ($healthIssues.Count -eq 0) {
         -NoSlack ([bool]$NoSlack) `
         -NotificationMode ([string]$NotificationMode) `
         -EmptySourceWarningCount @($script:healthEmptySourceWarningComponents).Count `
-        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning) `
+        -ModelRestoreOverdue ([bool]$script:healthModelRestoreWarning)
     $sendSuccessNotification = [bool]$successNotificationPlan.Send
     $successNotificationSeverity = [string]$successNotificationPlan.Severity
     # 5.2.1: semantic + recovery-aware дедуплікація зелених звітів.
@@ -6786,7 +6916,8 @@ if ($healthIssues.Count -eq 0) {
         -EnabledCheckNames $successEnabledCheckNames `
         -ArchiveIdentities $successArchiveIdentities `
         -EmptySourceWarningComponents @($script:healthEmptySourceWarningComponents) `
-        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning)
+        -LegacyConfigIgnored ([bool]$script:healthLegacyConfigWarning) `
+        -ModelRestoreOverdue ([bool]$script:healthModelRestoreWarning)
 
     # Operations: НАВМИСНО ПОЗА $sendSuccessNotification/success-dedup
     # гейтингом нижче (review finding) — healthy-подія на dashboard не

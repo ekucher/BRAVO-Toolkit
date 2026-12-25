@@ -498,3 +498,104 @@
         ) `
         -Name 'RestoreTest/DrillChecksCompositionOfSelectedGeneration' `
         -Failure "BRAVO_RESTORE_TEST.ps1 має перевіряти склад САМЕ обраної generation: NotInstalled -> SKIPPED, EmptySource -> WARN, без причини чи явний -Component -> FAIL, у цикл ідуть лише наявні компоненти; отримано: '$drillScopeBlockMany' | '$drillScopeBlockLegacy' | '$drillScopeBlockExplicit'"
+
+    # --- Health: ремонту моделі не було понад 16 діб (BRAVO_RESTORE_STATE.json) ---
+    # Справжні функції Health; журнал і класифікація служби — заглушки
+    # дочірнього scope (реальні служби не опитуються).
+    & {
+        $repairHealthAst = (Get-BRAVOSelfTestParsedFile -Path (Join-Path $root 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1')).Ast
+        foreach ($repairFunction in @($repairHealthAst.FindAll({ param($node)
+                        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                        $node.Name -in @('Get-BRAVOHealthModelRestoreAge', 'Get-BRAVOHealthModelRestoreWarning',
+                            'Get-BRAVOHealthCleanRunNotificationPlan', 'Get-BRAVOHealthSuccessFingerprint') }, $true))) {
+            . ([scriptblock]::Create($repairFunction.Extent.Text))
+        }
+        $repairLog = New-Object System.Collections.ArrayList
+        $repairCondition = 'Running'
+        function Write-HealthLog { param([string]$Message, [string]$Level = 'INFO', [switch]$Environmental) [void]$repairLog.Add("$Level/$([bool]$Environmental)|$Message") }
+        function Get-BRAVOManagedServiceCondition { param([string]$Name) return [pscustomobject]@{ Name = $Name; Condition = $repairCondition } }
+
+        $repairRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_MODEL_REPAIR_HEALTH_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+        $repairStatePath = Join-Path $repairRoot 'BRAVO_RESTORE_STATE.json'
+        $repairNow = [datetime]::new(2026, 12, 25, 9, 0, 0, [DateTimeKind]::Local)
+        $repairResults = @{ OverdueText = '' }
+        $repairRun = {
+            param([string]$Case, [AllowNull()][string]$StateText, [string]$Condition = 'Running', [bool]$TaskEnabled = $true)
+            $repairCondition = $Condition
+            $repairLog.Clear()
+            if ($StateText -ne '<keep>') { [IO.File]::WriteAllText($repairStatePath, $StateText, (New-Object Text.UTF8Encoding($false))) }
+            try {
+                $warning = Get-BRAVOHealthModelRestoreWarning -StateRoot $repairRoot -Now $repairNow -BravoServiceName 'BRAVO' -MaintenanceTaskEnabled $TaskEnabled
+                $repairResults[$Case] = "$(if ($warning) { 'WARN' } else { 'none' });$(@($repairLog | ForEach-Object { ($_ -split '\|')[0] }) -join ',')"
+                if ($Case -eq 'Overdue') { $repairResults['OverdueText'] = $warning }
+            } catch { $repairResults[$Case] = "THROW $($_.Exception.Message)" }
+        }
+        $repairState = { param([datetime]$At) '{"Status":"Succeeded","LastSuccessfulRestoreAt":"' + $At.ToString('o') + '"}' }
+        try {
+            [void][IO.Directory]::CreateDirectory($repairRoot)
+            & $repairRun 'Missing' '<keep>'
+            & $repairRun 'Fresh' (& $repairState $repairNow.AddDays(-1))
+            & $repairRun 'ForcedGap' (& $repairState $repairNow.AddDays(-14).AddHours(-8))
+            & $repairRun 'Threshold' (& $repairState $repairNow.AddDays(-16))
+            & $repairRun 'Overdue' (& $repairState $repairNow.AddDays(-16).AddMinutes(-1))
+            & $repairRun 'OverdueHeld' (& $repairState $repairNow.AddDays(-30)) 'OwnedByBravo'
+            & $repairRun 'Disabled' (& $repairState $repairNow.AddDays(-30)) 'Disabled'
+            & $repairRun 'NotInstalled' (& $repairState $repairNow.AddDays(-30)) 'NotInstalled'
+            & $repairRun 'TaskOff' (& $repairState $repairNow.AddDays(-30)) 'Running' $false
+            & $repairRun 'Future' (& $repairState $repairNow.AddDays(3))
+            & $repairRun 'NoDate' '{"Status":"Pending","LastSuccessfulRestoreAt":null}'
+            & $repairRun 'Legacy' '{"Status":"Succeeded"}'
+            & $repairRun 'BadDate' '{"LastSuccessfulRestoreAt":"не дата"}'
+            & $repairRun 'BadJson' '{"Status":"Succ'
+            & $repairRun 'Empty' ''
+            & $repairRun 'NotObject' '[1,2]'
+
+            # Файл, відкритий іншим процесом для запису, читається без збою.
+            [IO.File]::WriteAllText($repairStatePath, (& $repairState $repairNow))
+            $repairHolder = New-Object IO.FileStream($repairStatePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]'ReadWrite, Delete')
+            try { & $repairRun 'HeldByWriter' '<keep>' } finally { $repairHolder.Dispose() }
+        } finally {
+            Remove-Item -LiteralPath $repairRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $repairText = @($repairResults.Keys | Sort-Object | ForEach-Object { "$_=$($repairResults[$_])" }) -join ' | '
+        Test-BRAVOCondition `
+            -Condition (
+                $repairResults['Fresh'] -eq 'none;INFO/False' -and $repairResults['ForcedGap'] -eq 'none;INFO/False' -and
+                $repairResults['Threshold'] -eq 'none;INFO/False' -and
+                $repairResults['Overdue'] -eq 'WARN;' -and $repairResults['OverdueHeld'] -eq 'WARN;' -and
+                $repairResults['OverdueText'].Contains('понад 16 діб') -and $repairResults['OverdueText'].Contains('BRAVO_MAINTENANCE_*.log')
+            ) `
+            -Name 'Health/ModelRepairOverdueWarnsOnlyPastThreshold' `
+            -Failure "попередження — лише понад 16 діб: рівно 16 і законна перерва після -ForceRestore (14 діб) тихі, тимчасове утримання служби BRAVO не приховує; $repairText"
+        Test-BRAVOCondition `
+            -Condition (
+                @(@('Missing', 'NoDate', 'Legacy', 'HeldByWriter', 'Disabled', 'NotInstalled', 'TaskOff') | Where-Object { $repairResults[$_] -ne 'none;INFO/False' }).Count -eq 0 -and
+                @(@('Future', 'BadDate', 'BadJson', 'Empty', 'NotObject') | Where-Object { $repairResults[$_] -ne 'none;WARNING/True' }).Count -eq 0
+            ) `
+            -Name 'Health/ModelRepairAgeStaysQuietWithoutProof' `
+            -Failure "нова інсталяція, старий стан, вимкнена служба чи задача — рядок INFO; зіпсований стан і дата з майбутнього — без тривоги, коду 10 і винятку; $repairText"
+
+        $repairSummary = [pscustomobject]@{ LocalVerified = $true; SftpVerified = $true; SmbVerified = $true }
+        $repairPlanError = ''
+        $repairPlan = $repairPlanQuiet = [pscustomobject]@{ Send = $false; Severity = '' }
+        $repairPrintOld = $repairPrintOff = $repairPrintOn = ''
+        try {
+            $repairPlan = Get-BRAVOHealthCleanRunNotificationPlan -NotificationMode 'errors_only' -ModelRestoreOverdue $true
+            $repairPlanQuiet = Get-BRAVOHealthCleanRunNotificationPlan -NotificationMode 'errors_only' -ModelRestoreOverdue $false
+            $repairPrintOld = Get-BRAVOHealthSuccessFingerprint -DestinationSummary $repairSummary
+            $repairPrintOff = Get-BRAVOHealthSuccessFingerprint -DestinationSummary $repairSummary -ModelRestoreOverdue $false
+            $repairPrintOn = Get-BRAVOHealthSuccessFingerprint -DestinationSummary $repairSummary -ModelRestoreOverdue $true
+        } catch { $repairPlanError = $_.Exception.Message }
+        $repairHealthText = $repairHealthAst.Extent.Text
+        Test-BRAVOCondition `
+            -Condition (
+                $repairPlanError -eq '' -and
+                $repairPlan.Send -and $repairPlan.Severity -eq 'WARNING' -and -not $repairPlanQuiet.Send -and
+                $repairPrintOld -eq $repairPrintOff -and $repairPrintOn -ne $repairPrintOff -and
+                [regex]::Matches($repairHealthText, [regex]::Escape('-ModelRestoreOverdue ([bool]$script:healthModelRestoreWarning)')).Count -eq 2 -and
+                $repairHealthText.Contains('Write-HealthLog $script:healthModelRestoreWarning -Level WARNING') -and
+                [regex]::Matches($repairHealthText, [regex]::Escape('$resultLines.Add(":warning: $modelRestoreWarning")')).Count -eq 2
+            ) `
+            -Name 'Health/ModelRepairOverdueNotifiesOnceAsWarning' `
+            -Failure "прострочений ремонт має йти звітом WARNING (і в errors_only) з власним відбитком дедуплікації, не змінюючи відбитка без попередження; error='$repairPlanError'"
+    }

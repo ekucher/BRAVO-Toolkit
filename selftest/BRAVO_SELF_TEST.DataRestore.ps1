@@ -300,6 +300,119 @@ function Stop-Process {
         -Name "DataRestore/OmittedComponentWarningIsInPlanLogSummaryAndNotification" `
         -Failure "попередження про увімкнені компоненти поза generation має бути в плані ДО підтвердження, у журналі (WARNING), підсумку і сповіщенні, і не збільшувати лічильник попереджень (код завершення не змінюється)"
 
+    # --- 2b. План InPlace: попередження ДО підтвердження ---
+    # Справжні функції runtime; Get-Process — заглушка дочірнього scope.
+    & {
+        $planWarningAst = (Get-BRAVOSelfTestParsedFile -Path (Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1')).Ast
+        foreach ($planWarningFunction in @($planWarningAst.FindAll({ param($node)
+                        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                        $node.Name -in @('Get-BRAVODataRestoreOpenProcessWarnings', 'Get-BRAVODataRestorePartialSetWarning', 'Get-BRAVODataRestoreComponentSelection') }, $true))) {
+            . ([scriptblock]::Create($planWarningFunction.Extent.Text))
+        }
+        $planOpenProcesses = @()
+        function Get-Process {
+            [CmdletBinding()] param([string]$Name)
+            return @($planOpenProcesses | Where-Object { $_.Name -eq $Name })
+        }
+        $planEntry = { param([bool]$Managed) [pscustomobject]@{ Key = 'Bravo'; Name = 'BRAVO'; Managed = $Managed; KillProcesses = @('Bis') } }
+        $planOther = [pscustomobject]@{ Key = 'ExchangeApi'; Name = 'exchangAPI'; Managed = $true; KillProcesses = @() }
+        $planError = ''
+        $planNone = $planOne = $planMany = $planDisabled = @('')
+        try {
+            $planNone = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planOpenProcesses = @([pscustomobject]@{ Name = 'Bis'; SessionId = 1; UserName = 'KLINIKA\olena' })
+            $planOne = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planOpenProcesses = @(3, 1, 3 | ForEach-Object { [pscustomobject]@{ Name = 'Bis'; SessionId = $_; UserName = 'KLINIKA\olena' } })
+            $planMany = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planDisabled = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $false)))
+        } catch { $planError = $_.Exception.Message }
+        Test-BRAVOCondition `
+            -Condition (
+                $planError -eq '' -and $planNone.Count -eq 0 -and
+                $planOne.Count -eq 1 -and $planOne[0].Contains('процесів: 1, сесії Windows: 1.') -and $planOne[0].Contains('буде закрито примусово') -and
+                $planMany.Count -eq 1 -and $planMany[0].Contains('процесів: 3, сесії Windows: 1, 3.') -and
+                -not ($planMany[0] + $planDisabled[0]).Contains('olena')
+            ) `
+            -Name 'DataRestore/InPlacePlanWarnsAboutOpenClientProcesses' `
+            -Failure "план InPlace має називати кількість і сесії відкритих KillProcesses (0 / 1 / 3) без імен користувачів; error='$planError' one='$planOne' many='$planMany'"
+        Test-BRAVOCondition `
+            -Condition (
+                $planError -eq '' -and $planDisabled.Count -eq 1 -and
+                $planDisabled[0].Contains('процесів: 3') -and $planDisabled[0].Contains('НЕ закриє') -and
+                -not $planDisabled[0].Contains('буде закрито примусово')
+            ) `
+            -Name 'DataRestore/InPlacePlanSaysDisabledServiceProcessesAreNotClosed' `
+            -Failure "для некерованої служби (Disabled/відсутня) план не має обіцяти закриття процесів, які Stop-BRAVODataRestoreServices пропускає; error='$planError' disabled='$planDisabled'"
+
+        $planLiveTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_PLAN_WARNING_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+        try {
+            $planLiveSources = @{}
+            foreach ($planType in @('MODEL', 'BLOG', 'BRAVOEXCH')) {
+                $planLiveSources[$planType] = Join-Path $planLiveTestRoot $planType
+                [void][IO.Directory]::CreateDirectory($planLiveSources[$planType])
+                [IO.File]::WriteAllText((Join-Path $planLiveSources[$planType] 'data.txt'), 'self-test')
+            }
+            $planEnabled = '{"Enabled":true}'
+            $planFull = ConvertFrom-Json ('{"generationId":"20261223_230000","components":{"MODEL":' + $planEnabled + ',"BLOG":' + $planEnabled + ',"BRAVOEXCH":' + $planEnabled + '}}')
+            $planNoBlog = ConvertFrom-Json ('{"generationId":"20261223_230000","components":{"MODEL":' + $planEnabled + ',"BRAVOEXCH":' + $planEnabled + '}}')
+            $partialError = ''
+            $partialAll = $partialModel = $partialAbsent = $partialNothingLive = ''
+            try {
+                $partialAll = Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL', 'BLOG', 'BRAVOEXCH') -LiveSources $planLiveSources
+                $partialModel = [string](Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL') -LiveSources $planLiveSources)
+                $partialAbsent = [string](Get-BRAVODataRestorePartialSetWarning -Manifest $planNoBlog -SelectedComponentTypes @('MODEL', 'BRAVOEXCH') -LiveSources $planLiveSources)
+                # Порожній і відсутній live-каталог: розходитися нема чому.
+                [IO.File]::Delete((Join-Path $planLiveSources['BLOG'] 'data.txt'))
+                $planLiveSources['BRAVOEXCH'] = Join-Path $planLiveTestRoot 'NO_SUCH'
+                $partialNothingLive = Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL') -LiveSources $planLiveSources
+            } catch { $partialError = $_.Exception.Message }
+            Test-BRAVOCondition `
+                -Condition (
+                    $partialError -eq '' -and $null -eq $partialAll -and $null -eq $partialNothingLive -and
+                    $partialModel.Contains('лише MODEL; BLOG, BRAVOEXCH — без змін') -and
+                    $partialModel.Contains('-Component All -GenerationId 20261223_230000') -and
+                    $partialAbsent.Contains('лише MODEL, BRAVOEXCH; BLOG — без змін') -and
+                    $partialAbsent.Contains('У цій копії немає: BLOG') -and $partialAbsent.Contains('-ListGenerations')
+                ) `
+                -Name 'DataRestore/InPlacePlanWarnsAboutPartialComponentSet' `
+                -Failure "часткове InPlace має попереджати про розбіжність дат і радити повний набір, а повний набір чи відсутні live-дані — ні; error='$partialError' all='$partialAll' model='$partialModel' absent='$partialAbsent' nothing='$partialNothingLive'"
+        } finally {
+            Remove-Item -LiteralPath $planLiveTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # Місце в runtime: обидва виклики й цикл друку — лише в гілці InPlace,
+        # після знімка служб і ДО підтвердження; лічильник попереджень (код 10)
+        # цикл не чіпає. OutOfPlace до цих рядків не доходить.
+        $planCommand = { param([string]$Name) @($planWarningAst.FindAll({ param($node)
+                        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $Name }.GetNewClosure(), $true)) }
+        $planConfirmations = @(& $planCommand 'Request-BRAVODataRestoreConfirmation')
+        $planSnapshots = @(& $planCommand 'Get-BRAVODataRestoreServiceSnapshot')
+        $planLoops = @($planWarningAst.FindAll({ param($node)
+                    $node -is [Management.Automation.Language.ForEachStatementAst] -and $node.Condition.Extent.Text -eq '$inPlacePlanWarnings' }, $true))
+        $planCalls = @(& $planCommand 'Get-BRAVODataRestoreOpenProcessWarnings') + @(& $planCommand 'Get-BRAVODataRestorePartialSetWarning')
+        $planOutside = @(@($planCalls) + @($planLoops) | Where-Object {
+                $planNode = $_
+                $planInPlace = $false
+                for ($planParent = $planNode.Parent; $null -ne $planParent; $planParent = $planParent.Parent) {
+                    if ($planParent -is [Management.Automation.Language.IfStatementAst] -and
+                        $planParent.Clauses[0].Item1.Extent.Text -eq "`$Mode -eq 'InPlace'" -and
+                        $planParent.Clauses[0].Item2.Extent.StartOffset -le $planNode.Extent.StartOffset -and
+                        $planParent.Clauses[0].Item2.Extent.EndOffset -ge $planNode.Extent.EndOffset) { $planInPlace = $true; break }
+                }
+                -not $planInPlace -or $planConfirmations.Count -ne 1 -or $planSnapshots.Count -ne 1 -or
+                $planNode.Extent.EndOffset -ge $planConfirmations[0].Extent.StartOffset -or
+                $planNode.Extent.StartOffset -le $planSnapshots[0].Extent.EndOffset
+            })
+        Test-BRAVOCondition `
+            -Condition (
+                $planCalls.Count -eq 2 -and $planLoops.Count -eq 1 -and $planOutside.Count -eq 0 -and
+                [string]($planLoops | ForEach-Object { $_.Body.Extent.Text }) -match 'Write-DataRestoreLog -Message \$inPlacePlanWarning -Level .WARNING.' -and
+                [string]($planLoops | ForEach-Object { $_.Body.Extent.Text }) -notmatch 'dataRestoreWarningCount'
+            ) `
+            -Name 'DataRestore/InPlacePlanWarningsStandBeforeConfirmationAndKeepExitCode' `
+            -Failure "попередження плану мають писатися в журнал лише для InPlace, після знімка служб, до підтвердження і без зміни коду завершення; викликів: $($planCalls.Count), циклів: $($planLoops.Count), поза місцем: $($planOutside.Count)"
+    }
+
     # --- 3. План цілей: захищені розташування і непорожня ціль ---
     $planTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DATA_RESTORE_PLAN_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
     try {
