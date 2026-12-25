@@ -29,6 +29,10 @@
 # Install-BRAVOServer.ps1 (#434). Інсталятор свою копію поки не переносить сюди:
 # її поведінку закріплено self-test-ами BackupDestinations. Звірку з архівом
 # інсталятор бере звідси.
+#
+# Тут же перевірка, чи можна довіряти наявному каталогу й копії комплекту для відкату
+# (Get-BRAVODeployDirectoryProblem, Get-BRAVODeployBackupTrust): цей файл оновлювач
+# підключає завжди.
 
 Set-StrictMode -Version 2.0
 
@@ -99,6 +103,123 @@ function New-BRAVODeployPrivateDirectory {
             '(без успадкування; лише BUILTIN\Administrators і NT AUTHORITY\SYSTEM): ' + $_.Exception.Message +
             ' Нічого не змінено. Запустіть скрипт у елевованій консолі адміністратора й повторіть запуск.')
     }
+}
+
+function Get-BRAVODeployDirectoryProblem {
+    # Чому каталогу не можна довіряти; '' - можна. Довірені: Administrators, SYSTEM,
+    # TrustedInstaller і сам адміністратор, від імені якого працює скрипт. Змінювати
+    # каталог і замінювати його батьківські мають лише вони. Створювати поруч нове
+    # (стандартне право користувачів у корені диска) і читати можна всім.
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        # Лише наявні батьківські каталоги, без самого каталогу.
+        [switch]$ParentOnly,
+        # Лише сам каталог, без батьківських.
+        [switch]$TargetOnly,
+        # Кому ще викликач дозволяє змінювати каталог (SID).
+        [string[]]$TrustedSid = @()
+    )
+    $trusted = @('S-1-5-32-544', 'S-1-5-18', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+    $trusted += $TrustedSid
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    # Claims, а не Groups: до підвищення прав група адміністраторів є в токені лише "для відмови".
+    if (@($identity.Claims | Where-Object { $_.Value -eq 'S-1-5-32-544' }).Count -gt 0) { $trusted += $identity.User.Value }
+    # GENERIC_ALL і GENERIC_WRITE: записи прав можуть мати їх нерозгорнутими.
+    $replaceRoot = [int][System.Security.AccessControl.FileSystemRights]'DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x10000000
+    $replace = $replaceRoot -bor [int][System.Security.AccessControl.FileSystemRights]::Delete
+    $write = $replace -bor [int][System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes' -bor 0x40000000
+
+    $isTarget = -not $ParentOnly
+    $current = [System.IO.DirectoryInfo]$Path
+    if ($ParentOnly) { do { $current = $current.Parent } while ($null -ne $current -and -not $current.Exists) }
+    if ($null -eq $current) { return ('немає диска для ' + $Path) }
+    for (; $null -ne $current; $current = $current.Parent) {
+        $isRoot = $null -eq $current.Parent
+        if (-not $current.Exists) { return ('каталогу ' + $current.FullName + ' немає') }
+        # Корінь тому може бути точкою підключення; він не перенаправляє шляхи нижче.
+        if (-not $isRoot -and ($current.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return ($current.FullName + ' є reparse point')
+        }
+        $security = [System.IO.Directory]::GetAccessControl($current.FullName)
+        $ownerSid = [string]$security.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        # Служба дисків Windows лишає власником кореня нового тому NETWORK SERVICE.
+        if ($trusted -notcontains $ownerSid -and -not ($isRoot -and $ownerSid -eq 'S-1-5-20')) {
+            return ('власник каталогу ' + $current.FullName + ' (' + $ownerSid + ') не адміністратор')
+        }
+        $forbidden = $(if ($isTarget) { $write } elseif ($isRoot) { $replaceRoot } else { $replace })
+        foreach ($rule in $security.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            $sid = [string]$rule.IdentityReference.Value
+            # CREATOR OWNER і OWNER RIGHTS стосуються власника, а його перевірено вище.
+            if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+                ($trusted + @('S-1-3-0', 'S-1-3-4')) -contains $sid) { continue }
+            # Запис лише для вкладених на сам батьківський каталог не діє.
+            if (-not $isTarget -and ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -ne 0) { continue }
+            if (([int]$rule.FileSystemRights -band $forbidden) -ne 0) {
+                return ('каталог ' + $current.FullName + ' може змінити або замінити не лише адміністратор (' + $sid + ')')
+            }
+        }
+        if ($TargetOnly) { return '' }
+        $isTarget = $false
+    }
+    return ''
+}
+
+function Get-BRAVODeployLocalAdministratorSid {
+    # Прямі члени локальної групи Administrators. Вкладені групи не розкриваються: без
+    # домену це ненадійно. Не прочитано - порожньо, тобто довіри не додано.
+    try {
+        $groupSid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+        $name = ([string]$groupSid.Translate([System.Security.Principal.NTAccount]).Value -split '\\')[-1]
+        $group = [ADSI]('WinNT://./' + $name + ',group')
+        return @(foreach ($member in @($group.psbase.Invoke('Members'))) {
+            $bytes = [byte[]]$member.GetType().InvokeMember('objectSid', 'GetProperty', $null, $member, $null)
+            (New-Object System.Security.Principal.SecurityIdentifier($bytes, 0)).Value
+        })
+    } catch {
+        return @()
+    }
+}
+
+function Get-BRAVODeployBackupTrust {
+    # Чи можна повертати файли з копії комплекту: { Allowed; Message }. Вирішують права на
+    # копію: маніфест для звірки лежить у ній самій.
+    #   * Копія закрита - придатна. Слабкий батьківський каталог дає лише попередження:
+    #     відмова лишила б без відкату сервери з успадкованими правами диска.
+    #   * Копію можуть змінювати й інші (її створив старий оновлювач), але так само
+    #     доступний і сам комплект - придатна з попередженням.
+    #   * Копію можуть змінювати й інші, а комплект захищений - непридатна.
+    param(
+        [Parameter(Mandatory = $true)][string]$RuntimeRoot,
+        [Parameter(Mandatory = $true)][string]$BackupRoot
+    )
+    $result = { param([bool]$Allowed, [string]$Message) [pscustomobject]@{ Allowed = $Allowed; Message = $Message } }
+    if (-not [System.IO.Directory]::Exists($BackupRoot)) { return (& $result $false ('копії комплекту ' + $BackupRoot + ' немає')) }
+    # Збій самої перевірки - не те саме, що слабкі права: текст це розрізняє.
+    $unchecked = ''
+    $find = {
+        param([hashtable]$Arguments)
+        $found = [string](Get-BRAVODeployDirectoryProblem @Arguments)
+        # Особистий запис іншого адміністратора цього сервера - не чужий.
+        if ($found) { $found = [string](Get-BRAVODeployDirectoryProblem @Arguments -TrustedSid @(Get-BRAVODeployLocalAdministratorSid)) }
+        $found
+    }
+    try {
+        $problem = & $find @{ Path = $BackupRoot; TargetOnly = $true }
+    } catch {
+        $problem = 'права не перевірено'
+        $unchecked = 'права копії ' + $BackupRoot + ' не вдалося перевірити (' + $_.Exception.Message + ')'
+    }
+    if (-not $problem) {
+        try { $parent = & $find @{ Path = $BackupRoot; ParentOnly = $true } } catch { $parent = 'права не вдалося перевірити (' + $_.Exception.Message + ')' }
+        if (-not $parent) { return (& $result $true '') }
+        return (& $result $true ('Сама копія комплекту захищена, але її батьківський каталог - ні: ' + $parent + '.'))
+    }
+    try { $runtime = & $find @{ Path = $RuntimeRoot } } catch { $runtime = '' }
+    if ($runtime) {
+        return (& $result $true ('Копію комплекту не захищено (' + $(if ($unchecked) { $unchecked } else { $problem }) + '), як і сам комплект (' + $runtime + '). Перевірте права на обидва каталоги.'))
+    }
+    if ($unchecked) { return (& $result $false $unchecked) }
+    return (& $result $false ('копію ' + $BackupRoot + ' міг змінити не лише адміністратор (' + $problem + ')'))
 }
 
 function Get-BRAVODeployStreamSha256 {

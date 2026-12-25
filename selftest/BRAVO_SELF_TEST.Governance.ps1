@@ -7339,6 +7339,9 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
         $orchFn = $orchAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-BRAVODeployUpdaterRollback' }, $true)
         . ([scriptblock]::Create($orchFn.Extent.Text))
         function Write-Note { param([string]$T) }
+        # Права на копію: у тимчасовому каталозі вони можуть бути які завгодно (DeployRollback).
+        function Write-Warn2 { param([string]$T) }
+        . (Join-Path (Join-Path $root 'deploy') 'BRAVO.Deploy.Staging.ps1')
         # Паузу завдань перевіряє блок Deploy/Quiesce* нижче.
         $script:OrchRunning = @()
         $script:OrchNewer = $null
@@ -7656,7 +7659,12 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
     $bDeploy = Join-Path $root 'deploy'
     $bUpdater = [IO.File]::ReadAllText((Join-Path $bDeploy 'Update-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
     . (Join-Path $bDeploy 'BRAVO.Deploy.Rollback.ps1')
+    . (Join-Path $bDeploy 'BRAVO.Deploy.Staging.ps1')
     . (Join-Path $bDeploy 'BRAVO.Deploy.Backup.ps1')
+    # Закритий каталог створює лише адміністратор; права копії перевіряє suite DeployRollback.
+    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        function New-BRAVODeployPrivateDirectory { param([string]$Path) [void](New-Item -ItemType Directory -Path $Path -ErrorAction Stop) }
+    }
     $bAst = [System.Management.Automation.Language.Parser]::ParseInput($bUpdater, [ref]$null, [ref]$null)
     $bNames = @($bAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and
                 $n.Left.Extent.Text -eq '$excludeDirs' }, $true).Right.Expression.SafeGetValue())
@@ -7813,6 +7821,7 @@ function Show-FlowOrderParamForm($Items) { $copy = $Items; $Items = New-Object S
     $qUpdater = [IO.File]::ReadAllText((Join-Path $qDeploy 'Update-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
     . (Join-Path $qDeploy 'BRAVO.Deploy.Rollback.ps1')
     . (Join-Path $qDeploy 'BRAVO.Deploy.Version.ps1')
+    . (Join-Path $qDeploy 'BRAVO.Deploy.Staging.ps1')
     . (Join-Path $qDeploy 'BRAVO.Deploy.Quiesce.ps1')
 
     $qBox = Join-Path ([IO.Path]::GetTempPath()) ('bravo_quiesce_' + [guid]::NewGuid().ToString('N'))

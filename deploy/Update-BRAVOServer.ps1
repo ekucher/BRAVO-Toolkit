@@ -201,6 +201,11 @@ function Invoke-BRAVODeployUpdaterRollback {
                 ' - перевірте їхні журнали й результат')
         }
 
+        # Копію створено закритою; якщо права відтоді змінено, файли з неї не повертаються.
+        $trust = Get-BRAVODeployBackupTrust -RuntimeRoot $RuntimeRoot -BackupRoot $BackupRoot
+        if (-not $trust.Allowed) { throw ($trust.Message + '; файли з неї не повернуто') }
+        if ($trust.Message) { Write-Warn2 $trust.Message }
+
         $restore = Invoke-BRAVODeployExactRestore -RuntimeRoot $RuntimeRoot -BackupRoot $BackupRoot `
             -StagedRoot $staged -ExcludeFiles $excludeFiles -ExcludeDirs $excludeDirs
         Write-Note ('відновлено файлів: ' + @($restore.Restored).Count +

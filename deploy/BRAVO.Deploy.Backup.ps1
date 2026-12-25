@@ -5,6 +5,8 @@
 # BAZA_APP, ...). Відкатові вони не потрібні: він відновлює лише файли комплекту
 # (BRAVO.Deploy.Rollback.ps1), а каталогів даних не читає й не змінює.
 #
+# Закритий каталог копії створює New-BRAVODeployPrivateDirectory (BRAVO.Deploy.Staging.ps1).
+#
 # Файл нічого не друкує: повертає результат або кидає виняток, а writer обирає
 # викликач.
 
@@ -141,7 +143,9 @@ function Get-BRAVODeployBackupPlan {
 
 function New-BRAVODeployBackupCopy {
     # Копіює комплект. Збій або Ctrl+C прибирає часткову копію: каталог створює сама
-    # функція (New-Item без -Force не бере наявного), тож чужого в ньому немає.
+    # функція (наявного не бере), тож чужого в ньому немає. Каталог одразу закритий
+    # (лише Administrators і SYSTEM); robocopy прав не копіює (/COPY:DAT), тому вміст
+    # успадковує саме їх.
     param(
         [Parameter(Mandatory = $true)][string]$RuntimeRoot,
         [Parameter(Mandatory = $true)][string]$BackupRoot,
@@ -149,7 +153,15 @@ function New-BRAVODeployBackupCopy {
     )
     $RuntimeRoot = Resolve-BRAVODeployPath -Path $RuntimeRoot
     $BackupRoot = Resolve-BRAVODeployPath -Path $BackupRoot
-    [void](New-Item -ItemType Directory -Path $BackupRoot -ErrorAction Stop)
+    $existed = Test-Path -LiteralPath $BackupRoot
+    try {
+        New-BRAVODeployPrivateDirectory -Path $BackupRoot
+    } catch {
+        # Створено, але без потрібних прав (наприклад, не NTFS): лише порожній каталог.
+        if (-not $existed -and [System.IO.Directory]::Exists($BackupRoot)) { try { [System.IO.Directory]::Delete($BackupRoot) } catch { Write-Warning ('не прибрано ' + $BackupRoot) } }
+        throw ('Копію комплекту не створено: каталог ' + $BackupRoot + ' не вдалося захистити. Runtime не змінено. ' +
+            'Вкажіть у -BackupRoot новий каталог на локальному диску NTFS. ' + $_.Exception.Message)
+    }
     $problem = 'копіювання перервано'
     $leftover = ''
     try {

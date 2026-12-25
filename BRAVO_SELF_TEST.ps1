@@ -27239,6 +27239,14 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
     }
     Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
 
+    if (Test-BRAVOSelfTestSuiteEnabled -Name 'DeployRollback') {
+        Enter-BRAVOSelfTestSuite -Name 'DeployRollback'
+        if (Enter-BRAVOSelfTestSection -Name 'Suite/DeployRollback') { try {
+        . (Join-Path $root 'selftest\BRAVO_SELF_TEST.DeployRollback.ps1')
+        } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Suite/DeployRollback' } }
+    }
+    Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
+
     if (Test-BRAVOSelfTestSuiteEnabled -Name 'ServiceQuiescence') {
         Enter-BRAVOSelfTestSuite -Name 'ServiceQuiescence'
         if (Enter-BRAVOSelfTestSection -Name 'Suite/ServiceQuiescence') { try {

@@ -23,7 +23,7 @@
 $script:BRAVOSelfTestSuiteCatalog = @(
     'Archive', 'ArchiveDiskSpace', 'BackupDestinations', 'BackupScope', 'BazaSync', 'ClientGate', 'ConfigIntent', 'ConfigLoader',
     'Configuration', 'Configurator', 'ConfiguratorUI', 'ConsoleUX', 'DataRestore',
-    'DiskSpace', 'Governance', 'LogRotation', 'LogSync', 'MaintenanceDiskSpace',
+    'DeployRollback', 'DiskSpace', 'Governance', 'LogRotation', 'LogSync', 'MaintenanceDiskSpace',
     'MaintenanceOwnLog', 'MaintenanceRepair', 'ManifestStorage', 'Operations', 'Paths',
     'RestoreSynthetic', 'RestoreVerify', 'ServiceQuiescence', 'ServiceRecovery',
     'SftpCredentialsRequired', 'Status', 'TraceArchive'
