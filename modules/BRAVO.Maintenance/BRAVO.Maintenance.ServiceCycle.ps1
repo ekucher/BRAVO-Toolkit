@@ -165,6 +165,22 @@ function Add-BRAVOMaintenanceFailedServiceRestartIntent {
     return $failedServices
 }
 
+function Get-BRAVOMaintenanceSuppressedMarker {
+    # Маркер з restartSuppressed, який не належить поточній реставрації:
+    # попередній Maintenance чи DataRestore обірвався посеред зміни MODEL.
+    # Викликається лише під operation-lock, тому живий процес-власник нічого не
+    # змінює: це або закінчений прогін у ще відкритій консолі (зокрема в цій
+    # самій), або обірваний. Саме тому Get-BRAVOForeignServiceQuiescenceContext,
+    # який таких власників не показує, тут не підходить.
+    # $null = такого маркера немає; інакше { Owner; Message }.
+    $state = Read-BRAVOServiceQuiescenceState
+    if ($null -eq $state -or -not [bool]$state.restartSuppressed) { return $null }
+    return [pscustomobject]@{
+        Owner = [string]$state.owner
+        Message = "Реставрацію моделі не розпочато: попередній прогін $($state.owner) ($($state.createdAt)) обірвався посеред зміни MODEL, її цілісність не підтверджено, і новий before-архів зберіг би пошкоджену модель замість цілої. Що зробити: 1) відновіть MODEL за OPERATIONS.md (код 43); 2) видаліть %ProgramData%\BRAVO\State\BRAVO_SERVICE_QUIESCENCE.json; 3) повторіть запуск. Журнал перерваного прогону: $($state.logFile)"
+    }
+}
+
 function Revoke-BRAVOMaintenanceFailedServiceRestartIntent {
     # #314 FR-2: restartSuppressed діє як і раніше. Якщо попередній прогін
     # перервано посеред реставрації (чужий маркер з restartSuppressed),
