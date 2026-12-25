@@ -6862,18 +6862,20 @@ function Send-BRAVOPendingIncompatibleNameAlerts {
 
 function Get-BRAVOArchiveInterruptedRestoreEvidence {
     # Ознака того, що джерела MODEL/BLOG/BRAVOEXCH можуть бути частковими:
-    # Maintenance чи DataRestore загинули посеред зміни даних (маркер
-    # мертвого власника з restartSuppressed). Така generation не сміє стати
+    # Maintenance чи DataRestore не завершили зміну даних (маркер з
+    # restartSuppressed). Така generation не сміє стати
     # COMPLETE, інакше її автоматично візьмуть DataRestore і
     # BRAVO_RESTORE_TEST, а retention почне витісняти нею справжні копії.
-    # $null — ознаки немає (маркера немає, власник живий, без suppressed).
-    # Читання маркера — канонічна функція BRAVO.System; не кидає виняток.
+    # $null — ознаки немає (маркера немає або він без suppressed).
+    # Викликається лише під operation-lock, тому живий процес-власник нічого
+    # не скасовує: це закінчений прогін у ще відкритій консолі. Саме тому не
+    # Get-BRAVOForeignServiceQuiescenceContext, який таких власників не показує.
     param([switch]$ReportInvalidMarker)
 
     $markerPath = Get-BRAVOServiceQuiescenceStatePath
-    $context = Get-BRAVOForeignServiceQuiescenceContext
-    if (-not [bool]$context.Present) {
-        # Archive власного маркера не пише, тож наявний файл без контексту —
+    $state = Read-BRAVOServiceQuiescenceState
+    if ($null -eq $state) {
+        # Archive власного маркера не пише, тож наявний файл без стану —
         # зіпсований або чужий (інший hostname). Рішення не змінює (як і в
         # Health), але слід у журналі лишає; -Environmental — код завершення
         # від цього не залежить.
@@ -6885,13 +6887,13 @@ function Get-BRAVOArchiveInterruptedRestoreEvidence {
         }
         return $null
     }
-    if ([bool]$context.OwnerAlive -or -not [bool]$context.RestartSuppressed) { return $null }
+    if (-not [bool]$state.restartSuppressed) { return $null }
 
     return [pscustomobject]@{
         Code = 'InterruptedRestore'
-        MarkerOwner = [string]$context.Owner
+        MarkerOwner = [string]$state.owner
         MarkerPath = [string]$markerPath
-        Message = "відновлення даних ($([string]$context.Owner)) перервано або не завершено; дані MODEL/BLOG/BRAVOEXCH можуть бути частковими"
+        Message = "відновлення даних ($([string]$state.owner)) перервано або не завершено; дані MODEL/BLOG/BRAVOEXCH можуть бути частковими"
     }
 }
 

@@ -1028,7 +1028,7 @@ function Invoke-BRAVOHealthCheck {
 }
 function Write-BRAVOBackupExecutionState { Add-ProbeEvent 'EXECUTION-STATE' }
 # Маркер service quiescence: файл пробний, читає його СПРАВЖНЯ
-# Get-BRAVOForeignServiceQuiescenceContext (BRAVO.System, шлях підмінено).
+# Read-BRAVOServiceQuiescenceState (BRAVO.System, шлях підмінено).
 function Get-BRAVOServiceQuiescenceStatePath { return (Join-Path $stateRoot 'BRAVO_SERVICE_QUIESCENCE.json') }
 function Write-ProbeQuiescenceMarker {
     param([int]$OwnerPid, [string]$OwnerStartTime = '2026-01-01T00:00:00.0000000+02:00', [bool]$Suppressed = $true)
@@ -1142,7 +1142,8 @@ switch ($script:ProbeScenario) {
     'MarkerCleared' { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 }
     'MarkerNotSuppressed' { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 -Suppressed $false }
     'MarkerOwnerAlive' {
-        # Живий чужий власник — батьківський процес self-test.
+        # Живий власник — батьківський процес self-test: імітує консоль,
+        # у якій невдале відновлення вже закінчилось.
         $probeParent = Get-Process -Id ([int](Get-WmiObject -Class Win32_Process -Filter "ProcessId=$PID").ParentProcessId)
         Write-ProbeQuiescenceMarker -OwnerPid $probeParent.Id -OwnerStartTime $probeParent.StartTime.ToString('o')
     }
@@ -1518,8 +1519,8 @@ try {
             -Name 'Archive/OrchestrationOrphanVssCleanupFailureWritesStatus' `
             -Failure "провал очищення orphan VSS (exit 40) має записати status-файл Archive рівно раз із кодом 40 після перевірки orphan VSS і до вивантаження логу, без жодного етапу; проба: $($archiveOrphan | ConvertTo-Json -Compress -Depth 4)"
 
-        # (8) Ремонт моделі чи DataRestore обірвано (маркер мертвого власника
-        # з restartSuppressed): архіви створюються, але generation —
+        # (8) Ремонт моделі чи DataRestore обірвано (маркер з restartSuppressed,
+        # зокрема коли консоль невдалого прогону ще відкрита): архіви створюються, але generation —
         # INCOMPLETE з причиною, код 40, CRITICAL; retention і стан «остання
         # успішна копія» не виконуються, а справжній selector і далі обирає
         # попередню COMPLETE. Те саме, коли маркер з'явився посеред прогону
@@ -1530,7 +1531,7 @@ try {
             catch { "помилка: $($_.Exception.Message)" }
         }
         $archiveSuspectFailures = @()
-        foreach ($archiveSuspectScenario in @('MarkerSuspect', 'MarkerAppears', 'MarkerCleared')) {
+        foreach ($archiveSuspectScenario in @('MarkerSuspect', 'MarkerAppears', 'MarkerCleared', 'MarkerOwnerAlive')) {
             $archiveSuspect = $archiveOrchestrationResults[$archiveSuspectScenario]
             $archiveSuspectEvents = @(& $archiveOrchestrationEvents $archiveSuspect)
             $archiveSuspectSelected = & $archiveSelectedGeneration $archiveSuspectScenario
@@ -1558,11 +1559,11 @@ try {
             -Name 'Archive/InterruptedRestoreGenerationIsNeverComplete' `
             -Failure "копія з даних після обірваного відновлення має бути INCOMPLETE з причиною, код 40, один CRITICAL, без retention і без запису успіху, а вибір найновішої COMPLETE має повертати попередню; $($archiveSuspectFailures -join ' || ')"
 
-        # (9) Живий власник, маркер без restartSuppressed чи зіпсований —
+        # (9) Маркер без restartSuppressed чи зіпсований —
         # прогін не відрізняється від звичайного (зіпсований лишає WARNING у
         # журналі, який не змінює коду завершення).
         $archiveBenignFailures = @()
-        foreach ($archiveBenignScenario in @('MarkerNotSuppressed', 'MarkerOwnerAlive', 'MarkerInvalid')) {
+        foreach ($archiveBenignScenario in @('MarkerNotSuppressed', 'MarkerInvalid')) {
             $archiveBenign = $archiveOrchestrationResults[$archiveBenignScenario]
             $archiveBenignLog = @(if ($null -eq $archiveBenign.PSObject.Properties['ProbeError']) { $archiveBenign.LogProblems })
             $archiveBenignLogExpected = if ($archiveBenignScenario -eq 'MarkerInvalid') {
@@ -1582,7 +1583,7 @@ try {
         Test-BRAVOCondition `
             -Condition ($archiveBenignFailures.Count -eq 0) `
             -Name 'Archive/InterruptedRestoreCheckIgnoresBenignMarkers' `
-            -Failure "маркер живого власника, без restartSuppressed чи нечитабельний не змінює прогону (COMPLETE, код 0); $($archiveBenignFailures -join ' || ')"
+            -Failure "маркер без restartSuppressed чи нечитабельний не змінює прогону (COMPLETE, код 0); $($archiveBenignFailures -join ' || ')"
     } finally {
         if (Test-Path -LiteralPath $archiveOrchestrationRoot -PathType Container) {
             Remove-Item -LiteralPath $archiveOrchestrationRoot -Recurse -Force -ErrorAction SilentlyContinue
