@@ -14446,6 +14446,12 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                     $r.EmptyModelCount = Get-BRAVORestoreRollbackRetryCount -State (Read-BRAVORestoreState)
                     $noneClass = Get-BRAVORestoreAttemptFailureClass -RollbackStatus 'NONE' -HasCriticalChanges $false -IntegrityEstablished $true
                     $r.NoneClass = $noneClass
+                    # Два таймаути bravocmd обривають repair у різних місцях: набори
+                    # пошкоджених файлів різні, а клас і лічильник мають бути спільні.
+                    $r.InterruptedClasses = @(foreach ($damagedFile in 'ACT.000', 'DEPART.md') {
+                            Get-BRAVORestoreAttemptFailureClass -BravocmdExitCode 258 -RollbackStatus 'SUCCESS' -HasCriticalChanges $true -IntegrityEstablished $true -CriticalFiles @([pscustomobject]@{ File = $damagedFile; Missing = $true })
+                        }) -join '|'
+                    $r.StillRunningClass = Get-BRAVORestoreAttemptFailureClass -BravocmdExitCode 258 -RollbackStatus 'NONE' -HasCriticalChanges $false -IntegrityEstablished $false
                     $r.FailedRollbackClass = Get-BRAVORestoreAttemptFailureClass -RollbackStatus 'FAILED' -HasCriticalChanges $true -IntegrityEstablished $false
                     [pscustomobject]$r
                 } (Join-Path $retry438Root 'early') $retry438Slot
@@ -14453,6 +14459,8 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                     -Condition (
                         $retry438Early.EmptyModelClass -ceq 'CLASS:EMPTY-MODEL' -and $retry438Early.EmptyModelCount -eq 2 -and
                         $retry438Early.NoneClass -ceq 'CLASS:BRAVOCMD-FAILED' -and
+                        $retry438Early.InterruptedClasses -ceq 'CLASS:BRAVOCMD-FAILED|CLASS:BRAVOCMD-FAILED' -and
+                        $retry438Early.StillRunningClass -ceq 'CLASS:INTEGRITY-NOT-ESTABLISHED' -and
                         $retry438Early.FailedRollbackClass -ceq 'CLASS:ROLLBACK-FAILED'
                     ) `
                     -Name "Maintenance/RestoreEarlyExitFailuresCountAsSameClass" `
@@ -15635,21 +15643,20 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
 
         # Регресія: коли Maintenance.DailyAt не потрапляє у вікно Restore,
         # оператор має бути поінформований, що САМЕ цей нічний прогін не
-        # підхоплює пропущену реставрацію. Це вже НЕ WARNING (даний ризик
-        # закритий окремим daily Recovery-тригером на Restore.WindowStart —
-        # BRAVO_TASKS_INSTALL.ps1), тому рівень INFO і текст не повинні
-        # неправдиво стверджувати "лишається лише Recovery/boot".
+        # підхоплює пропущену реставрацію. Recovery-завдання має лише
+        # boot-тригер, тож текст не може обіцяти щоденного підхоплення.
         Test-BRAVOCondition `
             -Condition (
                 $maintenanceRestoreWindowText -match
                 '\$maintenanceDailyAtInsideRestoreWindow\s*=\s*\[TimeSpan\]::TryParse' -and
                 $maintenanceRestoreWindowText -match
                 'if\s*\(-not\s*\$maintenanceDailyAtInsideRestoreWindow\)' -and
-                $maintenanceRestoreWindowText.Contains('використовується daily Recovery-тригер') -and
+                $maintenanceRestoreWindowText.Contains('Автоматично її виконає лише boot-recovery після запуску сервера') -and
+                -not $maintenanceRestoreWindowText.Contains('daily Recovery-тригер') -and
                 -not $maintenanceRestoreWindowText.Contains('лишається лише Recovery/boot')
             ) `
             -Name 'Maintenance/WarnsWhenDailyMaintenanceOutsideRestoreWindow' `
-            -Failure 'коли Maintenance.DailyAt поза вікном Restore.WindowStart/WindowEnd, повідомлення має згадувати daily Recovery-тригер і не стверджувати, що лишається лише Recovery/boot (цей шлях уже покритий окремим щоденним тригером)'
+            -Failure 'коли Maintenance.DailyAt поза вікном Restore.WindowStart/WindowEnd, повідомлення має називати boot-recovery і не згадувати daily Recovery-тригер, якого немає'
 
         # Вивід зовнішнього інструмента на шляху ПОМИЛКИ не має писатися в
         # DEBUG: промислові розгортання працюють на INFO, і причина падіння
@@ -18542,6 +18549,14 @@ function Get-BRAVOForeignServiceQuiescenceContext {
     $probeForeignPresent = @($script:ProbeForeignRestartIntent).Count -gt 0
     return [pscustomobject]@{ Present = $probeForeignPresent; OwnerAlive = $false; Owner = $(if ($probeForeignPresent) { 'BRAVO_MAINTENANCE' } else { $null }); RestartSuppressed = [bool]$script:ProbeForeignRestartSuppressed; RestartIntentNames = @($script:ProbeForeignRestartIntent); HeldSnapshot = @() }
 }
+# Маркер з restartSuppressed на диску — той самий, що його описує контекст вище.
+# $script:ProbeSuppressedMarkerFromRead = N: маркер видно лише з N-го читання.
+function Read-BRAVOServiceQuiescenceState {
+    $script:ProbeMarkerReads = 1 + $(if ($null -ne (Get-Variable -Name ProbeMarkerReads -Scope Script -ErrorAction SilentlyContinue)) { $script:ProbeMarkerReads } else { 0 })
+    $probeVisibleFrom = Get-Variable -Name ProbeSuppressedMarkerFromRead -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if (-not [bool]$script:ProbeForeignRestartSuppressed -or ($null -ne $probeVisibleFrom -and $script:ProbeMarkerReads -lt [int]$probeVisibleFrom)) { return $null }
+    return [pscustomobject]@{ owner = 'BRAVO_MAINTENANCE'; createdAt = '2026-01-04T21:00:00'; logFile = 'self-test.log'; restartSuppressed = $true }
+}
 function Set-BRAVOServiceQuiescenceRestartSuppressed { param([bool]$Suppressed) }
 function Enter-BRAVOMaintenanceOperationLock {
     Add-ProbeEvent 'LOCK-ENTER'
@@ -19476,7 +19491,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     $maintenanceStartModeOrphanIntent.ServicesStarted -and
                     $maintenanceStartModeOrphanIntent.MarkerCleared -and
                     $maintenanceStartModeSuppressedIntent.ProbeOk -and $maintenanceStartModeSuppressedIntent.StepOrderOk -and
-                    (@($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -like 'MARKER-NO-RESTART *' }) -join ',') -ceq 'MARKER-NO-RESTART BravoWeb' -and
+                    @($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -like 'MARKER-*' -or $_ -like 'NATIVE *' }).Count -eq 0 -and
                     @($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 0
                 ) `
                 -Name "Maintenance/StartModeOrphanRestartIntentSurvivesMarkerRewrite" `
@@ -19721,8 +19736,8 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
 
             # Restore-прогін: утримувана служба, зупинена на момент знімка, але
             # запущена до фази зупинки (до або після запису маркера), отримує
-            # намір перезапуску ДО зупинки й стартує у finally. Чужий маркер із
-            # restartSuppressed не скасовує намір служби, яка фактично працювала.
+            # намір перезапуску ДО зупинки й стартує у finally. За маркера з
+            # restartSuppressed служб не зупиняють і маркера не перезаписують.
             $maintenanceRestoreLate = & $maintenanceStartModeOutcome 'StartModeLateStartInitiallyStopped'
             $maintenanceRestoreLateAfterMarker = & $maintenanceStartModeOutcome 'StartModeLateAfterMarkerInitiallyStopped'
             $maintenanceRestoreLateSuppressed = & $maintenanceStartModeOutcome 'StartModeSuppressedLateStartInitiallyStopped'
@@ -19740,8 +19755,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     (& $maintenanceOrchestrationEventIndex $maintenanceRestoreLateAfterMarker.Events '^STOP BravoWeb$') -gt ([array]::LastIndexOf([string[]]$maintenanceRestoreLateAfterMarker.Events, 'MARKER-WRITE BRAVO,exchangAPI,BravoWeb')) -and
                     @($maintenanceRestoreLateAfterMarker.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 1 -and
                     $maintenanceRestoreLateSuppressed.ProbeOk -and $maintenanceRestoreLateSuppressed.StepOrderOk -and
-                    (& $maintenanceFinalMarkerNoRestart $maintenanceRestoreLateSuppressed.Events) -ceq '' -and
-                    @($maintenanceRestoreLateSuppressed.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 1 -and
+                    @($maintenanceRestoreLateSuppressed.Events | Where-Object { $_ -like 'MARKER-*' -or $_ -like 'STOP *' -or $_ -like 'START *' }).Count -eq 0 -and
                     $maintenanceRestoreLateAfterStop.ProbeOk -and $maintenanceRestoreLateAfterStop.StepOrderOk -and
                     $maintenanceRestoreLateAfterStopBarrierStop -gt (& $maintenanceOrchestrationEventIndex $maintenanceRestoreLateAfterStop.Events '^RESTORE-PHASE$') -and
                     $maintenanceRestoreLateAfterStopBarrierStop -gt ([array]::LastIndexOf([string[]]$maintenanceRestoreLateAfterStop.Events, 'MARKER-WRITE BRAVO,exchangAPI,BravoWeb')) -and

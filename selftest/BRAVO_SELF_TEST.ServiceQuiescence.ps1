@@ -52,6 +52,33 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             Set-BRAVOSelfTestQuiescenceStatePath -Path $Path
         } $quiescenceTestStatePath
 
+        # Maintenance: маркер обірваної реставрації. Живий власник (зокрема цей
+        # самий процес — повторний запуск з тієї ж консолі) блокування не знімає.
+        $suppressedReaderText = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Maintenance\BRAVO.Maintenance.ServiceCycle.ps1'), [Text.Encoding]::UTF8)
+        $suppressedReader = & $quiescenceStateModule {
+            param($Source, $StatePath)
+            $ast = [Management.Automation.Language.Parser]::ParseInput($Source, [ref]$null, [ref]$null)
+            $definition = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-BRAVOMaintenanceSuppressedMarker' })
+            if ($definition.Count -ne 1) { return 'функції немає' }
+            . ([scriptblock]::Create($definition[0].Extent.Text))
+            $services = @(@{ Name = 'BRAVO'; RestartIntent = $true })
+            $facts = @("відсутній=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))")
+            [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_MAINTENANCE' -Services $services)
+            $facts += "без suppressed=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))"
+            [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_DATA_RESTORE' -Services $services -LogFile 'C:\LOGS\r.log' -RestartSuppressed)
+            $own = Get-BRAVOMaintenanceSuppressedMarker
+            $facts += "цей процес=$($null -ne $own -and $own.Owner -ceq 'BRAVO_DATA_RESTORE' -and $own.Message.Contains('C:\LOGS\r.log'))"
+            $raw = [IO.File]::ReadAllText($StatePath)
+            [IO.File]::WriteAllText($StatePath, [regex]::Replace($raw, '"pid"\s*:\s*\d+', '"pid": 999999999'))
+            $facts += "мертвий власник=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))"
+            [IO.File]::Delete($StatePath)
+            $facts -join '; '
+        } $suppressedReaderText $quiescenceTestStatePath
+        Test-BRAVOCondition `
+            -Condition ($suppressedReader -ceq 'відсутній=False; без suppressed=False; цей процес=True; мертвий власник=True') `
+            -Name 'ServiceQuiescence/MaintenanceSuppressedMarkerReader' `
+            -Failure "маркер restartSuppressed має блокувати реставрацію незалежно від того, чи живий його власник; отримано: $suppressedReader"
+
         # #314 FR-3: профіль -RecoverServices пише маркер власником
         # BRAVO_MAINTENANCE_RECOVER — Write і Read (а отже Health watchdog і
         # Repair-BRAVOOrphanedServiceStartTypes) мають його визнавати.

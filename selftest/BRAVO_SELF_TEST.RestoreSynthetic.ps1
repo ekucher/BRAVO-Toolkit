@@ -285,6 +285,7 @@ try {
 function Invoke-BRAVORestoreRecoveryScenario {
     param(
         [int]$BravocmdExitCode,
+        [hashtable]$RecoveryArguments = @{},   # -BravocmdStarted / -BravocmdExitConfirmed
         [scriptblock]$Damage,             # приймає $ModelDir; мутує модель ПІСЛЯ архіву
         [switch]$CorruptBeforeArchive,    # зіпсувати before-архів (rollback має провалитись)
         [switch]$AddOrphan                # додати orphan-сегмент, відсутній в архіві
@@ -329,11 +330,11 @@ function Invoke-BRAVORestoreRecoveryScenario {
         if ($Damage) { & $Damage $model }
 
         $recovery = & $restoreSyntheticModule {
-            param($ExitCode, $BeforeFile, $ModelPath, $BeforeArchivePath, $SevenZip)
+            param($ExitCode, $BeforeFile, $ModelPath, $BeforeArchivePath, $SevenZip, $RecoveryArguments)
             Set-StrictMode -Version Latest
-            Invoke-BRAVOModelRestoreRecovery -BravocmdExitCode $ExitCode -BeforeFile $BeforeFile -ModelPath $ModelPath `
+            Invoke-BRAVOModelRestoreRecovery -BravocmdExitCode $ExitCode @RecoveryArguments -BeforeFile $BeforeFile -ModelPath $ModelPath `
                 -MainModelRelativePath 'TestProject.md' -BeforeArchivePath $BeforeArchivePath -ARC_PATH $SevenZip -MinSizeBytes 2048
-        } $BravocmdExitCode $beforeCsv $model $beforeArchive $restoreSyntheticSevenZip
+        } $BravocmdExitCode $beforeCsv $model $beforeArchive $restoreSyntheticSevenZip $RecoveryArguments
 
         # Стан моделі ПІСЛЯ recovery (для перевірок байт-точності/orphan).
         $byteExact = $true
@@ -348,12 +349,127 @@ function Invoke-BRAVORestoreRecoveryScenario {
     }
 }
 
-# --- exit≠0 + модель ЦІЛА -> без відкату, цілісність встановлено.
-$recIntact = Invoke-BRAVORestoreRecoveryScenario -BravocmdExitCode 1
+# Пошкодження, якого перевірка розмірів не бачить: сторінки моделі переписано,
+# розміри ті самі.
+$recSameSizeDamage = {
+    param($m)
+    $stream = [IO.File]::Open((Join-Path $m 'TestProject.md'), [IO.FileMode]::Open, [IO.FileAccess]::Write)
+    try { [void]$stream.Seek(1MB, [IO.SeekOrigin]::Begin); $stream.Write((New-Object byte[] 65536), 0, 65536) } finally { $stream.Dispose() }
+}
+
+# --- exit≠0, розміри незмінні -> усе одно відкат: байти моделі повернуто.
+foreach ($recInterruptedCode in 1, 258) {
+    $recSameSize = Invoke-BRAVORestoreRecoveryScenario -BravocmdExitCode $recInterruptedCode -Damage $recSameSizeDamage
+    Test-BRAVOCondition `
+        -Condition ($recSameSize.Recovery.IntegrityEstablished -and $recSameSize.Recovery.RollbackStatus -eq 'SUCCESS' -and -not $recSameSize.Recovery.HasCriticalChanges -and $recSameSize.ByteExact) `
+        -Name "RestoreSynthetic/RecoveryInterruptedSameSizesRollsBack$recInterruptedCode" `
+        -Failure "bravocmd завершився з кодом $recInterruptedCode, розміри файлів незмінні: потрібен відкат із before-архіву; отримано Integrity=$($recSameSize.Recovery.IntegrityEstablished), Rollback=$($recSameSize.Recovery.RollbackStatus), ByteExact=$($recSameSize.ByteExact)"
+}
+
+# --- процес не запустився -> модель не торкнута, відкату немає.
+$recNotStarted = Invoke-BRAVORestoreRecoveryScenario -BravocmdExitCode 258 -RecoveryArguments @{ BravocmdStarted = $false }
 Test-BRAVOCondition `
-    -Condition ($recIntact.Recovery.IntegrityEstablished -and $recIntact.Recovery.RollbackStatus -eq 'NONE' -and -not $recIntact.Recovery.HasCriticalChanges) `
-    -Name "RestoreSynthetic/RecoveryInterruptedButModelIntact" `
-    -Failure "перерваний bravocmd (exit≠0) при цілій моделі: без відкату, IntegrityEstablished=true; отримано Integrity=$($recIntact.Recovery.IntegrityEstablished), Rollback=$($recIntact.Recovery.RollbackStatus)"
+    -Condition ($recNotStarted.Recovery.IntegrityEstablished -and $recNotStarted.Recovery.RollbackStatus -eq 'NONE' -and $recNotStarted.ByteExact) `
+    -Name "RestoreSynthetic/RecoveryNotStartedLeavesModel" `
+    -Failure "bravocmd не запустився: без відкату, цілісність встановлено; отримано Integrity=$($recNotStarted.Recovery.IntegrityEstablished), Rollback=$($recNotStarted.Recovery.RollbackStatus)"
+
+# --- процес ще працює -> MODEL не чіпаємо (зайвий файл лишився), цілісність НЕ
+# встановлено.
+$recStillRunning = Invoke-BRAVORestoreRecoveryScenario -BravocmdExitCode 258 -RecoveryArguments @{ BravocmdExitConfirmed = $false } -AddOrphan -Damage $recSameSizeDamage
+Test-BRAVOCondition `
+    -Condition (-not $recStillRunning.Recovery.IntegrityEstablished -and $recStillRunning.Recovery.RollbackStatus -eq 'NONE' -and $recStillRunning.OrphanPresent -and -not $recStillRunning.ByteExact) `
+    -Name "RestoreSynthetic/RecoveryStillRunningTouchesNothing" `
+    -Failure "bravocmd ще працює: жодного відкату, IntegrityEstablished=false; отримано Integrity=$($recStillRunning.Recovery.IntegrityEstablished), Rollback=$($recStillRunning.Recovery.RollbackStatus), OrphanPresent=$($recStillRunning.OrphanPresent)"
+
+# --- код 0, розміри в нормі -> як і раніше, без відкату.
+$recExit0Clean = Invoke-BRAVORestoreRecoveryScenario -BravocmdExitCode 0 -Damage $recSameSizeDamage
+Test-BRAVOCondition `
+    -Condition ($recExit0Clean.Recovery.IntegrityEstablished -and $recExit0Clean.Recovery.RollbackStatus -eq 'NONE' -and -not $recExit0Clean.ByteExact) `
+    -Name "RestoreSynthetic/RecoveryExit0KeepsRepairedModel" `
+    -Failure "код 0 без критичних змін: результат repair лишається, відкату немає; отримано Rollback=$($recExit0Clean.Recovery.RollbackStatus)"
+
+# --- код 258 має три різні причини; -ProcessOutcome їх розрізняє на справжніх
+# процесах. «Не вдалося завершити» — Kill() відмовляє, процес живий.
+$processOutcomes = & $restoreSyntheticModule {
+    param($ComSpec, $MissingExe)
+    Set-StrictMode -Version Latest
+    $result = [ordered]@{}
+    $sleepArguments = @('-NoProfile', '-Command', 'Start-Sleep -Seconds 60')
+    $powershell = Join-Path $PSHOME 'powershell.exe'
+    $invoke = {
+        param($Command, $Arguments, $Timeout)
+        $outcome = @{}
+        $exitCode = Invoke-CommandWithLog -Command $Command -Arguments $Arguments -Description 'self-test: bravocmd' -TimeoutSeconds $Timeout -ProcessOutcome $outcome
+        [pscustomobject]@{ ExitCode = $exitCode; Started = $outcome['Started']; ExitConfirmed = $outcome['ExitConfirmed']; ProcessId = $outcome['ProcessId'] }
+    }
+    $result.ExitZero = & $invoke $ComSpec @('/c', 'exit', '0') 30
+    $result.ExitNonZero = & $invoke $ComSpec @('/c', 'exit', '5') 30
+    $result.NotStarted = & $invoke $MissingExe @() 30
+    $result.Killed = & $invoke $powershell $sleepArguments 1
+    $result.KilledAlive = $null -ne $result.Killed.ProcessId -and $null -ne (Get-Process -Id $result.Killed.ProcessId -ErrorAction SilentlyContinue)
+    # Заглушка (лише на цей виклик): справжній процес, у якого Kill() відмовляє, а
+    # WaitForExit() не дочікується — без реального очікування 5 с.
+    function Start-BRAVOProcessOutputCapture {
+        param($Process)
+        $capture = BRAVO.Compatibility\Start-BRAVOProcessOutputCapture -Process $Process
+        Add-Member -InputObject $Process -MemberType ScriptMethod -Name Kill -Value { throw 'self-test: доступ заборонено' } -Force
+        Add-Member -InputObject $Process -MemberType ScriptMethod -Name WaitForExit -Value { param($Milliseconds) return $false } -Force
+        return $capture
+    }
+    $result.Stubborn = & $invoke $powershell $sleepArguments 1
+    $result.StubbornAlive = $false
+    if ($null -ne $result.Stubborn.ProcessId) {
+        $stubbornProcess = Get-Process -Id $result.Stubborn.ProcessId -ErrorAction SilentlyContinue
+        $result.StubbornAlive = $null -ne $stubbornProcess
+        if ($result.StubbornAlive) { Stop-Process -Id $result.Stubborn.ProcessId -Force }
+    }
+    [pscustomobject]$result
+} $env:ComSpec (Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_NO_SUCH_{0}.exe" -f [guid]::NewGuid().ToString('N')))
+$processOutcomeText = {
+    param($Outcome)
+    '{0}|{1}|{2}|{3}' -f $Outcome.ExitCode, $Outcome.Started, $Outcome.ExitConfirmed, ($null -ne $Outcome.ProcessId)
+}
+$processOutcomeActual = @('ExitZero', 'ExitNonZero', 'NotStarted', 'Killed', 'Stubborn' | ForEach-Object { "$_=$(& $processOutcomeText $processOutcomes.$_)" }) -join '; '
+Test-BRAVOCondition `
+    -Condition (
+        $processOutcomeActual -ceq 'ExitZero=0|True|True|True; ExitNonZero=5|True|True|True; NotStarted=258|False|True|False; Killed=258|True|True|True; Stubborn=258|True|False|True' -and
+        -not $processOutcomes.KilledAlive -and $processOutcomes.StubbornAlive
+    ) `
+    -Name "RestoreSynthetic/CommandOutcomeDistinguishes258" `
+    -Failure "Invoke-CommandWithLog -ProcessOutcome (код|Started|ExitConfirmed|є PID) має розрізняти три причини 258; отримано: $processOutcomeActual; живий після Kill=$($processOutcomes.KilledAlive), живий без Kill=$($processOutcomes.StubbornAlive)"
+
+# --- Відкат, що спіткнувся на очищенні: повідомлення каже, що MODEL може бути
+# частковою, і де before-архів.
+$partialCleanupRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_RESTORE_PARTIAL_{0}" -f [guid]::NewGuid().ToString('N'))
+$partialCleanupLock = $null
+try {
+    $partialCleanupModel = Join-Path $partialCleanupRoot 'MODEL'
+    [void][IO.Directory]::CreateDirectory($partialCleanupModel)
+    foreach ($partialCleanupName in 'A.md', 'B.md') { [IO.File]::WriteAllText((Join-Path $partialCleanupModel $partialCleanupName), 'self-test') }
+    $partialCleanupArchive = Join-Path $partialCleanupRoot 'before.mdz'
+    [IO.File]::WriteAllText($partialCleanupArchive, 'self-test')
+    $partialCleanupLock = [IO.File]::Open((Join-Path $partialCleanupModel 'B.md'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    $partialCleanup = & $restoreSyntheticModule {
+        param($Archive, $Model)
+        Set-StrictMode -Version Latest
+        $messages = New-Object System.Collections.ArrayList
+        function Test-BRAVOMaintenanceSevenZipArchiveIntegrity { param($SevenZipPath, $ArchivePath) return $true }
+        function Send-SlackAlert { param($Message, [switch]$IsCritical) [void]$messages.Add([string]$Message) }
+        $code = Restore-FromArchive -ArchivePath $Archive -Destination $Model -ARC_PATH 'unused' -CleanDestinationFirst
+        [pscustomobject]@{ Code = $code; Text = ($messages -join ' | ') }
+    } $partialCleanupArchive $partialCleanupModel
+    Test-BRAVOCondition `
+        -Condition (
+            $partialCleanup.Code -eq 3 -and -not (Test-Path -LiteralPath (Join-Path $partialCleanupModel 'A.md')) -and
+            $partialCleanup.Text.Contains('MODEL може бути частковою') -and $partialCleanup.Text.Contains($partialCleanupArchive) -and
+            -not $partialCleanup.Text.Contains('Відкат скасовано')
+        ) `
+        -Name "RestoreSynthetic/PartialCleanupMessageNamesArchive" `
+        -Failure "збій посеред очищення MODEL: код 3 і повідомлення про часткову MODEL зі шляхом before-архіву; отримано код=$($partialCleanup.Code), текст='$($partialCleanup.Text)'"
+} finally {
+    if ($null -ne $partialCleanupLock) { $partialCleanupLock.Dispose() }
+    if (Test-Path -LiteralPath $partialCleanupRoot) { Remove-Item -LiteralPath $partialCleanupRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
 # --- exit≠0 + пошкоджена (main .md -> 2KB) + валідний before-архів ->
 # відкат SUCCESS, цілісність встановлено, файли байт-точно відновлені.
