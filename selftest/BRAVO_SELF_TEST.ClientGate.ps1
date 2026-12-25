@@ -447,6 +447,42 @@
 }
 
 # ------------------------------------------------------------
+# Повторна перевірка безпосередньо перед зміною моделі: ті самі ProcessNames із
+# налаштувань; 0 / 1 / N клієнтів; процеси не закриваються.
+# ------------------------------------------------------------
+& {
+    $script:clientRecheckLog = New-Object System.Collections.Generic.List[string]
+    $script:clientRecheckOperations = New-Object System.Collections.Generic.List[string]
+    $script:clientRecheckNames = @()
+    function Write-Log { param([string]$Message, [string]$Level = "INFO") $script:clientRecheckLog.Add("$Level $Message") }
+    function Write-BRAVOMaintenanceOperation {
+        param([string]$Name, [string]$Status = 'OK', [Nullable[timespan]]$Duration, [string]$Details)
+        $script:clientRecheckOperations.Add("$Status $Details")
+    }
+    $maintenanceSettings = @{ Restore = @{ ClientClose = @{ WaitMinutes = 5; ReminderMinutes = 1; PollSeconds = 10; ProcessNames = @('Bis', 'BisX') } } }
+    $facts = @(
+        foreach ($count in @(0, 1, 2)) {
+            $script:criticalErrorOccurred = $false
+            $script:clientRecheckLog.Clear(); $script:clientRecheckOperations.Clear()
+            $answer = Test-BRAVOMaintenanceClientsStillClosed -InventoryProvider {
+                param($ProcessNames)
+                $script:clientRecheckNames = $ProcessNames
+                for ($i = 1; $i -le $count; $i++) {
+                    [pscustomobject]@{ ProcessId = 100 + $i; ProcessName = 'Bis'; SessionId = $i; UserName = ''; Classification = 'Active' }
+                }
+            }
+            '{0}/{1}/{2}/{3}' -f [int]$answer, [int]$script:criticalErrorOccurred, ($script:clientRecheckOperations -join ','),
+                @($script:clientRecheckLog | Where-Object { $_.StartsWith('ERROR ') -and $_.Contains('bravocmd.exe НЕ викликано') }).Count
+        })
+    Test-BRAVOCondition -Condition (
+        ($facts -join '|') -ceq '1/0//0|0/1/FAIL сесія 1 PID 101/1|0/1/FAIL сесія 1 PID 101; сесія 2 PID 102/1' -and
+        ($script:clientRecheckNames -join ',') -ceq 'Bis,BisX'
+    ) -Name 'ClientGate/RecheckBeforeModelChangeCancelsOnReopenedClient' `
+        -Failure "0 клієнтів -> продовжити; 1 чи N -> `$false, критична відмова, операція FAIL і ERROR у журналі, за ProcessNames із налаштувань; факт: $($facts -join '|') names=$($script:clientRecheckNames -join ',')"
+    Remove-Variable -Name clientRecheckLog, clientRecheckOperations, clientRecheckNames, criticalErrorOccurred -Scope Script -ErrorAction SilentlyContinue
+}
+
+# ------------------------------------------------------------
 # 17. Windows CI (PS 5.1): Add-BRAVOWTSApiType реально компілюється
 #     (акцептанс #316 -- не лише текстовий seam, реальний P/Invoke-тип
 #     мусить бути придатний до компіляції на підтримуваній платформі).

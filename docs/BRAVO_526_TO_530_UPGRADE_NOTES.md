@@ -143,8 +143,8 @@ Unblock-File -LiteralPath '<шлях до BRAVO-Toolkit-5.3.0.zip>'
   BRAVO, а не лише перед реставрацією;
 - 5.3 перед реставрацією показує активним користувачам повідомлення й чекає
   5 хвилин (`maintenanceSettings.Restore.ClientClose.WaitMinutes`), потім
-  закриває. Від'єднані сесії закриваються одразу. Якщо BIS не вдалося закрити,
-  реставрація не починається (код `60`).
+  закриває. Від'єднані сесії закриваються одразу. Якщо BIS не вдалося закрити або її
+  знову відкрили, поки архівувалась модель, реставрація не починається (код `60`).
 
 Незбережена робота в обох випадках втрачається. Попередьте користувачів.
 
@@ -274,7 +274,8 @@ Web теж на відкладений запуск. `Update-BRAVOServer.ps1` р
 ### Автоматичний
 
 `Update-BRAVOServer.ps1` перед розгортанням робить копію комплекту
-(`<каталог комплекту>.old_<попередня версія>_<дата_час>`, без `LOGS`) і сам повертає її,
+(`<каталог комплекту>.old_<попередня версія>_<дата_час>`, без `LOGS` і каталогів даних:
+`MODEL`, `BLOG`, `BRAVOEXCH`, `BAZA_APP`, `BAZA_WWW` та інших) і сам повертає її,
 якщо перевірки після оновлення не пройшли. `BRAVO.config` і
 `BRAVO.local.config` при цьому не змінюються. Якщо гейт провалився, код `1`
 означає успішний відкат, код `2` — потрібне ручне втручання. Повідомлення «файли
@@ -283,6 +284,13 @@ Web теж на відкладений запуск. `Update-BRAVOServer.ps1` р
 **відкат не вдався**. Типова причина `2` —
 `BRAVO.local.config` містить ключі 5.3 (розділ 1). У такому разі виконайте
 ручний відкат нижче.
+
+Після відкату, який **не вдався**, завдання BRAVO лишаються вимкненими, і **резервні
+копії не створюються, доки комплект не відновлено**. Спершу усуньте причину з рядків
+`[FAIL]` (наприклад, закрийте програму, що тримає файл) і запустіть скрипт ще раз із
+тими самими параметрами: він відновить файли й поверне завдання. Якщо не допомогло —
+ручний відкат; після нього видаліть позначку
+`%ProgramFiles%\BRAVO-Toolkit.update-pending.json`.
 
 Трьох нових завдань із розділу 4 попередня версія не знає. Автоматичний відкат видаляє
 їх сам і називає в повідомленнях. Перевірте, чи не лишилися (наприклад, якщо
@@ -380,7 +388,9 @@ $names   = @('BRAVO_ARCHIV', 'BRAVO_MAINTENANCE', 'BRAVO_ARCHIV_HEALTH', 'BRAVO_
     'BRAVO BAZA Synchronization', 'BRAVO_RESTORE_VERIFY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_SERVICE_RECOVERY',
     'BRAVO_OPERATIONS_HEARTBEAT')
 $excludeFiles = @('BRAVO.config', 'BRAVO.local.config', 'TOOLS_INTEGRITY.json', 'WinSCP.ini', 'BRAVO_OPERATION.lock')
-$excludeDirs  = @('LOGS', 'MODEL', 'BLOG', 'BRAVOEXCH', 'BAZA', 'BAZA_WWW', 'artifacts')
+$excludeDirs  = @('LOGS', 'MODEL', 'BLOG', 'BRAVOEXCH', 'BAZA', 'BAZA_APP', 'BAZA_WWW', 'MANIFESTS',
+    'RESTORE_DRILL', 'RESTORE_STAGING', 'artifacts')
+$excludePaths = @($excludeDirs | ForEach-Object { "$runtime\$_" })
 . "$kit53\deploy\BRAVO.Deploy.Rollback.ps1"
 $oldVersion = (Get-Content -LiteralPath "$backup\VERSION.json" -Raw -Encoding UTF8 | ConvertFrom-Json).packageVersion
 ```
@@ -513,13 +523,14 @@ if (@($tasks | Get-ScheduledTask | Where-Object { $_.State -eq 'Running' }).Coun
 #### Крок 3. Повернути файли попередньої версії
 
 Каталог комплекту не перейменовуйте. Спершу копія 5.3. Блок копіює лише з чистої
-5.3, тож повтор не запише в копію суміш версій:
+5.3, тож повтор не запише в копію суміш версій. Журнали й каталоги даних (резервні копії
+баз можуть лежати в каталозі комплекту) не копіюються:
 
 ```powershell
 $clean53 = (Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $runtime -ManifestPath "$kit53\RUNTIME_MANIFEST.json" -ExcludeDirs $excludeDirs).IsMatch
 $copyOk = $true
 if ($clean53) {
-    robocopy $runtime $copy /E /R:2 /W:2 /NFL /NDL /NJH /NJS /XD $excludeDirs
+    robocopy $runtime $copy /E /R:2 /W:2 /NFL /NDL /NJH /NJS /XD $excludePaths
     $copyOk = ($LASTEXITCODE -lt 8)
 }
 $copyOk = $copyOk -and (Test-Path -LiteralPath "$copy\VERSION.json") -and

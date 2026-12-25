@@ -159,6 +159,7 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
     Floor    = [double]$global:maintenanceSettings.Limits.MinimumFreeSpaceGB
     Excluded = @($global:maintenanceSettings.Limits.ExcludedDrives)
     LimsRoot = [string]$global:effectiveLimsRoot
+    DataRoot = [string]$global:backupRootPath
     TaskPath = [string]$global:schedulerSettings.TaskPath
     LockPath = [string]$global:operationLockSettings.Path
     BackupTaskName = [string]$global:schedulerSettings.Backup.TaskName

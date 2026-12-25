@@ -389,6 +389,59 @@ function Invoke-BRAVOMaintenanceClientCloseGate {
     return $result
 }
 
+function Get-BRAVOMaintenanceClientCloseSettings {
+    # maintenanceSettings.Restore.ClientClose або $null.
+    #
+    # Test-Path Variable: -- $maintenanceSettings живе у ЦЬОМУ файлі лише
+    # динамічним scope з Invoke-BRAVOMaintenance; під Set-StrictMode -Version
+    # 2.0 пряме звернення до змінної, яку викликач взагалі не оголосив (self-
+    # test orchestration-проба не завжди її сіє), кидає виняток ДО того, як
+    # -is [hashtable] встигне повернути $false. Той самий принцип, що Test-Path
+    # Variable:-гейти в Send-BRAVOArchiveFinalOperationsEvent (#448).
+    if ((Test-Path Variable:maintenanceSettings) -and $maintenanceSettings -is [hashtable] -and
+        $maintenanceSettings.Restore -is [hashtable] -and $maintenanceSettings.Restore.ClientClose -is [hashtable]) {
+        return $maintenanceSettings.Restore.ClientClose
+    }
+    return $null
+}
+
+function Test-BRAVOMaintenanceClientsStillClosed {
+    <#
+        Повторна перевірка безпосередньо перед bravocmd.exe. Між воротами
+        (Invoke-BRAVOMaintenanceClientCloseStep) і зміною моделі минають зупинка
+        служб і архівація моделі, іноді десятки хвилин: за цей час BIS могли
+        відкрити знову.
+
+        BIS тут НЕ закривається: вона вже могла змінювати файли під час архівації,
+        тож архів перед реставрацією не є надійною точкою відкату (те саме правило,
+        що для служби, яка піднялась під час архівації, #297). Реставрація
+        скасовується з тією самою семантикою, що й у воротах, коли BIS не вдалося
+        закрити: ERROR, операція FAIL, $script:criticalErrorOccurred (exit 60).
+        Повертає $true, якщо відкритих клієнтів немає.
+    #>
+    param(
+        # Self-test seam: замість реального Get-Process/WTS.
+        [scriptblock]$InventoryProvider = {
+            param($ProcessNames)
+            Get-BRAVOClientGateInventory -ProcessNames $ProcessNames `
+                -ProcessProvider { param($Name) Get-Process -Name $Name -ErrorAction SilentlyContinue } `
+                -SessionProvider { Get-BRAVOWTSSessionInfo }
+        }
+    )
+    $clientCloseSettings = Get-BRAVOMaintenanceClientCloseSettings
+    $processNames = @('Bis')
+    if ($null -ne $clientCloseSettings) { $processNames = @($clientCloseSettings.ProcessNames) }
+
+    $reopened = @(& $InventoryProvider $processNames)
+    if ($reopened.Count -eq 0) { return $true }
+
+    $reopenedDetails = (($reopened | ForEach-Object { "сесія $($_.SessionId) PID $($_.ProcessId)" }) -join '; ')
+    Write-Log -Message "BIS знову відкрито перед зміною моделі: $reopenedDetails -- реставрацію скасовано, bravocmd.exe НЕ викликано, модель не торкнута. Плановий слот лишається невиконаним, наступний плановий прогін повторить спробу; після -ForceRestore повторіть запуск, коли BIS закрито" -Level "ERROR"
+    $script:criticalErrorOccurred = $true
+    Write-BRAVOMaintenanceOperation -Name 'Перевірка клієнтів BIS перед зміною моделі' -Status 'FAIL' -Details $reopenedDetails
+    return $false
+}
+
 function Invoke-BRAVOMaintenanceClientCloseStep {
     param(
         # Self-test seam: підміняє реальний виклик Invoke-BRAVOMaintenanceClientCloseGate
@@ -407,17 +460,7 @@ function Invoke-BRAVOMaintenanceClientCloseStep {
     # exit 60 MaintenanceFailed через $script:criticalErrorOccurred — новий
     # код НЕ вводиться, та сама §56.1 політика, що й решта критичних відмов
     # цього runtime).
-    # Test-Path Variable: -- $maintenanceSettings живе у ЦЬОМУ файлі лише
-    # динамічним scope з Invoke-BRAVOMaintenance; під Set-StrictMode -Version
-    # 2.0 пряме звернення до змінної, яку викликач взагалі не оголосив (self-
-    # test orchestration-проба не завжди її сіє), кидає виняток ДО того, як
-    # -is [hashtable] встигне повернути $false. Той самий принцип, що Test-Path
-    # Variable:-гейти в Send-BRAVOArchiveFinalOperationsEvent (#448).
-    $clientCloseSettings = $null
-    if ((Test-Path Variable:maintenanceSettings) -and $maintenanceSettings -is [hashtable] -and
-        $maintenanceSettings.Restore -is [hashtable] -and $maintenanceSettings.Restore.ClientClose -is [hashtable]) {
-        $clientCloseSettings = $maintenanceSettings.Restore.ClientClose
-    }
+    $clientCloseSettings = Get-BRAVOMaintenanceClientCloseSettings
     $clientCloseWaitMinutes = 5
     $clientCloseReminderMinutes = 1
     $clientClosePollSeconds = 10

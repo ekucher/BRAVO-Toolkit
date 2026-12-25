@@ -168,6 +168,7 @@ function Write-BRAVODeployUpdateMarker {
         enabledTasks  = @($State.EnabledBefore)
         namesBefore   = @($State.NamesBefore)
         managedNames  = @($State.ManagedNames)
+        rollbackFailed = [bool]$State.RollbackFailed
         createdAt     = (Get-Date).ToString('o')
     } | ConvertTo-Json
     $temporary = $State.MarkerPath + '.tmp'
@@ -215,6 +216,7 @@ function New-BRAVODeployQuiesce {
             ManagedNames   = @($ManagedNames)
             NamesBefore    = @($tasks | ForEach-Object { $_.Key })
             SetupEnabled   = @()
+            RollbackFailed = $false
             Completed      = $false
         }
         Write-BRAVODeployUpdateMarker -State $state
@@ -369,15 +371,16 @@ function Complete-BRAVODeployQuiesce {
 
             Untouched               повертаються увімкнені до оновлення
             Consistent              увімкнене BRAVO_SETUP і власні, крім вимкнених до оновлення
-            Broken                  повертаються увімкнені до оновлення, позначка лишається
+            RestoredWithNewTasks    як Untouched, але позначка лишається: не прибрано нові завдання
             Replacing (перервано)   завдання лишаються вимкненими, позначка лишається
+            Broken                  те саме: відкат не вдався, файли комплекту не підтверджено
             VersionBlocked          те саме: комплект старіший за записану версію
 
         Повертає [pscustomobject]@{ HasFailure; Messages }.
     #>
     param(
         [AllowNull()]$State,
-        [Parameter(Mandatory = $true)][ValidateSet('Untouched', 'Replacing', 'Consistent', 'Broken', 'VersionBlocked')][string]$KitState
+        [Parameter(Mandatory = $true)][ValidateSet('Untouched', 'Replacing', 'Consistent', 'RestoredWithNewTasks', 'Broken', 'VersionBlocked')][string]$KitState
     )
     $messages = New-Object System.Collections.Generic.List[object]
     $hasFailure = $false
@@ -387,7 +390,7 @@ function Complete-BRAVODeployQuiesce {
         $qualified = $folders.Count -gt 1
         $text = { param($Keys) @(Get-BRAVODeployTaskKeyText -TaskPath $State.TaskPath -Key $Keys -Qualified:$qualified) }
         try {
-            if ($KitState -eq 'Replacing' -or $KitState -eq 'VersionBlocked') {
+            if (@('Replacing', 'Broken', 'VersionBlocked') -contains $KitState) {
                 $hasFailure = $true
                 $notDisabled = @(Suspend-BRAVODeployKitTask -State $State)
                 if ($notDisabled.Count -gt 0) {
@@ -397,6 +400,17 @@ function Complete-BRAVODeployQuiesce {
                     Set-BRAVODeployQuiesceStage -State $State -Stage 'VersionBlocked'
                     $messages.Add((New-BRAVODeployMessage 'Error' (Get-BRAVODeployNewerVersionText -TaskPath $State.TaskPath `
                         -Names $State.EnabledBefore -MarkerPath $State.MarkerPath)))
+                } elseif ($KitState -eq 'Broken') {
+                    $State.RollbackFailed = $true
+                    Set-BRAVODeployQuiesceStage -State $State -Stage 'Replacing'
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('Відкат не підтверджено' +
+                        $(if ($notDisabled.Count -eq 0) { ', тому завдання BRAVO лишаються вимкненими' } else { '' }) +
+                        ': РЕЗЕРВНІ КОПІЇ НЕ СТВОРЮВАТИМУТЬСЯ, доки комплект не відновлено. Скрипти BRAVO вручну не запускайте.')))
+                    $messages.Add((New-BRAVODeployMessage 'Error' ('Що робити: 1) усуньте причину з рядків [FAIL] (наприклад, закрийте програму, ' +
+                        'що тримає файл); 2) запустіть цей скрипт ще раз із тими самими параметрами: він відновить файли з backup і поверне завдання ' +
+                        'або назве наступні команди; 3) якщо не допомогло - docs\BRAVO_526_TO_530_UPGRADE_NOTES.md із комплекту нової версії, розділ "Відкат", "Ручний", а після ' +
+                        'відновлення: ' + (Get-BRAVODeployEnableCommandText $State.TaskPath $State.EnabledBefore) +
+                        '; Remove-Item -LiteralPath ''' + $State.MarkerPath + '''. Backup: ' + $State.BackupRoot)))
                 } else {
                     $messages.Add((New-BRAVODeployMessage 'Error' ('Заміну файлів перервано' +
                         $(if ($notDisabled.Count -eq 0) { ': завдання BRAVO вимкнені' } else { '' }) +
@@ -447,7 +461,7 @@ function Complete-BRAVODeployQuiesce {
                 } else {
                     $messages.Add((New-BRAVODeployMessage 'Ok' ('завдання Планувальника повернуто (увімкнено: ' + $wanted.Count + ')')))
                 }
-                if ($KitState -ne 'Broken') {
+                if ($KitState -ne 'RestoredWithNewTasks') {
                     # Без позначки наступний запуск прийняв би невимкнене за увімкнене оператором.
                     if ($failed.Count -gt 0 -or $notDisabled.Count -gt 0) {
                         $State.EnabledBefore = $wanted
@@ -456,9 +470,9 @@ function Complete-BRAVODeployQuiesce {
                         Remove-Item -LiteralPath $State.MarkerPath -Force
                     }
                 }
-                if ($KitState -eq 'Broken') {
-                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Комплект не підтверджено, тому позначка ' + $State.MarkerPath +
-                        ' лишається. Видаліть її після ручного відновлення.')))
+                if ($KitState -eq 'RestoredWithNewTasks') {
+                    $messages.Add((New-BRAVODeployMessage 'Warning' ('Файли попереднього комплекту повернуто, але прибрано не всі завдання нової версії. ' +
+                        'Позначка ' + $State.MarkerPath + ' лишається: приберіть їх названими командами, наступний запуск скрипта перевірить це й видалить її.')))
                 }
             }
         } catch {
@@ -566,6 +580,7 @@ function Resolve-BRAVODeployInterruptedUpdate {
         $fromVersion = [string]$marker.fromVersion
         $toVersion = [string]$marker.toVersion
         $markerStaged = $(if ($null -ne $marker.PSObject.Properties['stagedRoot']) { [string]$marker.stagedRoot } else { '' })
+        $rollbackFailed = ($null -ne $marker.PSObject.Properties['rollbackFailed'] -and [bool]$marker.rollbackFailed)
         # Позначка попередньої збірки цих полів не має: тоді нічого не прибирається.
         $hasSnapshot = ($null -ne $marker.PSObject.Properties['namesBefore'] -and $null -ne $marker.PSObject.Properties['managedNames'])
         $namesBefore = @(); $managedNames = @()
@@ -586,6 +601,14 @@ function Resolve-BRAVODeployInterruptedUpdate {
         ' не завершено (етап ' + $stage + '). Комплект: ' + $markerRoot + '; backup: ' + $backupRoot +
         '; увімкнені до нього завдання в ' + ($folders -join ', ') + ': ' +
         (@(Get-BRAVODeployTaskKeyText -TaskPath $taskPath -Key $enabled -Qualified:$qualified) -join ', '))))
+    if ($rollbackFailed) {
+        $messages.Add((New-BRAVODeployMessage 'Warning' ('Відкат того оновлення не вдався: файли комплекту не підтверджено, завдання BRAVO ' +
+            'вимкнено, резервні копії відтоді не створюються.')))
+    }
+    if ($stage -eq 'Prepared' -and $backupRoot -ne '' -and (Test-Path -LiteralPath $backupRoot)) {
+        $messages.Add((New-BRAVODeployMessage 'Warning' ('Каталог ' + $backupRoot + ' лишився від перерваного прогону: копія в ньому може бути неповною, ' +
+            'файли комплекту тоді ще не замінювались. Його можна видалити.')))
+    }
 
     if (-not [string]::Equals($markerRoot.TrimEnd('\'), $RuntimeRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
         $messages.Add((New-BRAVODeployMessage 'Error' ('Спершу запустіть скрипт із -RuntimeRoot ''' + $markerRoot + '''.')))

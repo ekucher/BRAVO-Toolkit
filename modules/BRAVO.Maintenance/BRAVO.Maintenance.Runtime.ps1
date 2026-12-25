@@ -10983,6 +10983,8 @@ $restoreMainModelValid = $true
 # ownership-маркера в suppressed (fail-closed, критична помилка вже
 # зарапортована в місці скасування).
 $restoreAbortedBeforeDestructivePhase = $false
+# true = скасування саме через клієнт BIS, відкритий під час архівації моделі.
+$restoreAbortedByReopenedClient = $false
 # true = реставрацію скасовано безпосередньо перед bravocmd.exe, бо повторне
 # читання стану (бар'єр 2, #476) показало, що слот уже виконано чи заблоковано
 # іншим прогоном. Це не збій: bravocmd.exe не викликався, модель не торкнута,
@@ -11212,6 +11214,16 @@ if ($bravoFilePhaseAllowed) {
                         Send-SlackAlert -Message $errorMsg -IsCritical
                         $script:criticalErrorOccurred = $true
                         $script:restoreArchiveFailed = $true
+                    }
+                    # Клієнти BIS: ворота (#316) відпрацювали до зупинки служб, а
+                    # архівація моделі могла тривати довго. Перевірка стоїть ДО
+                    # suppression і write-ahead: маркер лишається з правом
+                    # автостарту, а лічильник спроб не зростає.
+                    if ($quiescenceSuppressionReady -and -not (Test-BRAVOMaintenanceClientsStillClosed)) {
+                        $quiescenceSuppressionReady = $false
+                        $restoreAbortedBeforeDestructivePhase = $true
+                        $restoreAbortedByReopenedClient = $true
+                        $exitCode = $null
                     }
                     if ($quiescenceSuppressionReady -and $script:quiescenceMarkerWrittenThisRun) {
                         try {
@@ -11593,6 +11605,9 @@ if ($bravoFilePhaseAllowed) {
         }
         if ($restoreVetoedBeforeBravocmd) {
             $restoreStepDetails += " | скасовано перед bravocmd: $($preDestructiveVeto.ShortReason)"
+        }
+        if ($restoreAbortedByReopenedClient) {
+            $restoreStepDetails += " | скасовано перед bravocmd: BIS знову відкрито"
         }
         Write-BRAVOMaintenanceStep `
             -Name 'Реставрація моделі' `
