@@ -99,20 +99,33 @@ foreach ($bdDestination in @($bdExpectedProfiles.Keys)) {
         if ($bdPath -match '\.BAZA_(APP|WWW)_SFTP$') {
             $bdPresetSubsetMismatches += "$bdDestination/$bdPath (BAZA SFTP не входить у профіль)"
         }
+        # Усе, що пише інсталятор, preset виставляє так само: інакше ті самі
+        # напрямки копіювали б з інсталятора і не копіювали з Configurator.
+        if (-not $bdPresetSet.Contains($bdPath) -or $bdPresetSet[$bdPath] -ne $bdProfiles[$bdDestination].Overrides[$bdPath]) {
+            $bdPresetSubsetMismatches += "$bdDestination/$bdPath (preset має інше значення)"
+        }
     }
 }
 $bdPresetChildFlags = @()
 foreach ($bdPresetName in @('LocalOnly', 'LocalPlusSMB', 'LocalPlusSFTP', 'LocalPlusSFTPAndSMB', 'Current', 'Manual')) {
-    $bdPresetChildFlags += @(@((Get-BRAVOConfiguratorPresetOverrideSet -PresetName $bdPresetName).Keys) |
-        Where-Object { $_ -match '\.(ArchiveUpload|ArchiveCopy)$' } | ForEach-Object { "$bdPresetName/$_" })
+    $bdPresetSet = Get-BRAVOConfiguratorPresetOverrideSet -PresetName $bdPresetName
+    $bdPresetChildFlags += @(@($bdPresetSet.Keys) |
+        Where-Object { $_ -match '\.(ArchiveUpload|ArchiveCopy)$' } | ForEach-Object { "$bdPresetName/$_=$($bdPresetSet[$_])" })
 }
+# Без цих прапорців увімкнений напрямок не копіює архіви.
+$bdExpectedChildFlags = @(
+    'LocalPlusSFTP/componentSettings.SFTP.ArchiveUpload=True',
+    'LocalPlusSFTPAndSMB/componentSettings.SFTP.ArchiveUpload=True',
+    'LocalPlusSFTPAndSMB/componentSettings.SMB.ArchiveCopy=True',
+    'LocalPlusSMB/componentSettings.SMB.ArchiveCopy=True'
+)
 Test-BRAVOCondition -Condition (
     $bdPresetSubsetMismatches.Count -eq 0 -and
-    $bdPresetChildFlags.Count -eq 0 -and
+    ((@($bdPresetChildFlags | Sort-Object) -join '; ') -ceq (@($bdExpectedChildFlags | Sort-Object) -join '; ')) -and
     (Get-BRAVOConfiguratorPresetOverrideSet -PresetName 'Current').Count -eq 0 -and
     (Get-BRAVOConfiguratorPresetOverrideSet -PresetName 'Manual').Count -eq 0
 ) -Name 'BackupDestinations/ProfilesMatchPresetTopology' `
-    -Failure "профіль має збігатися з preset-ом за master-вимикачами SFTP/SMB і не писати BAZA_*_SFTP, а preset Configurator не торкається ArchiveUpload/ArchiveCopy; розбіжності: $($bdPresetSubsetMismatches -join ', '); дочірні прапорці в preset: $($bdPresetChildFlags -join ', ')"
+    -Failure "профіль має збігатися з preset-ом за master-вимикачами SFTP/SMB і не писати BAZA_*_SFTP, а preset Configurator вмикає ArchiveUpload/ArchiveCopy рівно для своїх напрямків; розбіжності: $($bdPresetSubsetMismatches -join ', '); дочірні прапорці в preset: $($bdPresetChildFlags -join ', ')"
 
 # Invoke-BRAVOConfiguratorPreset застосовує саме канонічний набір (той
 # самий контракт після винесення таблиці в Get-BRAVOConfiguratorPresetOverrideSet).
