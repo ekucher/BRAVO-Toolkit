@@ -9641,6 +9641,141 @@ Test-BRAVOCondition `
 
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Governance/CommitAttribution' } }
 
+if (Enter-BRAVOSelfTestSection -Name 'Governance/CodeSize') { try {
+
+# =====================================================================
+# Розмір production-коду: гейт ci\Test-BRAVOCodeGrowth.ps1
+# =====================================================================
+. (Join-Path $root 'ci\BRAVOCodeSize.ps1')
+
+# Функція рівно на $CodeLines рядків коду разом із рядками function і }.
+$codeSizeFunction = {
+    param([string]$Name, [int]$CodeLines, [string]$Extra = '')
+    "function $Name {`r`n$Extra" + ("    `$null = 1`r`n" * ($CodeLines - 2)) + "}`r`n"
+}
+$codeSizeMeasure = { param([string]$Text) Measure-BRAVOCodeSize -Text $Text }
+
+$codeSizeCounted = & $codeSizeMeasure (& $codeSizeFunction 'Get-Outer' 10 "    # коментар`r`n`r`n    <#`r`n    блок`r`n    #>`r`n")
+$codeSizeNested = & $codeSizeMeasure ("function Get-Outer {`r`n" + (& $codeSizeFunction 'Get-Inner' 6) + "    1`r`n}`r`n")
+$codeSizeNestedText = @($codeSizeNested.Functions | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.CodeLines)" }) -join ' '
+Test-BRAVOCondition `
+    -Condition ($codeSizeCounted.TotalLines -eq 15 -and $codeSizeCounted.CodeLines -eq 10 -and @($codeSizeCounted.Functions).Count -eq 1 -and
+        $codeSizeCounted.Functions[0].CodeLines -eq 10 -and $codeSizeNestedText -ceq 'Get-Inner=6 Get-Outer=3') `
+    -Name 'Governance/CodeSize.CountsOwnCodeLinesOnly' `
+    -Failure "коментарі, порожні рядки й вкладені функції не рахуються: усього=$($codeSizeCounted.TotalLines) код=$($codeSizeCounted.CodeLines), вкладені: $codeSizeNestedText"
+
+$codeSizeScope = @('modules/BRAVO.X/BRAVO.X.psm1', 'BRAVO_ARCHIV.ps1', 'deploy\Install-BRAVOServer.ps1',
+    'BRAVO_SELF_TEST.ps1', 'selftest/BRAVO_SELF_TEST.Paths.ps1', 'ci/Test-BRAVOCodeGrowth.ps1',
+    'BRAVO_DATA_RESTORE_MATRIX_TEST.ps1', 'modules/BRAVO.X/BRAVO.X.psd1') | Where-Object { Test-BRAVOCodeSizeScope -RelativePath $_ }
+Test-BRAVOCondition `
+    -Condition ((@($codeSizeScope) -join '|') -ceq 'modules/BRAVO.X/BRAVO.X.psm1|BRAVO_ARCHIV.ps1|deploy\Install-BRAVOServer.ps1') `
+    -Name 'Governance/CodeSize.ScopeIsProductionCode' `
+    -Failure "гейт мусить охоплювати лише production-код, отримано: $(@($codeSizeScope) -join '|')"
+
+$codeSizeBig = "`$null = 1`r`n" * 1200
+$codeSizeScenarios = @(
+    @{ Label = 'NewFunctionAtLimit'; Base = @{}; Current = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 100) }; Expect = '' }
+    @{ Label = 'NewFunctionOverLimit'; Base = @{}; Current = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 101) }; Expect = 'Error:FUNCTION_OVER_LIMIT' }
+    @{ Label = 'LargeFunctionUnchanged'; Base = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Current = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150 "    # пояснення`r`n") }; Expect = '' }
+    @{ Label = 'LargeFunctionGrew'; Base = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Current = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 151) }; Expect = 'Error:LARGE_FUNCTION_GREW' }
+    @{ Label = 'LargeFunctionMoved'; Base = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Current = @{ 'modules\A.psm1' = "1`r`n"; 'modules\B.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Expect = '' }
+    @{ Label = 'LargeFunctionCopied'; Base = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Current = @{ 'modules\A.psm1' = (& $codeSizeFunction 'Get-A' 150); 'modules\B.psm1' = (& $codeSizeFunction 'Get-A' 150) }; Expect = 'Error:FUNCTION_OVER_LIMIT' }
+    @{ Label = 'NewLargeFile'; Base = @{}; Current = @{ 'modules\A.psm1' = $codeSizeBig }; Expect = 'Error:FILE_OVER_LIMIT' }
+    @{ Label = 'LargeFileOnlyComments'; Base = @{ 'modules\A.psm1' = $codeSizeBig }; Current = @{ 'modules\A.psm1' = $codeSizeBig + "# пояснення`r`n" }; Expect = '' }
+    @{ Label = 'LargeFileGrew'; Base = @{ 'modules\A.psm1' = $codeSizeBig }; Current = @{ 'modules\A.psm1' = $codeSizeBig + "2`r`n" }; Expect = 'Error:LARGE_FILE_GREW' }
+    @{ Label = 'LargeFileMoved'; Base = @{ 'modules\A.psm1' = $codeSizeBig }; Current = @{ 'modules\X\A.psm1' = $codeSizeBig }; Expect = '' }
+    @{ Label = 'RootScriptNeedsReview'; Base = @{}; Current = @{ 'BRAVO_X.ps1' = "1`r`n" * 351 }; Expect = 'Warning:FILE_NEEDS_REVIEW' }
+    @{ Label = 'GrowthAllowedByException'; Base = @{ 'modules\A.psm1' = $codeSizeBig }; Current = @{ 'modules\A.psm1' = $codeSizeBig + "2`r`n" }; Expect = 'Excepted:LARGE_FILE_GREW'
+        Exception = '{"exceptions":[{"path":"modules/A.psm1","function":"","maxCodeLines":1201,"reason":"терміново"}]}' }
+    @{ Label = 'GrowthBeyondException'; Base = @{ 'modules\A.psm1' = $codeSizeBig }; Current = @{ 'modules\A.psm1' = $codeSizeBig + "2`r`n3`r`n" }; Expect = 'Error:LARGE_FILE_GREW'
+        Exception = '{"exceptions":[{"path":"modules/A.psm1","function":"","maxCodeLines":1201,"reason":"терміново"}]}' }
+)
+foreach ($scenario in $codeSizeScenarios) {
+    $codeSizeMaps = @{}
+    foreach ($side in @('Base', 'Current')) {
+        $codeSizeMaps[$side] = @{}
+        foreach ($path in $scenario[$side].Keys) { $codeSizeMaps[$side][$path] = & $codeSizeMeasure $scenario[$side][$path] }
+    }
+    $codeSizeExceptions = @()
+    if ($scenario.ContainsKey('Exception')) { $codeSizeExceptions = @(ConvertFrom-BRAVOCodeSizeException -Json $scenario.Exception) }
+    $codeSizeActual = @(Compare-BRAVOCodeSize -Base $codeSizeMaps.Base -Current $codeSizeMaps.Current -Exception $codeSizeExceptions |
+        ForEach-Object { $_.Level + ':' + $_.Code }) -join ' '
+    Test-BRAVOCondition -Condition ($codeSizeActual -ceq $scenario.Expect) `
+        -Name "Governance/CodeSize[$($scenario.Label)]" `
+        -Failure "очікувано '$($scenario.Expect)', отримано '$codeSizeActual'"
+}
+
+$codeSizeBadException = ''
+try {
+    $null = @(ConvertFrom-BRAVOCodeSizeException -Json '{"exceptions":[{"path":"a.ps1","function":"","maxCodeLines":5,"reason":" "}]}')
+} catch { $codeSizeBadException = $_.Exception.Message }
+$codeSizeRealException = @(ConvertFrom-BRAVOCodeSizeException -Json ([IO.File]::ReadAllText((Join-Path $root 'ci\CODE_SIZE_EXCEPTIONS.json'), [Text.Encoding]::UTF8)))
+Test-BRAVOCondition `
+    -Condition ($codeSizeBadException.Contains('reason') -and @($codeSizeRealException | Where-Object { $_.MaxCodeLines -le 0 }).Count -eq 0) `
+    -Name 'Governance/CodeSize.ExceptionRequiresReason' `
+    -Failure "виняток без причини мусить відхилятись, а наявний файл винятків - розбиратись; помилка: '$codeSizeBadException'"
+
+# --- Номер PR у коментарі: блокується лише нова згадка ---
+. (Join-Path $root 'ci\BRAVOCommentHistory.ps1')
+$commentHistoryScenarios = @(
+    @{ Label = 'NewMention'; Base = "1`r`n"; Current = "# Виправлено (PR #12, рев'ю)`r`n1`r`n"; Expect = 1 }
+    @{ Label = 'NewLinkInBlockComment'; Base = "1`r`n"; Current = "<#`r`n  https://example.invalid/pull/12`r`n#>`r`n1`r`n"; Expect = 2 }
+    @{ Label = 'ExistingMentionMovedDown'; Base = "# PR #12`r`n1`r`n"; Current = "0`r`n    # PR #12`r`n1`r`n"; Expect = 0 }
+    @{ Label = 'ExistingMentionCopied'; Base = "# PR #12`r`n1`r`n"; Current = "# PR #12`r`n# PR #12`r`n1`r`n"; Expect = 2 }
+    @{ Label = 'IssueReferenceAllowed'; Base = "1`r`n"; Current = "# Обхід до виправлення #12; етап PR2`r`n1`r`n"; Expect = 0 }
+    @{ Label = 'StringLiteralAllowed'; Base = "1`r`n"; Current = "'# PR #12'`r`n"; Expect = 0 }
+)
+foreach ($scenario in $commentHistoryScenarios) {
+    $commentHistoryActual = @(Get-BRAVONewCommentHistoryLine -Base @{ 'a.ps1' = $scenario.Base } -Current @{ 'b.ps1' = $scenario.Current } | ForEach-Object { $_.Line }) -join ','
+    $commentHistoryExpected = if ($scenario.Expect -gt 0) { [string]$scenario.Expect } else { '' }
+    Test-BRAVOCondition -Condition ($commentHistoryActual -ceq $commentHistoryExpected) `
+        -Name "Governance/CommentHistory[$($scenario.Label)]" `
+        -Failure "очікувано рядки '$commentHistoryExpected', отримано '$commentHistoryActual'"
+}
+
+# --- Гейт окремим процесом у тимчасовому репозиторії ---
+$codeSizeLimitation = ''
+$codeSizeRuns = @{}
+if (@(Get-Command -Name 'git' -CommandType Application -ErrorAction SilentlyContinue).Count -eq 0) {
+    $codeSizeLimitation = 'git відсутній на цьому хості (встановлений комплект без git)'
+} else {
+    $previousErrorActionCodeSize = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $codeSizeRepo = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_CODESIZE_{0}" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [void][IO.Directory]::CreateDirectory((Join-Path $codeSizeRepo 'modules'))
+        $codeSizeFile = Join-Path $codeSizeRepo 'modules\A.psm1'
+        [IO.File]::WriteAllText((Join-Path $codeSizeRepo 'BRAVO_SELF_TEST.ps1'), "# marker`r`n", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($codeSizeFile, (& $codeSizeFunction 'Get-A' 150), (New-Object Text.UTF8Encoding($true)))
+        $null = & git -C $codeSizeRepo init --quiet 2>&1
+        $null = & git -C $codeSizeRepo add -A 2>&1
+        $null = & git -C $codeSizeRepo -c user.email='selftest@bravo.local' -c user.name='BRAVO self-test' commit -m base --quiet 2>&1
+        foreach ($run in @(@{ Label = 'Grew'; Lines = 151; Ref = 'HEAD' }, @{ Label = 'Shrank'; Lines = 149; Ref = 'HEAD' }, @{ Label = 'Mention'; Lines = 149; Ref = 'HEAD'; Extra = "# PR #12`r`n" }, @{ Label = 'NoBase'; Lines = 149; Ref = 'no-such-ref' })) {
+            [IO.File]::WriteAllText($codeSizeFile, (& $codeSizeFunction 'Get-A' $run.Lines ([string]$run['Extra'])), (New-Object Text.UTF8Encoding($true)))
+            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'ci\Test-BRAVOCodeGrowth.ps1') -Root $codeSizeRepo -BaseRef $run.Ref 2>&1 | Out-String
+            $codeSizeRuns[$run.Label] = "$LASTEXITCODE $output"
+        }
+    } finally {
+        $ErrorActionPreference = $previousErrorActionCodeSize
+        Remove-Item -LiteralPath $codeSizeRepo -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Test-BRAVOCondition `
+    -Condition ("$($codeSizeRuns['Grew'])" -match '^1 [\s\S]*LARGE_FUNCTION_GREW' -and "$($codeSizeRuns['Shrank'])" -match '^0 ' -and
+        "$($codeSizeRuns['NoBase'])" -match '^1 [\s\S]*CODE_GROWTH_BASE_UNKNOWN' -and
+        "$($codeSizeRuns['Mention'])" -match '^1 [\s\S]*PR_NUMBER_IN_COMMENT') `
+    -Name 'Governance/CodeSize.GateBlocksGrowthMentionAndUnknownBase' `
+    -EnvironmentLimitation $codeSizeLimitation `
+    -Failure "очікувано коди 1/0/1/1; Mention: $($codeSizeRuns['Mention']) Grew: $($codeSizeRuns['Grew']) Shrank: $($codeSizeRuns['Shrank']) NoBase: $($codeSizeRuns['NoBase'])"
+
+$codeSizeWorkflow = [IO.File]::ReadAllText((Join-Path $root '.github\workflows\ci.yml'), [Text.Encoding]::UTF8)
+Test-BRAVOCondition `
+    -Condition ($codeSizeWorkflow -match "if: github\.event_name == 'pull_request' && github\.base_ref == 'developer'\s+shell: powershell\s+run: \.\\ci\\Test-BRAVOCodeGrowth\.ps1") `
+    -Name 'Governance/CodeSize.WiredIntoStaticChecks' `
+    -Failure 'ci.yml: крок ci\Test-BRAVOCodeGrowth.ps1 мусить виконуватись для PR у developer'
+
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Governance/CodeSize' } }
+
 if (Enter-BRAVOSelfTestSection -Name 'StaticAnalysis/SiteIdentifierGuard') { try {
 
     # 5.2.6 (D7): guard реальних ідентифікаторів майданчиків у
