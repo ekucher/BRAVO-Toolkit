@@ -82,6 +82,16 @@ jobs:
         shell: powershell
         run: .\ci\Test-BRAVOCommitAttribution.ps1
 
+      # Production code size: a new function or file stays under the limit and
+      # an already large one does not grow. New PR numbers in comments of any
+      # PowerShell file are rejected too. The base is the merge-base with
+      # developer, so there are no recorded sizes to update. PRs into master
+      # (stable promotion, hotfix) are not checked here on purpose.
+      - name: Code growth policy
+        if: github.event_name == 'pull_request' && github.base_ref == 'developer'
+        shell: powershell
+        run: .\ci\Test-BRAVOCodeGrowth.ps1 -BaseRef origin/developer
+
       - name: PowerShell parser (усі .ps1/.psm1/.psd1)
         shell: powershell
         run: |
