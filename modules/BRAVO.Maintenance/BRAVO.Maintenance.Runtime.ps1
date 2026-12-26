@@ -8694,6 +8694,8 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
     )
 
     Write-Log "Перевірка вільного місця на всіх локальних дисках..." -Level "DEBUG"
+    # Пояснення для кроку; без відповіді класифікатора місце не перевірено.
+    $script:BRAVOMaintenanceDiskSpaceDetails = 'місце не перевірено'
 
     try {
         # M10: активна write-heavy Maintenance-операція (Maintenance
@@ -8724,6 +8726,7 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
         if ($PSBoundParameters.ContainsKey('Drives')) { $classifierParams.Drives = $Drives }
         $classified = Invoke-BRAVODiskSpaceClassifier @classifierParams
         Write-BRAVODiskSpaceDecisionLog -Results $classified.Results -Logger { param($line) Write-Log $line -Level 'INFO' }
+        $script:BRAVOMaintenanceDiskSpaceDetails = Get-BRAVODiskSpaceStepDetails -Results $classified.Results
 
         foreach ($result in $classified.Results) {
             if ($result.Roles -contains 'HealthOnly' -and $result.CapacityState -eq 'Known') {
@@ -10099,11 +10102,12 @@ Write-BRAVOProgressPhase -Phase 'Перевірка вільного місця'
 $spaceCheckCriticalBefore = $script:criticalErrorOccurred
 $spaceCheckWarningsBefore = $script:BRAVOWarningCount
 $spaceCheckErrorsBefore = $script:BRAVOErrorLogCount
+$script:BRAVOMaintenanceDiskSpaceDetails = ''
 $spaceCheckResult = Invoke-BRAVOMaintenanceDiskSpaceCheck -ROOT_LIMS $ROOT_LIMS -ExcludedDrives $FREE_SPACE_EXCLUDED_DRIVES
 
 # Перевірка критичних помилок після перевірки місця
 if (-not $spaceCheckResult) {
-    Write-BRAVOMaintenanceStep -Name 'Перевірка вільного місця' -Status 'FAIL' -Details 'недостатньо місця'
+    Write-BRAVOMaintenanceStep -Name 'Перевірка вільного місця' -Status 'FAIL' -Details $script:BRAVOMaintenanceDiskSpaceDetails
     Write-Log -Message "Критична помилка перевірки місця. Завершення скрипта." -Level "ERROR"
     $diskPreflightExitCode = Get-BRAVOMaintenanceResolvedExitCode
     $script:maintenanceRuntimeExitCode = $diskPreflightExitCode
@@ -10142,7 +10146,8 @@ Write-BRAVOMaintenanceStep `
     -Name 'Перевірка вільного місця' `
     -Status (Get-BRAVOMaintenanceStepStatus `
         -CriticalBefore $spaceCheckCriticalBefore `
-        -WarningsBefore $spaceCheckWarningsBefore -ErrorsBefore $spaceCheckErrorsBefore)
+        -WarningsBefore $spaceCheckWarningsBefore -ErrorsBefore $spaceCheckErrorsBefore) `
+    -Details $script:BRAVOMaintenanceDiskSpaceDetails
 
 # ===== СТВОРЕННЯ НЕОБХІДНИХ ДИРЕКТОРІЙ =====
 # Перевіряємо, чи потрібно створювати будь-які директорії

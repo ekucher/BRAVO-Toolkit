@@ -9909,7 +9909,7 @@ function Main {
         -Name 'Перевірка вільного місця' `
         -Status $(if ($archiveFreeSpaceResult.Success) { 'OK' } else { 'ERROR' }) `
         -Duration ((Get-Date) - $freeSpaceCheckStartedAt) `
-        -Details $archiveFreeSpaceReason
+        -Details $(if ($archiveFreeSpaceResult.Success) { $null } else { Get-BRAVODiskSpaceStepDetails -Results $archiveSpaceDecision.Results })
 
     if (-not $archiveFreeSpaceResult.Success) {
         Send-BRAVOArchiveFreeSpaceAlert `

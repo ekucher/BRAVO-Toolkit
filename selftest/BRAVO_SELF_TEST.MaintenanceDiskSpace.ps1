@@ -62,6 +62,7 @@ function Invoke-MaintenanceSpaceCheck {
             CriticalErrorOccurred = $script:criticalErrorOccurred
             WarningCount = $script:BRAVOWarningCount
             FreeSpaceSummary = $script:freeSpaceSummary
+            Details = [string]$script:BRAVOMaintenanceDiskSpaceDetails
         }
     } $RootLims $MinFreeSpace $ExcludedDrives $Drives $maintenanceDiskSpaceLogTempFile
 }
@@ -115,6 +116,25 @@ Test-BRAVOCondition `
     -Condition ($m5.Result -eq $false -and $m5.CriticalErrorOccurred) `
     -Name 'Maintenance/M5-RequiredTargetUnavailableBlocks' `
     -Failure "недоступний ROOT_LIMS (IsReady=false) має BLOCK (AccessUnavailable)"
+
+# ============================================================
+# Пояснення кроку: диск, вільне місце й потреба — для підсумку, месенджера
+# й Operations. Числа — у форматі мови системи.
+# ============================================================
+$mDetailsUndetermined = Invoke-MaintenanceSpaceCheck -RootLims '' -MinFreeSpace 20 -Drives $m1Drives
+$mDetailsHealthy = Invoke-MaintenanceSpaceCheck -RootLims 'D:\LIMS' -MinFreeSpace 20 -Drives @(New-MaintenanceDiskSpaceDrive -Drive 'D:' -AvailableGB 100)
+$mDetailsActual = @($m1.Details, $m3.Details, $m5.Details, $mDetailsUndetermined.Details, $mDetailsHealthy.Details)
+$mDetailsExpected = @(
+    ('мало місця: C: вільно {0:N2} ГБ із {1:N2} ГБ, потрібно {2:N2} ГБ' -f 18, 200, 20),
+    ('недостатньо місця: D: вільно {0:N2} ГБ із {1:N2} ГБ, потрібно {2:N2} ГБ' -f 5, 200, 20),
+    'місце не перевірено: D: не перевірено',
+    'місце не перевірено',
+    ''
+)
+Test-BRAVOCondition `
+    -Condition (($mDetailsActual -join '|') -ceq ($mDetailsExpected -join '|')) `
+    -Name 'Maintenance/DiskSpaceDetailsNameTheDrive' `
+    -Failure "пояснення кроку має назвати диск, вільне місце й потребу; отримано: $($mDetailsActual -join '|')"
 
 # ============================================================
 # M7 — required volume (ROOT_LIMS) в ExcludedDrives — не рятує від BLOCK
