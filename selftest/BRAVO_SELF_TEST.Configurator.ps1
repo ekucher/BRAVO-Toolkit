@@ -654,11 +654,9 @@ try {
 }
 
 # ===== P2-A.1: hermetic AtomicReplace forced-failure (§Stage='AtomicReplace') =====
-# Crок 12 (Move-Item temp -> production) провалюється, якщо production-файл
+# Крок 12 (заміна production файлом temp) провалюється, якщо production-файл
 # відкритий БЕЗ FileShare.Delete — реальний, детермінований, без потреби у
-# test-only seam чи змінах Persistence-коду (перевірено окремим прототипом:
-# Move-Item -Force дійсно кидає "Cannot create a file when that file already
-# exists" на такому handle).
+# test-only seam чи змінах Persistence-коду.
 $configuratorAtomicReplaceRoot = Join-Path ([IO.Path]::GetTempPath()) `
     ("BRAVO_CONFIGURATOR_ATOMICREPLACE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($configuratorAtomicReplaceRoot)
@@ -699,6 +697,119 @@ try {
          "Reasons=$($persistApplyAtomicReplaceFailure.Reasons -join '; ')")
 } finally {
     Remove-Item -LiteralPath $configuratorAtomicReplaceRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Тимчасовий файл тримає інша програма (антивірус, резервне копіювання):
+# запис не вдається, але BRAVO.local.config мусить лишитися на місці з тим
+# самим вмістом. Файл займається з підміненого читання стану безпосередньо
+# перед заміною — там, де це стається насправді. Дочірня область: змінні блоку
+# не витрачають спільний $MaximumVariableCount (#163).
+& {
+    $caseRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_CONFIGURATOR_REPLACE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $catalog = $configuratorSchemaCatalog
+    $newCase = {
+        param([string]$Name, [bool]$WithFile)
+        $directory = Join-Path $caseRoot $Name
+        [void][IO.Directory]::CreateDirectory($directory)
+        $path = Join-Path $directory 'BRAVO.local.config'
+        if ($WithFile) { [IO.File]::WriteAllText($path, (ConvertTo-BRAVOConfiguratorLocalConfigText -MergedOverrides @{ 'consoleSettings.ConsoleLevel' = 'ERROR' }), $utf8) }
+        $baseline = Get-BRAVOConfiguratorProductionOverrideState -RuntimeRoot $configuratorFixtureRuntimeRoot -ProductionConfigDirectory $directory
+        $model = Get-BRAVOConfiguratorModel -SchemaCatalog $catalog -DefaultConfig $configuratorDefaultConfig -LocalOverrides $baseline.Overrides
+        [pscustomobject]@{ Directory = $directory; Path = $path; Apply = @{
+                RuntimeRoot = $configuratorFixtureRuntimeRoot; ProductionConfigDirectory = $directory; SchemaCatalog = $catalog; ProductionBaseline = $baseline
+                Model = Set-BRAVOConfiguratorOverride -Model $model -Path 'consoleSettings.ConsoleLevel' -Value 'WARNING' } }
+    }
+    $leftovers = { param($Case) @(Get-ChildItem -LiteralPath $Case.Directory -Filter 'BRAVO.local.config.tmp-*') }
+    try {
+        $locked = & $newCase 'temp-locked' $true
+        $lockedBefore = [IO.File]::ReadAllText($locked.Path)
+        $hold = @{ Streams = @() }
+        & $configuratorPersistenceModule {
+            param($Hold)
+            $script:SelfTestReplaceHold = $Hold
+            $script:SelfTestReplaceOriginal = ${function:Get-BRAVOConfiguratorProductionOverrideState}
+            ${function:script:Get-BRAVOConfiguratorProductionOverrideState} = {
+                param([string]$RuntimeRoot, [string]$ProductionConfigDirectory)
+                foreach ($file in @([IO.Directory]::GetFiles($ProductionConfigDirectory, 'BRAVO.local.config.tmp-*'))) {
+                    $script:SelfTestReplaceHold.Streams += [IO.File]::Open($file, 'Open', 'Read', 'Read')
+                }
+                & $script:SelfTestReplaceOriginal -RuntimeRoot $RuntimeRoot -ProductionConfigDirectory $ProductionConfigDirectory
+            }
+        } $hold
+        try {
+            $lockedArguments = $locked.Apply
+            $lockedResult = & $configuratorPersistenceModule { param($Arguments) Invoke-BRAVOConfiguratorApply @Arguments } $lockedArguments
+        } finally {
+            foreach ($stream in $hold.Streams) { $stream.Dispose() }
+            & $configuratorPersistenceModule {
+                ${function:script:Get-BRAVOConfiguratorProductionOverrideState} = $script:SelfTestReplaceOriginal
+                Remove-Variable -Name SelfTestReplaceHold, SelfTestReplaceOriginal -Scope Script
+            }
+        }
+        $lockedText = [string]($lockedResult.Reasons -join ' ')
+        Test-BRAVOCondition (
+            @($hold.Streams).Count -eq 1 -and -not $lockedResult.Applied -and $lockedResult.Stage -eq 'AtomicReplace' -and
+            [IO.File]::Exists($locked.Path) -and [IO.File]::ReadAllText($locked.Path) -ceq $lockedBefore -and
+            $lockedText -match 'НЕ змінено' -and $lockedText -match 'Лишився тимчасовий файл'
+        ) `
+            'Configurator Persistence: тимчасовий файл зайнятий іншою програмою -> BRAVO.local.config лишається на місці без змін' `
+            "Утримань=$(@($hold.Streams).Count) Stage=$($lockedResult.Stage) Файл є=$([IO.File]::Exists($locked.Path)) Reasons=$lockedText"
+
+        # Успішна заміна: новий вміст, права файлу (без успадкування) збережено.
+        $kept = & $newCase 'acl' $true
+        $keptAcl = [IO.File]::GetAccessControl($kept.Path)
+        $keptAcl.SetAccessRuleProtection($true, $false)
+        $keptAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')))
+        [IO.File]::SetAccessControl($kept.Path, $keptAcl)
+        $keptSddl = [IO.File]::GetAccessControl($kept.Path).GetSecurityDescriptorSddlForm('Access')
+        $keptArguments = $kept.Apply
+        $keptResult = Invoke-BRAVOConfiguratorApply @keptArguments
+        $keptAfter = [IO.File]::GetAccessControl($kept.Path).GetSecurityDescriptorSddlForm('Access')
+        Test-BRAVOCondition (
+            $keptResult.Applied -and $keptAfter -ceq $keptSddl -and [IO.File]::ReadAllText($kept.Path) -match "'WARNING'" -and
+            [IO.File]::ReadAllText($keptResult.BackupPath) -match "'ERROR'" -and @(& $leftovers $kept).Count -eq 0
+        ) `
+            'Configurator Persistence: після запису права файлу ті самі, вміст новий, стара версія в .bak, зайвих файлів немає' `
+            "Applied=$($keptResult.Applied) Reasons=$($keptResult.Reasons -join ' ') До=$keptSddl Після=$keptAfter Зайві=$(@(& $leftovers $kept).Count)"
+
+        $first = & $newCase 'first' $false
+        $firstArguments = $first.Apply
+        $firstResult = Invoke-BRAVOConfiguratorApply @firstArguments
+        Test-BRAVOCondition (
+            $firstResult.Applied -and $null -eq $firstResult.BackupPath -and [IO.File]::ReadAllText($first.Path) -match "'WARNING'" -and
+            @([IO.Directory]::GetFiles($first.Directory)).Count -eq 1
+        ) `
+            'Configurator Persistence: перший запис створює файл, коли його ще не було' `
+            "Applied=$($firstResult.Applied) Reasons=$($firstResult.Reasons -join ' ')"
+
+        # Помилки ReplaceFile 1176/1177: цільового файлу вже немає. Повідомлення
+        # мусить відповідати тому, що насправді лежить на диску.
+        $stateFailures = @(foreach ($stateCase in @(
+                    @{ Name = 'intact'; Files = @{ T = 'old' }; After = 'old'; Text = 'НЕ змінено' }
+                    @{ Name = 'from-replace-backup'; Files = @{ O = 'old'; B = 'old' }; After = 'old'; Text = 'повернуто з .*\.old' }
+                    @{ Name = 'from-bak'; Files = @{ B = 'old' }; After = 'old'; Text = 'повернуто з .*\.bak' }
+                    @{ Name = 'lost'; Files = @{}; After = $null; Text = 'КРИТИЧНО.*ВІДСУТНІЙ' }
+                    @{ Name = 'foreign'; Files = @{ T = 'other'; B = 'old' }; After = 'other'; Text = 'УВАГА: вміст' }
+                    @{ Name = 'first-none'; Files = @{}; First = $true; After = $null; Text = 'Файл не створено' }
+                    @{ Name = 'first-foreign'; Files = @{ T = 'other' }; First = $true; After = 'other'; Text = 'з''явився паралельно' })) {
+                $stateDirectory = Join-Path $caseRoot $stateCase.Name
+                [void][IO.Directory]::CreateDirectory($stateDirectory)
+                $statePaths = @{ T = "$stateDirectory\c"; O = "$stateDirectory\c.old"; B = "$stateDirectory\c.bak" }
+                foreach ($key in $stateCase.Files.Keys) { [IO.File]::WriteAllText($statePaths[$key], $stateCase.Files[$key], $utf8) }
+                [IO.File]::WriteAllText("$stateDirectory\expected", 'old', $utf8)
+                $stateArguments = @{ Path = $statePaths.T; BackupPath = $statePaths.B; ReplaceBackupPath = $statePaths.O; ExpectedSha256 = (Get-FileHash -LiteralPath "$stateDirectory\expected" -Algorithm SHA256).Hash }
+                if ($stateCase.ContainsKey('First')) { $stateArguments.ExpectedSha256 = $null }
+                $stateText = & $configuratorPersistenceModule { param($Arguments) Resolve-BRAVOConfiguratorFailedReplace @Arguments } $stateArguments
+                $stateAfter = if ([IO.File]::Exists($statePaths.T)) { [IO.File]::ReadAllText($statePaths.T) } else { $null }
+                if ($stateText -notmatch $stateCase.Text -or $stateAfter -cne $stateCase.After) { "$($stateCase.Name): '$stateAfter' / $stateText" }
+            })
+        Test-BRAVOCondition ($stateFailures.Count -eq 0) `
+            'Configurator Persistence: після невдалої заміни зниклий файл повертається, чужий не чіпається, а повідомлення відповідає стану диска' `
+            ($stateFailures -join ' | ')
+    } finally {
+        Remove-Item -LiteralPath $caseRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ===== P2-A.2: PostApplyVerification forced-mismatch (§Stage='PostApplyVerification') =====
