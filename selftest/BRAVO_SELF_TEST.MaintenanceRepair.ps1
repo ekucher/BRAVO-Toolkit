@@ -396,7 +396,7 @@ function Format-BRAVONotificationListSummary { BRAVO.Notifications\Format-BRAVON
     $mdSizeRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_MDSIZE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
     try {
         $mdSizeScenario = {
-            param([int64]$SizeBeforeRepair, [int64]$SizeAfterRepair, [string[]]$ExcludePatterns)
+            param([int64]$SizeBeforeRepair, [int64]$SizeAfterRepair, [string[]]$ExcludePatterns, [int]$ExtraLargeFiles = 0)
             if (Test-Path -LiteralPath $mdSizeRoot) { Remove-Item -LiteralPath $mdSizeRoot -Recurse -Force }
             [void][IO.Directory]::CreateDirectory((Join-Path $mdSizeRoot 'TestProject'))
             $mdSizeFile = Join-Path $mdSizeRoot 'TestProject\TestProject.md'
@@ -404,13 +404,17 @@ function Format-BRAVONotificationListSummary { BRAVO.Notifications\Format-BRAVON
             [IO.File]::WriteAllBytes($mdSizeFile, (New-Object byte[] $SizeBeforeRepair))
             [IO.File]::WriteAllBytes($mdSizeFile, (New-Object byte[] $SizeAfterRepair))
             [IO.File]::WriteAllBytes((Join-Path $mdSizeRoot 'TestProject\Small.md'), (New-Object byte[] 512))
+            for ($extra = 1; $extra -le $ExtraLargeFiles; $extra++) {
+                [IO.File]::WriteAllBytes((Join-Path $mdSizeRoot "Large$extra.md"), (New-Object byte[] (8192 + 1024 * $extra)))
+            }
             return (& $mdSizeModule {
                 param($ModelPath, $Excludes)
                 Set-StrictMode -Version Latest
                 $script:BRAVOCapturedAlerts = New-Object System.Collections.ArrayList
                 $script:BRAVOCapturedLogMessages = New-Object System.Collections.ArrayList
-                Check-MdFileSizes -MODEL_PATH $ModelPath -MAX_MD_FILE_SIZE 4096 -ExcludePatterns $Excludes
+                $stepDetails = @(Check-MdFileSizes -MODEL_PATH $ModelPath -MAX_MD_FILE_SIZE 4096 -ExcludePatterns $Excludes)
                 [pscustomobject]@{
+                    Details = $stepDetails
                     Alerts = @($script:BRAVOCapturedAlerts)
                     Warnings = @($script:BRAVOCapturedLogMessages | Where-Object { ([string]$_).StartsWith('WARNING|') })
                 }
@@ -436,9 +440,23 @@ function Format-BRAVONotificationListSummary { BRAVO.Notifications\Format-BRAVON
             -Name "Maintenance/MdSizeCheckAlertsWhenFileStaysOversizedAfterRepair" `
             -Failure "файл .md, що лишився понад ліміт після repair, має дати рівно один WARNING і одне critical-сповіщення з його назвою; alerts=$($mdStillLarge.Alerts -join ' // '); warnings=$($mdStillLarge.Warnings -join ' // ')"
 
+        # Пояснення кроку називає файл, розмір і межу: його бачать у
+        # підсумку, месенджері й Operations. Числа — у форматі мови системи.
+        $mdExpectedOne = 'TestProject\TestProject.md: {0:N2} КБ; межа: {1:N2} КБ' -f 6, 4
+        $mdMany = & $mdSizeScenario 8192 6144 @() 4
+        $mdExpectedMany = 'Large4.md: {0:N2} КБ; Large3.md: {1:N2} КБ; Large2.md: {2:N2} КБ; ще файлів: 2; межа: {3:N2} КБ' -f 12, 11, 10, 4
+        Test-BRAVOCondition `
+            -Condition (
+                @($mdShrunk.Details).Count -eq 0 -and
+                (@($mdStillLarge.Details) -join '|') -ceq $mdExpectedOne -and
+                (@($mdMany.Details) -join '|') -ceq $mdExpectedMany
+            ) `
+            -Name "Maintenance/MdSizeCheckNamesOversizedFiles" `
+            -Failure "пояснення кроку має назвати завеликі файли, їхній розмір і межу; один: $($mdStillLarge.Details -join '|'); кілька: $($mdMany.Details -join '|')"
+
         $mdExcluded = & $mdSizeScenario 8192 6144 @('TestProject.md')
         Test-BRAVOCondition `
-            -Condition ($mdExcluded.Alerts.Count -eq 0 -and $mdExcluded.Warnings.Count -eq 0) `
+            -Condition ($mdExcluded.Alerts.Count -eq 0 -and $mdExcluded.Warnings.Count -eq 0 -and @($mdExcluded.Details).Count -eq 0) `
             -Name "Maintenance/MdSizeCheckHonoursExclusionsAfterRepair" `
             -Failure "файл .md із виключень конфігурації не повинен давати WARNING чи сповіщення навіть понад ліміт; alerts=$($mdExcluded.Alerts.Count), warnings=$($mdExcluded.Warnings.Count)"
     } finally {

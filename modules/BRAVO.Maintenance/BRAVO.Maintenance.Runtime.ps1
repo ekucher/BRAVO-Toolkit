@@ -8843,7 +8843,8 @@ function Verify-Backup {
     return $valid
 }
 
-# Функція перевірки розмірів .md файлів
+# Функція перевірки розмірів .md файлів. Повертає пояснення для кроку: які
+# саме файли завеликі (до трьох найбільших) і яка межа; без таких — нічого.
 function Check-MdFileSizes {
     param(
         $MODEL_PATH,
@@ -8924,7 +8925,13 @@ function Check-MdFileSizes {
             'Повний перелік — у журналі BRAVO_MAINTENANCE.'
         )
         Write-Log $message -Level "WARNING"
-        Send-SlackAlert -Message ($largeMdAlertLines -join "`n") -IsCritical
+        $null = Send-SlackAlert -Message ($largeMdAlertLines -join "`n") -IsCritical
+
+        $detailParts = @($largeFiles | Sort-Object -Property Length -Descending | Select-Object -First 3 | ForEach-Object {
+                "$(Get-BRAVOModelRelativePath -FullName $_.FullName -RootPath $MODEL_PATH): $(Format-FileSize $_.Length)"
+            })
+        if ($largeFiles.Count -gt 3) { $detailParts += "ще файлів: $($largeFiles.Count - 3)" }
+        return (($detailParts + "межа: $(Format-FileSize $MAX_MD_FILE_SIZE)") -join '; ')
     } elseif ($oversizedFiles.Count -gt 0) {
         Write-Log "Усі великі файли .md виключені з контролю розміру налаштуваннями конфігурації." -Level "DEBUG"
     } else {
@@ -11811,12 +11818,14 @@ $checkSizeErrorsBefore = $script:BRAVOErrorLogCount
 # dev.15: крок завжди рендериться (стабільна нумерація [N/8]) — SKIPPED
 # 'вимкнено', коли перевірку розмірів вимкнено, а не пропуск номера кроку.
 if ($script:BRAVOMaintenanceCheckSizeStepEnabled) {
-    Check-MdFileSizes -MODEL_PATH $MODEL_PATH -MAX_MD_FILE_SIZE $MAX_MD_FILE_SIZE -ExcludePatterns $MD_FILE_SIZE_EXCLUSIONS
+    $checkSizeDetails = [string](Check-MdFileSizes -MODEL_PATH $MODEL_PATH -MAX_MD_FILE_SIZE $MAX_MD_FILE_SIZE -ExcludePatterns $MD_FILE_SIZE_EXCLUSIONS |
+            Select-Object -Last 1)
     Write-BRAVOMaintenanceStep `
         -Name 'Перевірка розмірів .md' `
         -Status (Get-BRAVOMaintenanceStepStatus `
             -CriticalBefore $checkSizeCriticalBefore `
-            -WarningsBefore $checkSizeWarningsBefore -ErrorsBefore $checkSizeErrorsBefore)
+            -WarningsBefore $checkSizeWarningsBefore -ErrorsBefore $checkSizeErrorsBefore) `
+        -Details $checkSizeDetails
 } else {
     Write-BRAVOMaintenanceStep `
         -Name 'Перевірка розмірів .md' `
