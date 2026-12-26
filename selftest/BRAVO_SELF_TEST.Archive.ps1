@@ -696,23 +696,27 @@ Test-BRAVOCondition -Condition (
     -Failure "ранній return Main (код 20) мусить давати РІВНО одну подію з severity WARNING, exitCode/exitCodeName і маркером earlyTermination; отримано $($archiveFinalOpsEarly | ConvertTo-Json -Compress -Depth 5)"
 
 # Збійний етап раннього виходу (диск, місця бракує) потрапляє в подію; без
-# збійного етапу подія лишається мінімальною.
-$archiveFinalOpsStagesActual = foreach ($archiveFinalOpsStepStatus in @('ERROR', 'OK')) {
-    $global:BRAVOArchiveSelfTestFinalOpsStepStatus = $archiveFinalOpsStepStatus
+# збійного етапу, після нього й після краху (код 90) вона мінімальна.
+$archiveFinalOpsStagesActual = foreach ($archiveFinalOpsStepCase in @(
+        @{ Statuses = @('OK', 'ERROR'); ExitCode = 40 }, @{ Statuses = @('OK'); ExitCode = 40 },
+        @{ Statuses = @('ERROR', 'OK'); ExitCode = 40 }, @{ Statuses = @('ERROR'); ExitCode = 90 })) {
+    $global:BRAVOArchiveSelfTestFinalOpsStepStatus = @($archiveFinalOpsStepCase.Statuses)
     & $archiveFinalOpsModule {
         $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
-        $script:BRAVOArchiveStepHistory.Add([ordered]@{ name = 'Перевірка вільного місця'; status = $global:BRAVOArchiveSelfTestFinalOpsStepStatus; details = 'недостатньо місця: D:'; durationMs = 1 })
+        foreach ($stepStatus in $global:BRAVOArchiveSelfTestFinalOpsStepStatus) {
+            $script:BRAVOArchiveStepHistory.Add([ordered]@{ name = 'Перевірка вільного місця'; status = $stepStatus; details = 'недостатньо місця: D:'; durationMs = 1 })
+        }
     }
-    $archiveFinalOpsStagesEvent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode 40
+    $archiveFinalOpsStagesEvent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode $archiveFinalOpsStepCase.ExitCode
     if ($archiveFinalOpsStagesEvent[0].Details.ContainsKey('stages')) {
-        '{0}:{1}' -f @($archiveFinalOpsStagesEvent[0].Details['stages']).Count, $archiveFinalOpsStagesEvent[0].Details['stages'][0].details
+        '{0}:{1}' -f @($archiveFinalOpsStagesEvent[0].Details['stages']).Count, $archiveFinalOpsStagesEvent[0].Details['stages'][-1].details
     } else { 'без етапів' }
 }
 & $archiveFinalOpsModule { Remove-Variable -Name BRAVOArchiveStepHistory -Scope Script }
 Remove-Variable -Name BRAVOArchiveSelfTestFinalOpsStepStatus -Scope Global -ErrorAction SilentlyContinue
-Test-BRAVOCondition -Condition (($archiveFinalOpsStagesActual -join '|') -ceq '1:недостатньо місця: D:|без етапів') `
+Test-BRAVOCondition -Condition (($archiveFinalOpsStagesActual -join '|') -ceq '2:недостатньо місця: D:|без етапів|без етапів|без етапів') `
     -Name 'Archive/FinalOperationsEventNamesFailedEarlyStep' `
-    -Failure "мінімальна подія раннього виходу має нести етапи лише за збійного етапу; отримано: $($archiveFinalOpsStagesActual -join '|')"
+    -Failure "мінімальна подія раннього виходу має нести етапи, лише коли прогін зупинився на збійному етапі; отримано: $($archiveFinalOpsStagesActual -join '|')"
 
 # Ідемпотентність: Main і finally викликають функцію обидва.
 $archiveFinalOpsIdempotent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode 40

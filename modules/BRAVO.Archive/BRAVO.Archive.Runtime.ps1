@@ -12160,11 +12160,12 @@ function Send-BRAVOArchiveFinalOperationsEvent {
             $finalMessage = "Прогін BRAVO_ARCHIV завершився без зведення generation (код завершення $finalExitCode / $finalExitCodeName) — зупинка сталася до фінального етапу"
             $finalDetails = @{ earlyTermination = $true }
             # Етапи називають причину зупинки (наприклад, який диск заповнено).
-            # Лише за збійного етапу: решта ранніх виходів збоєм не є.
+            # Лише коли прогін зупинився саме на збійному етапі. Після краху
+            # (код 90) попередній збій етапу причиною зупинки не є.
             $finalStepHistory = Get-Variable -Name BRAVOArchiveStepHistory -Scope Script -ValueOnly -ErrorAction SilentlyContinue
             if ($null -ne $finalStepHistory) {
                 $finalStages = $finalStepHistory.ToArray()
-                if (@($finalStages | Where-Object { [string]$_.status -eq 'ERROR' }).Count -gt 0) {
+                if ($finalExitCode -ne 90 -and $finalStages.Count -gt 0 -and [string]$finalStages[-1].status -eq 'ERROR') {
                     $finalDetails['stages'] = $finalStages
                 }
             }
