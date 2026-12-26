@@ -8760,6 +8760,7 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
         return $true
     }
     catch {
+        $script:BRAVOMaintenanceDiskSpaceDetails = 'місце не перевірено'
         $errorMsg = "Помилка перевірки місця: $($_.Exception.Message)"
         Write-Log "ПОМИЛКА: $errorMsg" -Level "ERROR"
         # В режимі "none" не відправляємо повідомлення

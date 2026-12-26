@@ -695,6 +695,25 @@ Test-BRAVOCondition -Condition (
 ) -Name 'Archive/FinalOperationsEventCoversControlledEarlyReturn' `
     -Failure "ранній return Main (код 20) мусить давати РІВНО одну подію з severity WARNING, exitCode/exitCodeName і маркером earlyTermination; отримано $($archiveFinalOpsEarly | ConvertTo-Json -Compress -Depth 5)"
 
+# Збійний етап раннього виходу (диск, місця бракує) потрапляє в подію; без
+# збійного етапу подія лишається мінімальною.
+$archiveFinalOpsStagesActual = foreach ($archiveFinalOpsStepStatus in @('ERROR', 'OK')) {
+    $global:BRAVOArchiveSelfTestFinalOpsStepStatus = $archiveFinalOpsStepStatus
+    & $archiveFinalOpsModule {
+        $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
+        $script:BRAVOArchiveStepHistory.Add([ordered]@{ name = 'Перевірка вільного місця'; status = $global:BRAVOArchiveSelfTestFinalOpsStepStatus; details = 'недостатньо місця: D:'; durationMs = 1 })
+    }
+    $archiveFinalOpsStagesEvent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode 40
+    if ($archiveFinalOpsStagesEvent[0].Details.ContainsKey('stages')) {
+        '{0}:{1}' -f @($archiveFinalOpsStagesEvent[0].Details['stages']).Count, $archiveFinalOpsStagesEvent[0].Details['stages'][0].details
+    } else { 'без етапів' }
+}
+& $archiveFinalOpsModule { Remove-Variable -Name BRAVOArchiveStepHistory -Scope Script }
+Remove-Variable -Name BRAVOArchiveSelfTestFinalOpsStepStatus -Scope Global -ErrorAction SilentlyContinue
+Test-BRAVOCondition -Condition (($archiveFinalOpsStagesActual -join '|') -ceq '1:недостатньо місця: D:|без етапів') `
+    -Name 'Archive/FinalOperationsEventNamesFailedEarlyStep' `
+    -Failure "мінімальна подія раннього виходу має нести етапи лише за збійного етапу; отримано: $($archiveFinalOpsStagesActual -join '|')"
+
 # Ідемпотентність: Main і finally викликають функцію обидва.
 $archiveFinalOpsIdempotent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode 40
 & $archiveFinalOpsModule { Send-BRAVOArchiveFinalOperationsEvent }

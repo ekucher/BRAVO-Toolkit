@@ -1019,8 +1019,20 @@ function Group-BRAVODiskSpaceMessagesByCapacityKey {
 function Get-BRAVODiskSpaceStepDetails {
     # «недостатньо місця: D: вільно 5,00 ГБ із 200,00 ГБ, потрібно 20,00 ГБ».
     # Лише диск, без шляхів. За відсутності блокувань описує попередження
-    # («мало місця: …»); без зауважень — порожній рядок. Рішення не змінює.
+    # («мало місця: …»); без зауважень — порожній рядок. Рішення не змінює, і
+    # власний збій лише лишає крок без пояснення.
     [CmdletBinding()]
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results)
+
+    try {
+        return (Format-BRAVODiskSpaceStepDetails -Results $Results)
+    } catch {
+        Write-Verbose "Пояснення кроку не складено: $($_.Exception.Message)"
+        return ''
+    }
+}
+
+function Format-BRAVODiskSpaceStepDetails {
     param([AllowNull()][AllowEmptyCollection()][object[]]$Results)
 
     $all = @($Results | Where-Object { $null -ne $_ })
@@ -1036,7 +1048,7 @@ function Get-BRAVODiskSpaceStepDetails {
     $unchecked = [ordered]@{}
     foreach ($entry in $selected) {
         $drive = [string]$entry.Drive
-        if ([string]::IsNullOrWhiteSpace($drive)) { $drive = 'мережева папка' }
+        if ([string]::IsNullOrWhiteSpace($drive)) { $drive = if ([string]$entry.StorageKind -eq 'UNC') { 'мережева папка' } else { 'том' } }
         $reason = [string]$entry.Reason
         $needGB = $null
         if ([string]$entry.CapacityState -eq 'Known' -and $null -ne $entry.AvailableGB -and $null -ne $entry.TotalGB) {
