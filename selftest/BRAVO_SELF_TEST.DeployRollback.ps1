@@ -53,7 +53,11 @@
     $drInherit = 'ContainerInherit, ObjectInherit'
     $drLeftovers = New-Object 'System.Collections.Generic.List[string]'
     # Не %TEMP%: права профілю на різних машинах різні, а тут батьківські каталоги захищені.
-    $drBox = Join-Path (Get-BRAVODeployPrivateDirectoryBase) ('bravo_dr_' + [guid]::NewGuid().ToString('N'))
+    # На деяких машинах (образи CI) і %SystemRoot%\Temp може замінити будь-який користувач.
+    $drBase = @((Get-BRAVODeployPrivateDirectoryBase), $env:ProgramFiles) |
+        Where-Object { -not (Get-BRAVODeployDirectoryProblem -Path (Join-Path $_ 'bravo_dr') -ParentOnly) } | Select-Object -First 1
+    if (-not $drBase) { throw 'немає каталогу, який може замінити лише адміністратор: сценарії відкату не виконувались' }
+    $drBox = Join-Path $drBase ('bravo_dr_' + [guid]::NewGuid().ToString('N'))
     New-BRAVODeployPrivateDirectory -Path $drBox
 
     function Write-DrFile { param([string]$Path, [string]$Text)
