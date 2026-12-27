@@ -642,11 +642,16 @@ function Set-BRAVOServiceQuiescenceRestartSuppressed {
     $services = @($state.services | ForEach-Object {
         @{ Name = [string]$_.Name; RestartIntent = [bool]$_.RestartIntent }
     })
+    # Набір компонентів обірваного прогону: без нього наступне відновлення лише
+    # частини зняло б маркер, поки решта ще пошкоджена. Старий маркер набору не має.
+    $recordedComponents = $state.PSObject.Properties['components']
+    $components = @(if ($null -ne $recordedComponents) { @($recordedComponents.Value) | ForEach-Object { [string]$_ } })
     return Write-BRAVOServiceQuiescenceState `
         -Owner ([string]$state.owner) `
         -Services $services `
         -LogFile ([string]$state.logFile) `
         -RestartSuppressed `
+        -Components $components `
         -StartTypeSnapshot @($state.startTypeSnapshot)
 }
 

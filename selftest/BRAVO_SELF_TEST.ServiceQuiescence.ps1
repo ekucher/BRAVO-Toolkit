@@ -144,6 +144,29 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             -Name "ServiceQuiescence/SuppressKeepsOwnershipAndServices" `
             -Failure "Set-...RestartSuppressed має виставляти restartSuppressed=true, зберігаючи owner і services"
 
+        # Невдалий rollback DataRestore переписує маркер цією функцією: набір
+        # компонентів має лишитися, інакше відновлення лише MODEL зняло б захист,
+        # поки BLOG пошкоджений. 0, 1 і 2 компоненти; старий маркер - без поля.
+        $componentsAfterSuppress = & $quiescenceStateModule {
+            $path = Get-BRAVOServiceQuiescenceStatePath
+            $previous = [IO.File]::ReadAllText($path)
+            try {
+                @(foreach ($set in @(@{ Names = @() }, @{ Names = @('MODEL') }, @{ Names = @('MODEL', 'BLOG') })) {
+                    [void](Clear-BRAVOServiceQuiescenceState)
+                    [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_DATA_RESTORE' -Components $set.Names `
+                        -Services @(@{ Name = 'BRAVO'; RestartIntent = $true }) -LogFile 'C:\LOGS\restore.log')
+                    [void](Set-BRAVOServiceQuiescenceRestartSuppressed)
+                    $state = Read-BRAVOServiceQuiescenceState
+                    $field = $state.PSObject.Properties['components']
+                    [string]$state.restartSuppressed + ':' + $(if ($null -eq $field) { 'немає' } else { @($field.Value) -join '+' })
+                }) -join ' / '
+            } finally { [IO.File]::WriteAllText($path, $previous) }
+        }
+        Test-BRAVOCondition `
+            -Condition ($componentsAfterSuppress -ceq 'True:немає / True:MODEL / True:MODEL+BLOG') `
+            -Name "ServiceQuiescence/SuppressKeepsInterruptedComponents" `
+            -Failure "Set-...RestartSuppressed має зберігати components маркера: $componentsAfterSuppress"
+
         # Знеструмлення одразу після позначки: маркер має бути на диску ДО того,
         # як викликач почне змінювати модель, а незаписаний — зупинити його.
         $syncProbeFile = Join-Path $quiescenceTestRoot 'sync-probe.txt'
