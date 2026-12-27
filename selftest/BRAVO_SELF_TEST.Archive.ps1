@@ -960,6 +960,10 @@ function Resolve-BRAVOArchiveSpaceDecision {
     }
     return [pscustomobject]@{ Success = $true; Results = @(); Warnings = @(); Problems = @() }
 }
+function Get-BRAVODiskSpaceStepDetails {
+    param($Results)
+    return 'self-test: деталі місця на диску'
+}
 function Send-BRAVOArchiveFreeSpaceAlert {
     param($Result, $MinimumFreeSpaceGB)
     Add-ProbeEvent 'FREE-SPACE-ALERT'
