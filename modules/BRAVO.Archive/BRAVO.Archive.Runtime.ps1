@@ -284,6 +284,27 @@ try {
     Exit 30
 }
 
+# Scriptblock, а не функція: проба оркестрації self-test бере текст від
+# першої функції цього файлу.
+$newArchiveElevationArgument = {
+    # AUTO -> без -ConfigPath: elevated-процес сам повторить те саме рішення.
+    # Інакше типовий шлях став би «явним»: без BRAVO.config запуск завершився б
+    # кодом 30, а залишений від 5.2 файл виконався б без наміру оператора.
+    # EXPLICIT -> точний шлях оператора зберігається.
+    param(
+        [Parameter(Mandatory = $true)][string]$ArgumentsTemplate,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [string]$ConfigPath,
+        [bool]$ConfigPathWasExplicit
+    )
+
+    $template = $ArgumentsTemplate
+    if (-not $ConfigPathWasExplicit) {
+        $template = $template.Replace(' -ConfigPath "{1}"', '')
+    }
+    return ($template -f $ScriptPath, $ConfigPath)
+}
+
 # Запит на підвищення дозволу виконання скрипта
 if ($requireAdministrator) {
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -297,7 +318,11 @@ if ($requireAdministrator) {
 
         $processInfo = New-Object System.Diagnostics.ProcessStartInfo
         $processInfo.FileName = $elevationSettings.PowerShellExecutable
-        $processInfo.Arguments = $elevationSettings.ArgumentsTemplate -f $EntryScriptPath, $configPath
+        $processInfo.Arguments = & $newArchiveElevationArgument `
+            -ArgumentsTemplate $elevationSettings.ArgumentsTemplate `
+            -ScriptPath $EntryScriptPath `
+            -ConfigPath $configPath `
+            -ConfigPathWasExplicit $configPathWasExplicit
         if ($NoPause) {
             $processInfo.Arguments += " -NoPause"
         }

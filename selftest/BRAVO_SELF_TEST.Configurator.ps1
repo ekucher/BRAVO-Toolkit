@@ -998,6 +998,29 @@ Test-BRAVOCondition ($configuratorCredentialCheckResult.Status -in @('Found', 'M
     'Configurator Credentials: Invoke-BRAVOConfiguratorCredentialCheck повертає валідний статус без винятку (CI-гермет, не прив''язано до Found/Missing)' `
     "Status=$($configuratorCredentialCheckResult.Status) ExitCode=$($configuratorCredentialCheckResult.ExitCode) Reason=$($configuratorCredentialCheckResult.Reason)"
 
+# Комплект стоїть у C:\Program Files\BRAVO-Toolkit: шлях із пробілом мусить
+# дійти до powershell.exe одним аргументом. Заглушка замість реального
+# BRAVO_CREDENTIALS_SETUP.ps1 — Credential Manager не зачіпається.
+$configuratorSpacedRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO kit ' + [Guid]::NewGuid().ToString('N'))
+try {
+    [void][IO.Directory]::CreateDirectory($configuratorSpacedRoot)
+    [IO.File]::WriteAllText(
+        (Join-Path $configuratorSpacedRoot 'BRAVO_CREDENTIALS_SETUP.ps1'),
+        "param([string]`$Action, [string]`$Component)`r`nif (`$Component -cne 'SMB') { exit 9 }`r`nif (`$Action -ceq 'Test') { exit 0 }`r`nif (`$Action -ceq 'Ensure') { exit 5 }`r`nexit 9`r`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    $configuratorSpacedCheck = Invoke-BRAVOConfiguratorCredentialCheck -RuntimeRoot $configuratorSpacedRoot -Component 'SMB' -TimeoutSeconds 60
+    $configuratorSpacedSetup = Invoke-BRAVOConfiguratorCredentialSetup -RuntimeRoot $configuratorSpacedRoot -Component 'SMB'
+    Test-BRAVOCondition ($configuratorSpacedCheck.Status -ceq 'Found' -and $configuratorSpacedCheck.ExitCode -eq 0) `
+        'Configurator Credentials: перевірка креденшелів працює, коли шлях комплекту містить пробіл' `
+        "Status=$($configuratorSpacedCheck.Status) ExitCode=$($configuratorSpacedCheck.ExitCode) Reason=$($configuratorSpacedCheck.Reason)"
+    Test-BRAVOCondition ($configuratorSpacedSetup.ExitCode -eq 5) `
+        'Configurator Credentials: введення креденшелів запускається, коли шлях комплекту містить пробіл' `
+        "ExitCode=$($configuratorSpacedSetup.ExitCode)"
+} finally {
+    Remove-Item -LiteralPath $configuratorSpacedRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ===== P1.6 Presets: чисті model-трансформації (не пишуть файл) =====
 
 $configuratorPresetBaseModel = Get-BRAVOConfiguratorModel -SchemaCatalog $configuratorSchemaCatalog -DefaultConfig $configuratorDefaultConfig -LocalOverrides @{}

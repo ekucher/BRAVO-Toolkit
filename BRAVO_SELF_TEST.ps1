@@ -9706,6 +9706,60 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         -Name "Health/RelaunchQuotesPathsWithSpaces" `
         -Failure "-ConfigPath зі пробілами має передаватися одним argv у лапках, а не розпадатися на кілька елементів Start-Process -ArgumentList"
 
+    # UAC-перезапуск BRAVO_ARCHIV.ps1: AUTO-намір не стає явним -ConfigPath.
+    $archiveRuntimeTextForElevation = [IO.File]::ReadAllText(
+        (Join-Path $root 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1'),
+        [Text.Encoding]::UTF8
+    )
+    $archiveElevationBlock = @([Management.Automation.Language.Parser]::ParseInput($archiveRuntimeTextForElevation, [ref]$null, [ref]$null).FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$newArchiveElevationArgument'
+            }, $true))
+    $archiveElevationCode = if ($archiveElevationBlock.Count -eq 1) {
+        [scriptblock]::Create($archiveElevationBlock[0].Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}'))
+    } else { { 'блок $newArchiveElevationArgument не знайдено' } }
+    $archiveElevationTemplate = [regex]::Match(
+        [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.psm1'), [Text.Encoding]::UTF8),
+        "ArgumentsTemplate = '([^']+)'"
+    ).Groups[1].Value
+    $archiveElevationProbe = {
+        param($Template, $Explicit)
+        & $archiveElevationCode -ArgumentsTemplate $Template `
+            -ScriptPath 'C:\Program Files\BRAVO-Toolkit\BRAVO_ARCHIV.ps1' `
+            -ConfigPath 'C:\Program Files\BRAVO-Toolkit\BRAVO.config' -ConfigPathWasExplicit $Explicit
+    }
+    $archiveElevationAuto = & $archiveElevationProbe $archiveElevationTemplate $false
+    $archiveElevationExplicit = & $archiveElevationProbe $archiveElevationTemplate $true
+    $archiveElevationExpected = '-NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\BRAVO-Toolkit\BRAVO_ARCHIV.ps1"'
+    Test-BRAVOCondition `
+        -Condition ($archiveElevationAuto -ceq $archiveElevationExpected -and
+            $archiveRuntimeTextForElevation -match '-ConfigPathWasExplicit \$configPathWasExplicit\r?\n\s+if \(\$NoPause\)') `
+        -Name 'Archive/ElevationKeepsAutoConfigIntent' `
+        -Failure "UAC-перезапуск без -ConfigPath оператора не повинен його додавати: [$archiveElevationAuto]"
+    Test-BRAVOCondition `
+        -Condition ($archiveElevationExplicit -ceq ($archiveElevationExpected + ' -ConfigPath "C:\Program Files\BRAVO-Toolkit\BRAVO.config"')) `
+        -Name 'Archive/ElevationKeepsExplicitConfigPath' `
+        -Failure "явний -ConfigPath оператора має дійти до elevated-процесу: [$archiveElevationExplicit]"
+
+    # Кінцевий '\' у -RuntimeRoot інсталятора (Tab) не псує UAC і robocopy.
+    $installTextForTrailing = [IO.File]::ReadAllText((Join-Path $root 'deploy\Install-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
+    $installTrailingModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $installTextForTrailing `
+        -FunctionNames @('Remove-BRAVOInstallTrailingSeparator')
+    $installTrailingActual = @(& $installTrailingModule {
+        foreach ($path in @('C:\Program Files\BRAVO-Toolkit\', 'C:\Program Files\BRAVO-Toolkit', 'D:\', '')) {
+            '[' + (Remove-BRAVOInstallTrailingSeparator -Path $path) + ']'
+        }
+    }) -join ''
+    $installNormalizeIndex = $installTextForTrailing.IndexOf('$RuntimeRoot = Remove-BRAVOInstallTrailingSeparator')
+    Test-BRAVOCondition `
+        -Condition ($installTrailingActual -ceq '[C:\Program Files\BRAVO-Toolkit][C:\Program Files\BRAVO-Toolkit][D:\][]' -and
+            $installNormalizeIndex -gt 0 -and
+            $installNormalizeIndex -lt $installTextForTrailing.IndexOf('-Verb RunAs')) `
+        -Name 'Deploy/InstallTrimsTrailingSeparatorBeforeElevation' `
+        -Failure "Install-BRAVOServer.ps1 має прибрати кінцевий '\' до UAC: $installTrailingActual"
+
     # UAC Cancel: Win32Exception(1223) = ERROR_CANCELLED, інколи загорнутий.
     $uacCancelledDetected = & $healthElevationModule {
         try {

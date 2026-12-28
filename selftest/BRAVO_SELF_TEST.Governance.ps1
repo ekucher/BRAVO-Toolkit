@@ -2622,8 +2622,17 @@ if (Enter-BRAVOSelfTestSection -Name 'Governance/RequiredChecksListCoversCiWorkf
         @{ Kind = 'RuntimeGenerated'; Target = 'release-manifest.json' }
     )
     $docRefExisting = @($docRefMarkdownPath | Where-Object { $docLinkKnownPath -contains $_ })
+    # Без .git перелік шляхів — це файли на диску, і на встановленому сервері в
+    # ньому є BRAVO.local.config чи Tools\TOOLS_INTEGRITY.json. git ls-files їх
+    # не повертає; без виключення виняток вважався б застарілим на кожному
+    # робочому сервері.
+    $docRefKnownPath = $docLinkKnownPath
+    if ($null -eq $gitListing -or $gitListing.Count -eq 0) {
+        $docRefRuntimeGenerated = @($docRefException | Where-Object { $_.Kind -eq 'RuntimeGenerated' } | ForEach-Object { [string]$_.Target })
+        $docRefKnownPath = @($docLinkKnownPath | Where-Object { $docRefRuntimeGenerated -notcontains $_ })
+    }
     $docRefResult = Find-BRAVODocReferenceProblem -Root $root -MarkdownPath $docRefExisting `
-        -KnownPath $docLinkKnownPath -Exception $docRefException
+        -KnownPath $docRefKnownPath -Exception $docRefException
     Test-BRAVOCondition `
         -Condition ($docRefExisting.Count -eq $docRefMarkdownPath.Count -and @($docRefResult.Problems).Count -eq 0) `
         -Name "Documentation/InlineReferencesResolve" `
