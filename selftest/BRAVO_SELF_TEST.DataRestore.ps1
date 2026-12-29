@@ -300,6 +300,137 @@ function Stop-Process {
         -Name "DataRestore/OmittedComponentWarningIsInPlanLogSummaryAndNotification" `
         -Failure "попередження про увімкнені компоненти поза generation має бути в плані ДО підтвердження, у журналі (WARNING), підсумку і сповіщенні, і не збільшувати лічильник попереджень (код завершення не змінюється)"
 
+    # --- 2b. План InPlace: попередження ДО підтвердження ---
+    # Справжні функції runtime; Get-Process — заглушка дочірнього scope.
+    & {
+        $planWarningAst = (Get-BRAVOSelfTestParsedFile -Path (Join-Path $root 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1')).Ast
+        foreach ($planWarningFunction in @($planWarningAst.FindAll({ param($node)
+                        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                        $node.Name -in @('Get-BRAVODataRestoreOpenProcessWarnings', 'Get-BRAVODataRestorePartialSetWarning', 'Get-BRAVODataRestoreComponentSelection',
+                            'Get-BRAVODataRestoreUncoveredInterruptedComponents') }, $true))) {
+            . ([scriptblock]::Create($planWarningFunction.Extent.Text))
+        }
+        $planOpenProcesses = @()
+        function Get-Process {
+            [CmdletBinding()] param([string]$Name)
+            return @($planOpenProcesses | Where-Object { $_.Name -eq $Name })
+        }
+        $planEntry = { param([bool]$Managed) [pscustomobject]@{ Key = 'Bravo'; Name = 'BRAVO'; Managed = $Managed; KillProcesses = @('Bis') } }
+        $planOther = [pscustomobject]@{ Key = 'ExchangeApi'; Name = 'exchangAPI'; Managed = $true; KillProcesses = @() }
+        $planError = ''
+        $planNone = $planOne = $planMany = $planDisabled = @('')
+        try {
+            $planNone = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planOpenProcesses = @([pscustomobject]@{ Name = 'Bis'; SessionId = 1; UserName = 'KLINIKA\olena' })
+            $planOne = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planOpenProcesses = @(3, 1, 3 | ForEach-Object { [pscustomobject]@{ Name = 'Bis'; SessionId = $_; UserName = 'KLINIKA\olena' } })
+            $planMany = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $true)))
+            $planDisabled = @(Get-BRAVODataRestoreOpenProcessWarnings -Snapshot @($planOther, (& $planEntry $false)))
+        } catch { $planError = $_.Exception.Message }
+        Test-BRAVOCondition `
+            -Condition (
+                $planError -eq '' -and $planNone.Count -eq 0 -and
+                $planOne.Count -eq 1 -and $planOne[0].Contains('процесів: 1, сесії Windows: 1.') -and $planOne[0].Contains('буде закрито примусово') -and
+                $planMany.Count -eq 1 -and $planMany[0].Contains('процесів: 3, сесії Windows: 1, 3.') -and
+                -not ($planMany[0] + $planDisabled[0]).Contains('olena')
+            ) `
+            -Name 'DataRestore/InPlacePlanWarnsAboutOpenClientProcesses' `
+            -Failure "план InPlace має називати кількість і сесії відкритих KillProcesses (0 / 1 / 3) без імен користувачів; error='$planError' one='$planOne' many='$planMany'"
+        Test-BRAVOCondition `
+            -Condition (
+                $planError -eq '' -and $planDisabled.Count -eq 1 -and
+                $planDisabled[0].Contains('процесів: 3') -and $planDisabled[0].Contains('НЕ закриє') -and
+                -not $planDisabled[0].Contains('буде закрито примусово')
+            ) `
+            -Name 'DataRestore/InPlacePlanSaysDisabledServiceProcessesAreNotClosed' `
+            -Failure "для некерованої служби (Disabled/відсутня) план не має обіцяти закриття процесів, які Stop-BRAVODataRestoreServices пропускає; error='$planError' disabled='$planDisabled'"
+
+        $planLiveTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_PLAN_WARNING_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+        try {
+            $planLiveSources = @{}
+            foreach ($planType in @('MODEL', 'BLOG', 'BRAVOEXCH')) {
+                $planLiveSources[$planType] = Join-Path $planLiveTestRoot $planType
+                [void][IO.Directory]::CreateDirectory($planLiveSources[$planType])
+                [IO.File]::WriteAllText((Join-Path $planLiveSources[$planType] 'data.txt'), 'self-test')
+            }
+            $planEnabled = '{"Enabled":true}'
+            $planFull = ConvertFrom-Json ('{"generationId":"20261223_230000","components":{"MODEL":' + $planEnabled + ',"BLOG":' + $planEnabled + ',"BRAVOEXCH":' + $planEnabled + '}}')
+            $planNoBlog = ConvertFrom-Json ('{"generationId":"20261223_230000","components":{"MODEL":' + $planEnabled + ',"BRAVOEXCH":' + $planEnabled + '}}')
+            # Обірваний прогін: що відновлення зобов'язане охопити.
+            $uncoveredActual = try {
+                @(foreach ($uncoveredCase in @(
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_MAINTENANCE' }; Selected = @('BLOG') },
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_MAINTENANCE' }; Selected = @('MODEL') },
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_DATA_RESTORE'; components = @('MODEL', 'BLOG') }; Selected = @('MODEL') },
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_DATA_RESTORE'; components = @('MODEL') }; Selected = @('MODEL') },
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_DATA_RESTORE' }; Selected = @('MODEL') },
+                            @{ Marker = [pscustomobject]@{ owner = 'BRAVO_DATA_RESTORE' }; Selected = @('MODEL', 'BLOG', 'BRAVOEXCH') })) {
+                        '[' + (@(Get-BRAVODataRestoreUncoveredInterruptedComponents -MarkerState $uncoveredCase.Marker -Manifest $planFull -SelectedComponentTypes $uncoveredCase.Selected) -join ',') + ']'
+                    }) -join ' '
+            } catch { "помилка: $($_.Exception.Message)" }
+            Test-BRAVOCondition `
+                -Condition ($uncoveredActual -ceq '[MODEL] [] [BLOG] [] [BLOG,BRAVOEXCH] []') `
+                -Name 'DataRestore/InterruptedRunRequiresItsOwnComponents' `
+                -Failure "після обірваного Maintenance відновлення має охоплювати MODEL, після DataRestore — його компоненти, а без запису про них — усі; фактично: $uncoveredActual"
+
+            $partialError = ''
+            $partialAll = $partialModel = $partialAbsent = $partialNothingLive = ''
+            try {
+                $partialAll = Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL', 'BLOG', 'BRAVOEXCH') -LiveSources $planLiveSources
+                $partialModel = [string](Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL') -LiveSources $planLiveSources)
+                $partialAbsent = [string](Get-BRAVODataRestorePartialSetWarning -Manifest $planNoBlog -SelectedComponentTypes @('MODEL', 'BRAVOEXCH') -LiveSources $planLiveSources)
+                # Порожній і відсутній live-каталог: розходитися нема чому.
+                [IO.File]::Delete((Join-Path $planLiveSources['BLOG'] 'data.txt'))
+                $planLiveSources['BRAVOEXCH'] = Join-Path $planLiveTestRoot 'NO_SUCH'
+                $partialNothingLive = Get-BRAVODataRestorePartialSetWarning -Manifest $planFull -SelectedComponentTypes @('MODEL') -LiveSources $planLiveSources
+            } catch { $partialError = $_.Exception.Message }
+            Test-BRAVOCondition `
+                -Condition (
+                    $partialError -eq '' -and $null -eq $partialAll -and $null -eq $partialNothingLive -and
+                    $partialModel.Contains('лише MODEL; BLOG, BRAVOEXCH — без змін') -and
+                    $partialModel.Contains('-Component All -GenerationId 20261223_230000') -and
+                    $partialAbsent.Contains('лише MODEL, BRAVOEXCH; BLOG — без змін') -and
+                    $partialAbsent.Contains('У цій копії немає: BLOG') -and $partialAbsent.Contains('-ListGenerations')
+                ) `
+                -Name 'DataRestore/InPlacePlanWarnsAboutPartialComponentSet' `
+                -Failure "часткове InPlace має попереджати про розбіжність дат і радити повний набір, а повний набір чи відсутні live-дані — ні; error='$partialError' all='$partialAll' model='$partialModel' absent='$partialAbsent' nothing='$partialNothingLive'"
+        } finally {
+            Remove-Item -LiteralPath $planLiveTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        # Місце в runtime: обидва виклики й цикл друку — лише в гілці InPlace,
+        # після знімка служб і ДО підтвердження; лічильник попереджень (код 10)
+        # цикл не чіпає. OutOfPlace до цих рядків не доходить.
+        $planCommand = { param([string]$Name) @($planWarningAst.FindAll({ param($node)
+                        $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq $Name }.GetNewClosure(), $true)) }
+        $planConfirmations = @(& $planCommand 'Request-BRAVODataRestoreConfirmation')
+        $planSnapshots = @(& $planCommand 'Get-BRAVODataRestoreServiceSnapshot')
+        $planLoops = @($planWarningAst.FindAll({ param($node)
+                    $node -is [Management.Automation.Language.ForEachStatementAst] -and $node.Condition.Extent.Text -eq '$inPlacePlanWarnings' }, $true))
+        $planCalls = @(& $planCommand 'Get-BRAVODataRestoreOpenProcessWarnings') + @(& $planCommand 'Get-BRAVODataRestorePartialSetWarning')
+        $planOutside = @(@($planCalls) + @($planLoops) | Where-Object {
+                $planNode = $_
+                $planInPlace = $false
+                for ($planParent = $planNode.Parent; $null -ne $planParent; $planParent = $planParent.Parent) {
+                    if ($planParent -is [Management.Automation.Language.IfStatementAst] -and
+                        $planParent.Clauses[0].Item1.Extent.Text -eq "`$Mode -eq 'InPlace'" -and
+                        $planParent.Clauses[0].Item2.Extent.StartOffset -le $planNode.Extent.StartOffset -and
+                        $planParent.Clauses[0].Item2.Extent.EndOffset -ge $planNode.Extent.EndOffset) { $planInPlace = $true; break }
+                }
+                -not $planInPlace -or $planConfirmations.Count -ne 1 -or $planSnapshots.Count -ne 1 -or
+                $planNode.Extent.EndOffset -ge $planConfirmations[0].Extent.StartOffset -or
+                $planNode.Extent.StartOffset -le $planSnapshots[0].Extent.EndOffset
+            })
+        Test-BRAVOCondition `
+            -Condition (
+                $planCalls.Count -eq 2 -and $planLoops.Count -eq 1 -and $planOutside.Count -eq 0 -and
+                [string]($planLoops | ForEach-Object { $_.Body.Extent.Text }) -match 'Write-DataRestoreLog -Message \$inPlacePlanWarning -Level .WARNING.' -and
+                [string]($planLoops | ForEach-Object { $_.Body.Extent.Text }) -notmatch 'dataRestoreWarningCount'
+            ) `
+            -Name 'DataRestore/InPlacePlanWarningsStandBeforeConfirmationAndKeepExitCode' `
+            -Failure "попередження плану мають писатися в журнал лише для InPlace, після знімка служб, до підтвердження і без зміни коду завершення; викликів: $($planCalls.Count), циклів: $($planLoops.Count), поза місцем: $($planOutside.Count)"
+    }
+
     # --- 3. План цілей: захищені розташування і непорожня ціль ---
     $planTestRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_DATA_RESTORE_PLAN_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
     try {
@@ -4573,6 +4704,7 @@ function Get-ProbeModesText {
 # дослівними функціями BRAVO.System (див. probe).
 function Repair-BRAVOOrphanedServiceStartTypes { param([string[]]$AllowedServiceNames) return [pscustomobject]@{ Status = 'NoMarker'; Owner = $null; Snapshot = @(); Restored = @(); Failed = @(); Foreign = @() } }
 function Get-BRAVOForeignServiceQuiescenceContext { return [pscustomobject]@{ Present = $false; OwnerAlive = $false; Owner = $null; RestartSuppressed = $false; RestartIntentNames = @(); HeldSnapshot = @() } }
+function Read-BRAVOServiceQuiescenceState { return $null }
 function New-BRAVOServiceStartTypeSnapshot { param([string[]]$ServiceNames) return @() }
 # WMI StartMode відображає стан типів запуску проби (Disabled — як у SCM), інакше 'Auto'.
 function Get-BRAVOWmiInstance {
@@ -4659,7 +4791,7 @@ function Test-SevenZipArchiveIntegrity {
 function Get-BRAVOSevenZipArchiveInventory { return [pscustomobject]@{ Success = $true; FileCount = 1; DirectoryCount = 0; TotalUncompressedBytes = 1; Description = '' } }
 function Test-BRAVODataRestoreFreeSpace { param($Requirements, $MinimumFreeGigabytes) return [pscustomobject]@{ Success = $true; Notes = @(); Problems = @() } }
 function Write-BRAVOServiceQuiescenceState {
-    param([string]$Owner, [object[]]$Services, [string]$LogFile, [switch]$RestartSuppressed, [switch]$PreserveForeignStartTypeSnapshot)
+    param([string]$Owner, [object[]]$Services, [string]$LogFile, [switch]$RestartSuppressed, [string[]]$Components, [switch]$PreserveForeignStartTypeSnapshot)
     Add-ProbeEvent ("MARKER-WRITE " + ((@($Services) | ForEach-Object { $_.Name }) -join ','))
 }
 function Clear-BRAVOServiceQuiescenceState { param($ExpectedState) Add-ProbeEvent 'MARKER-CLEAR'; return $true }
@@ -4901,6 +5033,14 @@ try {
         SMOperatorDisabled = @{ Services = @{ BRAVO = 'Running'; exchangAPI = 'Stopped'; BravoWeb = 'Running' }; Modes = @{ BRAVO = 'AutomaticDelayed'; exchangAPI = 'Disabled'; BravoWeb = 'Manual' } }
         SMForeignSnapshotHeld = @{ Services = $probeAllStopped; Modes = $probeAllDisabled
             Marker = 'foreign'; Suppressed = $true; Intent = @('BRAVO', 'exchangAPI'); Snapshot = @{ BRAVO = 'AutomaticDelayed'; exchangAPI = 'Automatic' } }
+        # Обірваний DataRestore змінював BLOG, а відновлюють MODEL.
+        SMInterruptedOtherComponent = @{ Services = $probeAllStopped; Modes = $probeAllDisabled; Owner = 'BRAVO_DATA_RESTORE'; Components = @('BLOG')
+            Marker = 'foreign'; Suppressed = $true; Intent = @('BRAVO', 'exchangAPI'); Snapshot = @{ BRAVO = 'AutomaticDelayed'; exchangAPI = 'Automatic' } }
+        # Обірваний -ForceRestore за служб, вимкнених оператором: ні наміру, ні знімка.
+        SMInterruptedAllDisabled = @{ Services = $probeAllStopped; Modes = $probeAllDisabled; NoIntent = $true
+            Marker = 'foreign'; Suppressed = $true; Intent = @('BRAVO'); Snapshot = @{} }
+        SMInterruptedSameConsole = @{ Services = $probeAllStopped; Modes = $probeAllDisabled; OwnerPid = $PID
+            Marker = 'foreign'; Suppressed = $true; Intent = @('BRAVO', 'exchangAPI'); Snapshot = @{ BRAVO = 'AutomaticDelayed'; exchangAPI = 'Automatic' } }
         SMForeignSnapshotRepairable = @{ Services = $probeAllStopped; Modes = $probeAllDisabled
             Marker = 'foreign'; Suppressed = $false; Intent = @('BRAVO', 'exchangAPI'); Snapshot = @{ BRAVO = 'AutomaticDelayed'; exchangAPI = 'Automatic' } }
         SMMissingSnapshot = @{ Services = @{ BRAVO = 'Stopped'; exchangAPI = 'Running'; BravoWeb = 'Running' }; Modes = @{ BRAVO = 'Automatic'; exchangAPI = 'Automatic'; BravoWeb = 'Manual' }
@@ -4969,11 +5109,13 @@ try {
                 [IO.File]::WriteAllText($probeStatePath, '{ not json', (New-Object Text.UTF8Encoding($false)))
             } else {
                 $probeMarker = [ordered]@{
-                    schemaVersion = 1; owner = 'BRAVO_MAINTENANCE'; hostname = [Environment]::MachineName; pid = 999999
+                    schemaVersion = 1; owner = $(if ($probeStartModeScenario.ContainsKey('Owner')) { $probeStartModeScenario.Owner } else { 'BRAVO_MAINTENANCE' })
+                    hostname = [Environment]::MachineName; pid = $(if ($probeStartModeScenario.ContainsKey('OwnerPid')) { $probeStartModeScenario.OwnerPid } else { 999999 })
                     processStartTime = 'self-test'; createdAt = (Get-Date).ToString('o'); logFile = 'self-test.log'
                     restartSuppressed = [bool]$probeStartModeScenario.Suppressed
-                    services = @($probeStartModeScenario.Intent | ForEach-Object { [ordered]@{ Name = $_; RestartIntent = $true } })
+                    services = @($probeStartModeScenario.Intent | ForEach-Object { [ordered]@{ Name = $_; RestartIntent = -not $probeStartModeScenario.ContainsKey('NoIntent') } })
                 }
+                if ($probeStartModeScenario.ContainsKey('Components')) { $probeMarker['components'] = @($probeStartModeScenario.Components) }
                 # Маркер старішої версії (сценарій MissingSnapshot) не має поля знімка взагалі.
                 if ($probeStartModeScenario.Snapshot.Count -gt 0) {
                     $probeMarker['startTypeSnapshot'] = @($probeStartModeScenario.Snapshot.Keys | ForEach-Object { [ordered]@{ Name = $_; StartMode = $probeStartModeScenario.Snapshot[$_] } })
@@ -5101,7 +5243,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
             [IO.File]::WriteAllText($dataRestoreOrchestrationProbePath, $dataRestoreOrchestrationProbeScript, (New-Object Text.UTF8Encoding($true)))
             $dataRestoreOrchestrationHost = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
             $dataRestoreOrchestrationResults = @{}
-            $dataRestoreOrchestrationScenarios = @('InPlaceHappy', 'InPlaceIntegrityFails', 'InPlaceMoveAsideFails', 'InPlaceThrowInExtraction', 'InPlaceNotificationThrows', 'OutOfPlace', 'SMNormal', 'SMManualStopped', 'SMDelayedAutomaticStopped', 'SMOperatorDisabled', 'SMForeignSnapshotHeld', 'SMForeignSnapshotRepairable', 'SMMissingSnapshot', 'SMMalformedMarker', 'SMFailureDuringRestore', 'SMFailureDuringServiceRestart', 'SMLiveForeignOwner', 'SMHoldFailureAborts', 'SMSnapshotFailureAborts', 'SMUnreadableModeAborts', 'SMForeignDisallowedEntry', 'SMInheritedSuppressedFailureKeepsHold', 'SMHoldLostBetweenComponents', 'SMConfirmFailureAborts', 'SMTypeRestoreFailureKeepsMarker', 'SMRollbackIncomplete', 'SMRepairFailedRecovers', 'OutOfPlaceTargetUnreachable', 'OutOfPlaceComponentTargetUnreachable', 'SMProviderErrorAfterQuiescence')
+            $dataRestoreOrchestrationScenarios = @('InPlaceHappy', 'InPlaceIntegrityFails', 'InPlaceMoveAsideFails', 'InPlaceThrowInExtraction', 'InPlaceNotificationThrows', 'OutOfPlace', 'SMNormal', 'SMManualStopped', 'SMDelayedAutomaticStopped', 'SMOperatorDisabled', 'SMForeignSnapshotHeld', 'SMInterruptedOtherComponent', 'SMInterruptedAllDisabled', 'SMInterruptedSameConsole', 'SMForeignSnapshotRepairable', 'SMMissingSnapshot', 'SMMalformedMarker', 'SMFailureDuringRestore', 'SMFailureDuringServiceRestart', 'SMLiveForeignOwner', 'SMHoldFailureAborts', 'SMSnapshotFailureAborts', 'SMUnreadableModeAborts', 'SMForeignDisallowedEntry', 'SMInheritedSuppressedFailureKeepsHold', 'SMHoldLostBetweenComponents', 'SMConfirmFailureAborts', 'SMTypeRestoreFailureKeepsMarker', 'SMRollbackIncomplete', 'SMRepairFailedRecovers', 'OutOfPlaceTargetUnreachable', 'OutOfPlaceComponentTargetUnreachable', 'SMProviderErrorAfterQuiescence')
             foreach ($dataRestoreOrchestrationScenario in $dataRestoreOrchestrationScenarios) {
                 [void][IO.Directory]::CreateDirectory((Join-Path $dataRestoreOrchestrationRoot $dataRestoreOrchestrationScenario))
             }
@@ -5459,6 +5601,26 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                 -Condition (& $smSuccessCheck $smHeld $smForeignExpected $smAllDisabled @('BRAVO', 'exchangAPI') @('BravoWeb') 10) `
                 -Name "DataRestore/StartModeForeignSuppressedSnapshotMergedAndRestored" `
                 -Failure "чужий знімок restartSuppressed-маркера має бути злитий і повернути ОРИГІНАЛЬНІ типи BRAVO/exchangAPI (служби запущено, маркер прибрано, код 10); проба: $($smHeld | ConvertTo-Json -Compress -Depth 4)"
+            # (SM5б) Відновлення, яке не охоплює обірваний компонент, або запуск у
+            # тій самій консолі: відмова 30 до будь-яких змін, маркер лишається.
+            $smRefusalFailures = @(foreach ($smRefusedScenario in @('SMInterruptedOtherComponent', 'SMInterruptedSameConsole')) {
+                    $smRefused = $dataRestoreOrchestrationResults[$smRefusedScenario]
+                    $smRefusedEvents = @(& $smEvents $smRefused)
+                    if (-not ($null -eq $smRefused.PSObject.Properties['ProbeError'] -and $smRefused.ExitCode -eq 30 -and
+                            @($smRefusedEvents | Where-Object { $_ -match '^(SETMODE|START|STOP|MOVE-ASIDE)' }).Count -eq 0 -and
+                            @($smRefusedEvents | Where-Object { $_ -like 'FINAL-MARKER *' -and $_ -cne 'FINAL-MARKER absent' }).Count -eq 1)) {
+                        "${smRefusedScenario}: $($smRefused | ConvertTo-Json -Compress -Depth 4)"
+                    }
+                })
+            Test-BRAVOCondition `
+                -Condition ($smRefusalFailures.Count -eq 0) `
+                -Name "DataRestore/InterruptedComponentMustBeCoveredByRestore" `
+                -Failure "відновлення, яке не охоплює компоненти обірваного прогону, має відмовити кодом 30 без змін і лишити маркер; $($smRefusalFailures -join ' || ')"
+            # (SM5в) Маркер без наміру й знімка (усі служби вимкнув оператор): успішне відновлення його прибирає.
+            Test-BRAVOCondition `
+                -Condition (& $smSuccessCheck $dataRestoreOrchestrationResults['SMInterruptedAllDisabled'] $smAllDisabled $smAllDisabled @() @('BRAVO', 'exchangAPI', 'BravoWeb')) `
+                -Name "DataRestore/InterruptedMarkerWithoutServicesIsClearedBySuccess" `
+                -Failure "успішне відновлення MODEL має прибрати маркер обірваної реставрації й тоді, коли всі служби вимкнено; проба: $($dataRestoreOrchestrationResults['SMInterruptedAllDisabled'] | ConvertTo-Json -Compress -Depth 4)"
             $smRepairable = $dataRestoreOrchestrationResults['SMForeignSnapshotRepairable']
             Test-BRAVOCondition `
                 -Condition (& $smSuccessCheck $smRepairable $smForeignExpected $smAllDisabled @('BRAVO', 'exchangAPI') @('BravoWeb') 10) `

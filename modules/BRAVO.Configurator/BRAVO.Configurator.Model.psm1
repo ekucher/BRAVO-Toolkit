@@ -511,7 +511,7 @@ function Get-BRAVOConfiguratorModel {
             EffectiveSource  = $null   # 'Default' | 'Override' | 'Derived' | $null (не обчислено)
             DisabledReason   = $null   # canonical причина Raw != Effective (лише для master-gated шляхів; P0.8)
             ValidationState  = $null   # заповнюється Validation-модулем
-            DependencyState  = $null   # заповнюється Validation-модулем
+            DependencyState  = $null   # заповнюється Update-BRAVOConfiguratorEffective
             Dirty            = $false
         })
     }
@@ -1078,8 +1078,21 @@ function Update-BRAVOConfiguratorEffective {
     }
     $effectiveConfig = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $RuntimeRoot -CandidateOverrides $candidateOverrides
 
+    # Компонент BAZA без жодної копії (Get-BRAVOBazaComponentWithoutCopy,
+    # BRAVO.Discovery) позначається на його *_LOCAL: саме цей прапорець
+    # повертає копію без SFTP. Validation лише читає позначку.
+    $bazaWithoutCopyPaths = @{}
+    foreach ($bazaComponent in @($effectiveConfig.bazaWithoutCopy)) {
+        $bazaWithoutCopyPaths["componentSettings.Synchronization.$($bazaComponent.Name)_LOCAL"] = [string]$bazaComponent.DisplayName
+    }
+
     $updated = @($Model | ForEach-Object {
         $clone = $_.PSObject.Copy()
+        $clone.DependencyState = if ($bazaWithoutCopyPaths.ContainsKey([string]$clone.Path)) {
+            [pscustomobject]@{ BazaWithoutCopy = $bazaWithoutCopyPaths[[string]$clone.Path] }
+        } else {
+            $null
+        }
         $gated = Resolve-BRAVOConfiguratorGatedEffective -EffectiveConfig $effectiveConfig -Path $clone.Path
         if ($null -ne $gated) {
             $clone.EffectiveValue = $gated.EffectiveValue

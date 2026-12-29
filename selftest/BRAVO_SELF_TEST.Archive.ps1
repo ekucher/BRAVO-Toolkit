@@ -695,6 +695,29 @@ Test-BRAVOCondition -Condition (
 ) -Name 'Archive/FinalOperationsEventCoversControlledEarlyReturn' `
     -Failure "ранній return Main (код 20) мусить давати РІВНО одну подію з severity WARNING, exitCode/exitCodeName і маркером earlyTermination; отримано $($archiveFinalOpsEarly | ConvertTo-Json -Compress -Depth 5)"
 
+# Збійний етап раннього виходу (диск, місця бракує) потрапляє в подію; без
+# збійного етапу, після нього й після краху (код 90) вона мінімальна.
+$archiveFinalOpsStagesActual = foreach ($archiveFinalOpsStepCase in @(
+        @{ Statuses = @('OK', 'ERROR'); ExitCode = 40 }, @{ Statuses = @('OK'); ExitCode = 40 },
+        @{ Statuses = @('ERROR', 'OK'); ExitCode = 40 }, @{ Statuses = @('ERROR'); ExitCode = 90 })) {
+    $global:BRAVOArchiveSelfTestFinalOpsStepStatus = @($archiveFinalOpsStepCase.Statuses)
+    & $archiveFinalOpsModule {
+        $script:BRAVOArchiveStepHistory = New-Object System.Collections.Generic.List[object]
+        foreach ($stepStatus in $global:BRAVOArchiveSelfTestFinalOpsStepStatus) {
+            $script:BRAVOArchiveStepHistory.Add([ordered]@{ name = 'Перевірка вільного місця'; status = $stepStatus; details = 'недостатньо місця: D:'; durationMs = 1 })
+        }
+    }
+    $archiveFinalOpsStagesEvent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode $archiveFinalOpsStepCase.ExitCode
+    if ($archiveFinalOpsStagesEvent[0].Details.ContainsKey('stages')) {
+        '{0}:{1}' -f @($archiveFinalOpsStagesEvent[0].Details['stages']).Count, $archiveFinalOpsStagesEvent[0].Details['stages'][-1].details
+    } else { 'без етапів' }
+}
+& $archiveFinalOpsModule { Remove-Variable -Name BRAVOArchiveStepHistory -Scope Script }
+Remove-Variable -Name BRAVOArchiveSelfTestFinalOpsStepStatus -Scope Global -ErrorAction SilentlyContinue
+Test-BRAVOCondition -Condition (($archiveFinalOpsStagesActual -join '|') -ceq '2:недостатньо місця: D:|без етапів|без етапів|без етапів') `
+    -Name 'Archive/FinalOperationsEventNamesFailedEarlyStep' `
+    -Failure "мінімальна подія раннього виходу має нести етапи, лише коли прогін зупинився на збійному етапі; отримано: $($archiveFinalOpsStagesActual -join '|')"
+
 # Ідемпотентність: Main і finally викликають функцію обидва.
 $archiveFinalOpsIdempotent = Invoke-BRAVOSelfTestArchiveFinalOpsScenario -Context $null -ExitCode 40
 & $archiveFinalOpsModule { Send-BRAVOArchiveFinalOperationsEvent }
@@ -937,6 +960,10 @@ function Resolve-BRAVOArchiveSpaceDecision {
     }
     return [pscustomobject]@{ Success = $true; Results = @(); Warnings = @(); Problems = @() }
 }
+function Get-BRAVODiskSpaceStepDetails {
+    param($Results)
+    return 'self-test: деталі місця на диску'
+}
 function Send-BRAVOArchiveFreeSpaceAlert {
     param($Result, $MinimumFreeSpaceGB)
     Add-ProbeEvent 'FREE-SPACE-ALERT'
@@ -986,6 +1013,8 @@ function Get-BRAVOArchiveCloudPlaceholderRootTypes { param($Archives) return @()
 function Invoke-BRAVOComponentBackup {
     param($Component, $GenerationId, $OriginalSourcePath, $SourcePath, $DestinationDirectory, $ArchiveName, $ArcPath, $ArcParams)
     Add-ProbeEvent "COMPONENT-BACKUP $Component"
+    if ($script:ProbeScenario -eq 'MarkerAppears') { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 }
+    if ($script:ProbeScenario -eq 'MarkerCleared') { [IO.File]::Delete((Get-BRAVOServiceQuiescenceStatePath)) }
     if ($script:ProbeScenario -eq 'ComponentThrows') { throw 'self-test: імітований збій архівації компонента' }
     $probeArchivePath = Join-Path $DestinationDirectory $ArchiveName
     [IO.File]::WriteAllText($probeArchivePath, 'self-test')
@@ -1003,6 +1032,15 @@ function Write-BRAVOConsoleDetail {
 function Write-BRAVOBackupGenerationManifest {
     param($GenerationState, $BackupRoot)
     Add-ProbeEvent ("MANIFEST-WRITE {0}" -f $GenerationState.Status)
+    $probeReason = $GenerationState.PSObject.Properties['StatusReason']
+    if ($null -ne $probeReason -and $null -ne $probeReason.Value) { Add-ProbeEvent ("MANIFEST-REASON {0} {1}" -f $probeReason.Value.Code, $probeReason.Value.MarkerOwner) }
+    # Мінімальний manifest на диску: справжній вибір найновішої COMPLETE
+    # (Get-BRAVORestoreGenerationManifest) перевіряється після проби.
+    $probeManifestRoot = Join-Path $BackupRoot 'MANIFESTS'
+    [void][IO.Directory]::CreateDirectory($probeManifestRoot)
+    [IO.File]::WriteAllText(
+        (Join-Path $probeManifestRoot ("BRAVO_BACKUP_{0}.json" -f $GenerationState.GenerationId)),
+        ('{{"generationId":"{0}","status":"{1}","createdAt":"{2}","components":{{}}}}' -f $GenerationState.GenerationId, $GenerationState.Status, $GenerationState.StartedAt.ToString('yyyy-MM-ddTHH:mm:ss')))
     return (Join-Path $BackupRoot 'self-test-manifest.json')
 }
 function Remove-BRAVOExpiredBackupGenerations {
@@ -1016,6 +1054,27 @@ function Invoke-BRAVOHealthCheck {
     return [pscustomobject]@{ Status = 'Healthy'; Notification = 'self-test'; IssueCount = 0; Error = $null }
 }
 function Write-BRAVOBackupExecutionState { Add-ProbeEvent 'EXECUTION-STATE' }
+# Маркер service quiescence: файл пробний, читає його СПРАВЖНЯ
+# Read-BRAVOServiceQuiescenceState (BRAVO.System, шлях підмінено).
+function Get-BRAVOServiceQuiescenceStatePath { return (Join-Path $stateRoot 'BRAVO_SERVICE_QUIESCENCE.json') }
+function Write-ProbeQuiescenceMarker {
+    param([int]$OwnerPid, [string]$OwnerStartTime = '2026-01-01T00:00:00.0000000+02:00', [bool]$Suppressed = $true)
+    [IO.File]::WriteAllText((Get-BRAVOServiceQuiescenceStatePath), ([ordered]@{
+                schemaVersion = 1; owner = 'BRAVO_DATA_RESTORE'; hostname = [Environment]::MachineName
+                pid = $OwnerPid; processStartTime = $OwnerStartTime; createdAt = '2026-01-01T00:00:00Z'; logFile = 'self-test'
+                restartSuppressed = $Suppressed; services = @(@{ Name = 'BRAVO'; RestartIntent = $true })
+            } | ConvertTo-Json -Depth 4))
+}
+function Get-HostInformation { return $null }
+function New-BRAVOOperatorNotificationMessage {
+    param($Severity, $Operation, $ActionText, $InstitutionName, $InstitutionCode, $HostInformation, $ResultLines, $ReasonLines, $Timestamp, $ProductName, $Version, $BuildId, $LogPath, $LogLabel)
+    return "$Operation | $ActionText"
+}
+function Send-BRAVONotification {
+    param($Severity, $Message, $Provider, $NotificationMode, $RoutingTable, $CredentialTargets, $TimeoutSeconds, [switch]$SkipWhenEndpointUnavailable, [switch]$PassThru)
+    Add-ProbeEvent "NOTIFY $Severity $Message"
+    return [pscustomobject]@{ Sent = $true; Reason = $null }
+}
 function Send-BRAVOArchiveLegacyBomFallbackAlert { param($Results) }
 function Send-BRAVOArchivePendingBazaAutoArchiveAlerts { param($HealthResult) }
 function Write-BRAVOOperationStatus {
@@ -1096,6 +1155,27 @@ $credentialSettings = @{ Targets = @{} }
 $script:archivePassword = 'self-test-placeholder'
 $script:archiveCredentialInitializationError = $null
 $script:smbCredential = $null
+$script:notificationMode = 'all'
+$script:notificationProvider = 'slack'
+$script:notificationProviderDisplayName = 'Slack'
+$script:notificationRequestTimeoutSeconds = 5
+$backupMonitoring.InstitutionName = 'self-test'
+$backupMonitoring.NotificationRouting = @{}
+$backupMonitoring.NotificationCredentialTargets = @{}
+[void][IO.Directory]::CreateDirectory((Join-Path $backupRootPath 'MANIFESTS'))
+[IO.File]::WriteAllText((Join-Path $backupRootPath 'MANIFESTS\BRAVO_BACKUP_20260101_230000.json'), '{"generationId":"20260101_230000","status":"COMPLETE","createdAt":"2026-01-01T23:00:00","components":{}}')
+switch ($script:ProbeScenario) {
+    'MarkerSuspect' { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 }
+    'MarkerCleared' { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 }
+    'MarkerNotSuppressed' { Write-ProbeQuiescenceMarker -OwnerPid 2147483000 -Suppressed $false }
+    'MarkerOwnerAlive' {
+        # Живий власник — батьківський процес self-test: імітує консоль,
+        # у якій невдале відновлення вже закінчилось.
+        $probeParent = Get-Process -Id ([int](Get-WmiObject -Class Win32_Process -Filter "ProcessId=$PID").ParentProcessId)
+        Write-ProbeQuiescenceMarker -OwnerPid $probeParent.Id -OwnerStartTime $probeParent.StartTime.ToString('o')
+    }
+    'MarkerInvalid' { [IO.File]::WriteAllText((Get-BRAVOServiceQuiescenceStatePath), '{ not json') }
+}
 '@
         $archiveOrchestrationProbeScript = @'
 param([string]$Scenario, [string]$RepositoryRoot, [string]$ProbeRoot)
@@ -1181,9 +1261,15 @@ try {
     $probeGeneratedPath = Join-Path $ProbeRoot 'runtime.ps1'
     [IO.File]::WriteAllText($probeGeneratedPath, $probeGenerated, (New-Object Text.UTF8Encoding($true)))
 
-    foreach ($probeModule in @('BRAVO.Console', 'BRAVO.Logging', 'BRAVO.ExitCodes', 'BRAVO.Archive')) {
+    foreach ($probeModule in @('BRAVO.Console', 'BRAVO.Logging', 'BRAVO.ExitCodes', 'BRAVO.System', 'BRAVO.Archive')) {
         Import-Module -Name (Join-Path $RepositoryRoot "modules\$probeModule\$probeModule.psd1") -Force
     }
+    # Справжній маркер цього сервера проба не читає.
+    & (Get-Module -Name 'BRAVO.System') {
+        param($Path)
+        $script:ProbeQuiescencePath = $Path
+        Set-Item -LiteralPath 'function:script:Get-BRAVOServiceQuiescenceStatePath' -Value { return $script:ProbeQuiescencePath }
+    } (Join-Path $ProbeRoot 'state\BRAVO_SERVICE_QUIESCENCE.json')
     & (Get-Module -Name 'BRAVO.Archive') { param($Path) $script:runtimePath = $Path } $probeGeneratedPath
     $global:LASTEXITCODE = 77
     $probeErrors = $null
@@ -1221,7 +1307,8 @@ try {
         [IO.File]::WriteAllText($archiveOrchestrationProbePath, $archiveOrchestrationProbeScript, (New-Object Text.UTF8Encoding($true)))
         $archiveOrchestrationHost = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
         $archiveOrchestrationResults = @{}
-        foreach ($archiveOrchestrationScenario in @('Happy', 'ComponentThrows', 'UnhandledThrow', 'LockBusy', 'FreeSpaceFails', 'OrphanVssFails')) {
+        foreach ($archiveOrchestrationScenario in @('Happy', 'ComponentThrows', 'UnhandledThrow', 'LockBusy', 'FreeSpaceFails', 'OrphanVssFails',
+                'MarkerSuspect', 'MarkerAppears', 'MarkerCleared', 'MarkerNotSuppressed', 'MarkerOwnerAlive', 'MarkerInvalid')) {
             $archiveOrchestrationScenarioRoot = Join-Path $archiveOrchestrationRoot $archiveOrchestrationScenario
             [void][IO.Directory]::CreateDirectory($archiveOrchestrationScenarioRoot)
             # Без -ExecutionPolicy Bypass навмисно (ci\Test-BRAVOForbiddenPattern.ps1
@@ -1458,6 +1545,72 @@ try {
             ) `
             -Name 'Archive/OrchestrationOrphanVssCleanupFailureWritesStatus' `
             -Failure "провал очищення orphan VSS (exit 40) має записати status-файл Archive рівно раз із кодом 40 після перевірки orphan VSS і до вивантаження логу, без жодного етапу; проба: $($archiveOrphan | ConvertTo-Json -Compress -Depth 4)"
+
+        # (8) Ремонт моделі чи DataRestore обірвано (маркер з restartSuppressed,
+        # зокрема коли консоль невдалого прогону ще відкрита): архіви створюються, але generation —
+        # INCOMPLETE з причиною, код 40, CRITICAL; retention і стан «остання
+        # успішна копія» не виконуються, а справжній selector і далі обирає
+        # попередню COMPLETE. Те саме, коли маркер з'явився посеред прогону
+        # або зник до фіналізації.
+        $archiveSelectedGeneration = {
+            param([string]$Scenario)
+            try { [string](Get-BRAVORestoreGenerationManifest -BackupRoot (Join-Path $archiveOrchestrationRoot "$Scenario\backup")).Manifest.generationId }
+            catch { "помилка: $($_.Exception.Message)" }
+        }
+        $archiveSuspectFailures = @()
+        foreach ($archiveSuspectScenario in @('MarkerSuspect', 'MarkerAppears', 'MarkerCleared', 'MarkerOwnerAlive')) {
+            $archiveSuspect = $archiveOrchestrationResults[$archiveSuspectScenario]
+            $archiveSuspectEvents = @(& $archiveOrchestrationEvents $archiveSuspect)
+            $archiveSuspectSelected = & $archiveSelectedGeneration $archiveSuspectScenario
+            $archiveSuspectNotify = @($archiveSuspectEvents | Where-Object { $_ -like 'NOTIFY *' })
+            if (-not (
+                    $null -eq $archiveSuspect.PSObject.Properties['ProbeError'] -and
+                    $archiveSuspect.ExitCode -eq 40 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'COMPONENT-BACKUP MODEL' }).Count -eq 1 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'MANIFEST-WRITE INCOMPLETE' }).Count -eq 2 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'MANIFEST-WRITE COMPLETE' }).Count -eq 0 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'MANIFEST-REASON InterruptedRestore BRAVO_DATA_RESTORE' }).Count -eq 2 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'RETENTION-CLEANUP' -or $_ -eq 'EXECUTION-STATE' }).Count -eq 0 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'HEALTH' }).Count -eq 1 -and
+                    $archiveSuspectNotify.Count -eq 1 -and $archiveSuspectNotify[0] -like 'NOTIFY CRITICAL *код 43*BRAVO_SERVICE_QUIESCENCE.json*BRAVO_ARCHIV.ps1*' -and
+                    @($archiveSuspectEvents | Where-Object { $_ -match '^OPS-EVENT\s+CRITICAL$' }).Count -eq 1 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'OPS-EVENT 40 ERROR' }).Count -eq 1 -and
+                    @($archiveSuspectEvents | Where-Object { $_ -eq 'STATUS 40' }).Count -eq 1 -and
+                    $archiveSuspectSelected -eq '20260101_230000'
+                )) {
+                $archiveSuspectFailures += "${archiveSuspectScenario}: обрано $archiveSuspectSelected; $($archiveSuspect | ConvertTo-Json -Compress -Depth 4)"
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($archiveSuspectFailures.Count -eq 0) `
+            -Name 'Archive/InterruptedRestoreGenerationIsNeverComplete' `
+            -Failure "копія з даних після обірваного відновлення має бути INCOMPLETE з причиною, код 40, один CRITICAL, без retention і без запису успіху, а вибір найновішої COMPLETE має повертати попередню; $($archiveSuspectFailures -join ' || ')"
+
+        # (9) Маркер без restartSuppressed чи зіпсований —
+        # прогін не відрізняється від звичайного (зіпсований лишає WARNING у
+        # журналі, який не змінює коду завершення).
+        $archiveBenignFailures = @()
+        foreach ($archiveBenignScenario in @('MarkerNotSuppressed', 'MarkerInvalid')) {
+            $archiveBenign = $archiveOrchestrationResults[$archiveBenignScenario]
+            $archiveBenignLog = @(if ($null -eq $archiveBenign.PSObject.Properties['ProbeError']) { $archiveBenign.LogProblems })
+            $archiveBenignLogExpected = if ($archiveBenignScenario -eq 'MarkerInvalid') {
+                $archiveBenignLog.Count -eq 1 -and ([string]$archiveBenignLog[0]) -match 'WARNING.*BRAVO_SERVICE_QUIESCENCE\.json'
+            } else { $archiveBenignLog.Count -eq 0 }
+            $archiveBenignSelected = & $archiveSelectedGeneration $archiveBenignScenario
+            if (-not (
+                    $null -eq $archiveBenign.PSObject.Properties['ProbeError'] -and
+                    $archiveBenign.ExitCode -eq 0 -and
+                    (@(& $archiveOrchestrationEvents $archiveBenign) -join '|') -ceq ($archiveHappyExpected -join '|') -and
+                    $archiveBenignLogExpected -and
+                    $archiveBenignSelected -match '^\d{8}_\d{6}$' -and $archiveBenignSelected -ne '20260101_230000'
+                )) {
+                $archiveBenignFailures += "${archiveBenignScenario}: обрано $archiveBenignSelected; $($archiveBenign | ConvertTo-Json -Compress -Depth 4)"
+            }
+        }
+        Test-BRAVOCondition `
+            -Condition ($archiveBenignFailures.Count -eq 0) `
+            -Name 'Archive/InterruptedRestoreCheckIgnoresBenignMarkers' `
+            -Failure "маркер без restartSuppressed чи нечитабельний не змінює прогону (COMPLETE, код 0); $($archiveBenignFailures -join ' || ')"
     } finally {
         if (Test-Path -LiteralPath $archiveOrchestrationRoot -PathType Container) {
             Remove-Item -LiteralPath $archiveOrchestrationRoot -Recurse -Force -ErrorAction SilentlyContinue

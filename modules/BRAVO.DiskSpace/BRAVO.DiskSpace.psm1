@@ -1013,6 +1013,76 @@ function Group-BRAVODiskSpaceMessagesByCapacityKey {
 }
 
 # ------------------------------------------------------------------
+# Пояснення кроку для людини: який диск, скільки вільно і скільки треба
+# ------------------------------------------------------------------
+
+function Get-BRAVODiskSpaceStepDetails {
+    # «недостатньо місця: D: вільно 5,00 ГБ із 200,00 ГБ, потрібно 20,00 ГБ».
+    # Лише диск, без шляхів. За відсутності блокувань описує попередження
+    # («мало місця: …»); без зауважень — порожній рядок. Рішення не змінює, і
+    # власний збій лише лишає крок без пояснення.
+    [CmdletBinding()]
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results)
+
+    try {
+        return (Format-BRAVODiskSpaceStepDetails -Results $Results)
+    } catch {
+        Write-Verbose "Пояснення кроку не складено: $($_.Exception.Message)"
+        return ''
+    }
+}
+
+function Format-BRAVODiskSpaceStepDetails {
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Results)
+
+    $all = @($Results | Where-Object { $null -ne $_ })
+    $selected = @($all | Where-Object { $_.Blocks })
+    $lowText = 'недостатньо місця'
+    if ($selected.Count -eq 0) {
+        $selected = @($all | Where-Object { [string]$_.Status -eq 'Warning' })
+        $lowText = 'мало місця'
+    }
+    if ($selected.Count -eq 0) { return '' }
+
+    $low = [ordered]@{}
+    $unchecked = [ordered]@{}
+    foreach ($entry in $selected) {
+        $drive = [string]$entry.Drive
+        if ([string]::IsNullOrWhiteSpace($drive)) { $drive = if ([string]$entry.StorageKind -eq 'UNC') { 'мережева папка' } else { 'том' } }
+        $reason = [string]$entry.Reason
+        $needGB = $null
+        if ([string]$entry.CapacityState -eq 'Known' -and $null -ne $entry.AvailableGB -and $null -ne $entry.TotalGB) {
+            $needGB = switch ($reason) {
+                'EstimatedRequirementNotMet' {
+                    if ($null -ne $entry.AggregatedRequiredGB) { $entry.AggregatedRequiredGB } else { $entry.KnownRequiredLowerBoundGB }
+                }
+                'BelowFallbackFloorNoEstimate' { [double]$entry.MinimumGB + [double]$entry.KnownRequiredLowerBoundGB }
+                'ProjectedBelowHealthFloor' { [double]$entry.MinimumGB + [double]$entry.AggregatedRequiredGB }
+                'BelowDegradedHealthFloorSmallVolume' {
+                    $flag = @($entry.Flags | Where-Object { [string]$_ -like 'DegradedHealthFloorGB=*' })
+                    if ($flag.Count -gt 0) { [double]::Parse(([string]$flag[0]).Split('=')[1], [Globalization.CultureInfo]::InvariantCulture) }
+                }
+                'BelowFloorEstimateNotPeakSafe' { $entry.MinimumGB }
+                'BelowHealthFloorButRequirementSatisfied' { $entry.MinimumGB }
+                'BelowHealthFloorNoFreeSpaceRequirement' { $entry.MinimumGB }
+                default { $null }
+            }
+        }
+        if ($null -eq $needGB) {
+            $unchecked[$drive] = "$drive не перевірено"
+        } elseif (-not $low.Contains($drive) -or [double]$low[$drive].NeedGB -lt [double]$needGB) {
+            $low[$drive] = [pscustomobject]@{
+                NeedGB = [double]$needGB
+                Text = '{0} вільно {1:N2} ГБ із {2:N2} ГБ, потрібно {3:N2} ГБ' -f $drive, [double]$entry.AvailableGB, [double]$entry.TotalGB, [double]$needGB
+            }
+        }
+    }
+    $prefix = if ($low.Count -gt 0) { $lowText } else { 'місце не перевірено' }
+    $parts = @($low.Values | ForEach-Object { $_.Text }) + @($unchecked.Values)
+    return "${prefix}: $($parts -join '; ')"
+}
+
+# ------------------------------------------------------------------
 # §58 — структурований лог рішення
 # ------------------------------------------------------------------
 
@@ -1051,5 +1121,6 @@ Export-ModuleMember -Function @(
     'Test-BRAVODiskSpaceEntity',
     'Resolve-BRAVODiskSpaceGroupDecision',
     'Invoke-BRAVODiskSpaceClassifier',
+    'Get-BRAVODiskSpaceStepDetails',
     'Write-BRAVODiskSpaceDecisionLog'
 )

@@ -625,9 +625,13 @@ function Resolve-BRAVODeployInterruptedUpdate {
 
         $taskNames = @($managedNames) + @($enabled) + @($namesBefore)
         $isOldKit = $false
+        $trust = $null
         if (@('Replacing', 'VersionBlocked') -contains $stage) {
             $backupManifest = Join-Path $backupRoot 'RUNTIME_MANIFEST.json'
-            if (Test-Path -LiteralPath $backupManifest -PathType Leaf) {
+            # Копію міг створити старий оновлювач, який прав на неї не закривав.
+            $trust = Get-BRAVODeployBackupTrust -RuntimeRoot $RuntimeRoot -BackupRoot $backupRoot
+            if ($trust.Allowed -and $trust.Message) { $messages.Add((New-BRAVODeployMessage 'Warning' $trust.Message)) }
+            if ($trust.Allowed -and (Test-Path -LiteralPath $backupManifest -PathType Leaf)) {
                 $isOldKit = (Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $RuntimeRoot `
                     -ManifestPath $backupManifest -ExcludeDirs $ExcludeDirs).IsMatch
             }
@@ -661,11 +665,13 @@ function Resolve-BRAVODeployInterruptedUpdate {
             }
 
             $backupConfirmed = $false
-            if (Test-Path -LiteralPath $backupManifest -PathType Leaf) {
+            if ($trust.Allowed -and (Test-Path -LiteralPath $backupManifest -PathType Leaf)) {
                 $backupConfirmed = (Test-BRAVODeployRuntimeMatchesManifest -RuntimeRoot $backupRoot `
                     -ManifestPath $backupManifest -ExcludeDirs $ExcludeDirs).IsMatch
             }
-            if (-not $backupConfirmed) {
+            if (-not $trust.Allowed) {
+                $reason = $trust.Message
+            } elseif (-not $backupConfirmed) {
                 $reason = 'backup ' + $backupRoot + ' не збігається з власним RUNTIME_MANIFEST.json'
             } elseif ($null -ne $newer) {
                 $reason = 'на сервері вже записано версію ' + $newer + ', і повернутий комплект завершувався б кодом 35'
@@ -707,6 +713,10 @@ function Resolve-BRAVODeployInterruptedUpdate {
         } elseif ($isOldKit -or $reason) {
             $messages.Add((New-BRAVODeployMessage 'Warning' ('позначка без переліку попередніх завдань: перевірте в ' + ($folders -join ', ') +
                 ', чи не лишилися вимкнені завдання нової версії')))
+        } elseif ($stage -eq 'VersionBlocked') {
+            $messages.Add((New-BRAVODeployMessage 'Warning' ('Нові завдання перерваного оновлення не прибрано: ' +
+                $(if (-not $trust.Allowed) { $trust.Message } else { 'файли комплекту не збігаються з копією ' + $backupRoot }) +
+                '. Перевірте їх у ' + ($folders -join ', ') + '; вони лишаються вимкненими.')))
         }
 
         $blocked = $null

@@ -1,10 +1,9 @@
 ﻿# Домен-фрагмент self-test: BRAVO.Configurator.UI — ЛИШЕ чисті,
 # headless-тестовані функції (Get-BRAVOConfiguratorUIReachablePaths/
 # -UIFilteredSettings/-UISearchMatches/-UICategoryTree/-UIBooleanTriState/
-# ConvertTo-BRAVOConfiguratorUI*). Жоден System.Windows.Forms-об'єкт тут
-# НЕ конструюється — Show-BRAVOConfiguratorMainForm (ShowDialog, реальна
-# desktop-сесія) навмисно поза межами цього фрагмента: інтерактивний
-# GUI-smoke-тест був би флакі в headless CI-раннері.
+# ConvertTo-BRAVOConfiguratorUI*). Виняток — розділ «Справжня форма» в кінці:
+# він будує вікна справжнім кодом, але не показує їх (Invoke-
+# BRAVOConfiguratorUIModal підмінено), тож desktop-сесія не потрібна.
 #
 # Dot-sourced з кореневого BRAVO_SELF_TEST.ps1 — НЕ запускається напряму.
 # Успадковує з викликача: $root, Test-BRAVOCondition, $script:failures.
@@ -593,3 +592,116 @@ $configuratorUIPathSentinelResult = ConvertTo-BRAVOConfiguratorUITypedValue -Typ
 Test-BRAVOCondition ($configuratorUIPathSentinelResult -eq '123') `
     "ConfiguratorUI P2-B regression (FAIL #11, 2-га ітерація): Type 'Path' НЕ вимагає UNC-структуру (легальні абсолютні локальні шляхи/sentinel-значення на кшталт 'off')" `
     "Result='$configuratorUIPathSentinelResult'"
+
+# =====================================================================
+# Справжня форма без показу. Invoke-BRAVOConfiguratorUIModal підмінено в
+# області модуля: замість ShowDialog виконується сценарій тесту, а
+# обробники подій працюють у тому самому живому scope, що й у справжньому
+# вікні. Повідомлення й запитання записуються, відповідь задає тест.
+# =====================================================================
+if (Enter-BRAVOSelfTestSection -Name 'ConfiguratorUI/RealForm') { try {
+try {
+Import-Module (Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.Derivation.psd1') -Force
+foreach ($configuratorUIFormModule in @('Effective', 'Model', 'Validation', 'Persistence', 'Credentials', 'Presets', 'Preview', 'UI')) {
+    Import-Module (Join-Path $configuratorUIModuleRoot "BRAVO.Configurator.$configuratorUIFormModule.psm1") -Force
+}
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$configuratorUIFormRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_CONFIGURATOR_UIFORM_{0}" -f [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory((Join-Path $configuratorUIFormRoot 'LIMS'))
+$configuratorUIFormModuleInfo = Get-Module BRAVO.Configurator.UI
+
+& $configuratorUIFormModuleInfo {
+    $script:SelfTestUI = @{ Modal = $null; Messages = (New-Object System.Collections.ArrayList); Questions = (New-Object System.Collections.ArrayList); Answer = $false }
+    function script:Invoke-BRAVOConfiguratorUIModal { param($Form, $Owner) & $script:SelfTestUI.Modal $Form $Owner }
+    function script:Show-BRAVOConfiguratorUIMessage { param([string]$Text, $Caption, $Icon) [void]$script:SelfTestUI.Messages.Add($Text) }
+    function script:Confirm-BRAVOConfiguratorUIQuestion { param([string]$Text) [void]$script:SelfTestUI.Questions.Add($Text); return [bool]$script:SelfTestUI.Answer }
+}
+$configuratorUIForm = & $configuratorUIFormModuleInfo { $script:SelfTestUI }
+
+function Get-ConfiguratorUIFormControl {
+    param($Root, [string]$Name)
+    foreach ($child in $Root.Controls) {
+        if ($child.AccessibleName -eq $Name -or ($child -is [System.Windows.Forms.ButtonBase] -and $child.Text -eq $Name)) { return $child }
+        $found = Get-ConfiguratorUIFormControl -Root $child -Name $Name
+        if ($null -ne $found) { return $found }
+    }
+}
+function Invoke-ConfiguratorUIFormClick {
+    # PerformClick не діє на непоказаній формі, тому подія піднімається напряму.
+    param($Control)
+    [void][System.Windows.Forms.Control].GetMethod('OnClick', [Reflection.BindingFlags]'Instance,NonPublic').Invoke($Control, @([EventArgs]::Empty))
+}
+function Invoke-ConfiguratorUIFormScenario {
+    param([hashtable]$Overrides = @{}, [Parameter(Mandatory = $true)][scriptblock]$Modal)
+    $directory = Join-Path $configuratorUIFormRoot ([guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($directory)
+    $lines = @("@{", '    configSchemaVersion = 2', "    'pathSettings.LIMSRoot' = '$((Join-Path $configuratorUIFormRoot 'LIMS').Replace("'", "''"))'")
+    foreach ($key in $Overrides.Keys) { $lines += "    '$key' = $($Overrides[$key])" }
+    [IO.File]::WriteAllText((Join-Path $directory 'BRAVO.local.config'), (($lines + '}') -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+    $configuratorUIForm.Messages.Clear(); $configuratorUIForm.Questions.Clear(); $configuratorUIForm.Answer = $false
+    $configuratorUIForm.Modal = $Modal
+    return Show-BRAVOConfiguratorMainForm -RuntimeRoot $root -ProductionConfigDirectory $directory
+}
+
+# --- Пресет питає згоди й показує «було -> стане»; відмова нічого не змінює ---
+$configuratorUIPresetSeen = @{}
+[void](Invoke-ConfiguratorUIFormScenario -Modal {
+    param($Form)
+    $combo = Get-ConfiguratorUIFormControl $Form 'Пресет'
+    $combo.SelectedIndex = $combo.Items.IndexOf('Локально + SMB')
+    $button = Get-ConfiguratorUIFormControl $Form 'Застосувати пресет'
+    Invoke-ConfiguratorUIFormClick $button
+    $configuratorUIPresetSeen.Question = [string]($configuratorUIForm.Questions -join '')
+    $configuratorUIPresetSeen.AfterNo = [bool](Get-ConfiguratorUIFormControl $Form 'Override: Копіювати архіви на SMB').Checked
+    $configuratorUIForm.Answer = $true
+    Invoke-ConfiguratorUIFormClick $button
+    $configuratorUIPresetSeen.AfterYes = [bool](Get-ConfiguratorUIFormControl $Form 'Override: Копіювати архіви на SMB').Checked
+    Invoke-ConfiguratorUIFormClick $button
+    $configuratorUIPresetSeen.Repeat = [string]($configuratorUIForm.Messages -join '')
+})
+Test-BRAVOCondition (
+    $configuratorUIPresetSeen.Question -match 'Копіювати архіви на SMB: ні → так' -and
+    $configuratorUIPresetSeen.Question -match 'SFTP глобально увімкнено: так → ні' -and
+    -not $configuratorUIPresetSeen.AfterNo -and $configuratorUIPresetSeen.AfterYes -and
+    $configuratorUIPresetSeen.Repeat -match 'нічого не змінить'
+) `
+    'ConfiguratorUI форма: пресет показує «було → стане» і діє лише після згоди' `
+    "Question=$($configuratorUIPresetSeen.Question) AfterNo=$($configuratorUIPresetSeen.AfterNo) AfterYes=$($configuratorUIPresetSeen.AfterYes) Repeat=$($configuratorUIPresetSeen.Repeat)"
+
+# --- BAZA без копії: зберегти можна лише з позначкою згоди ---
+$configuratorUIConsentSeen = @{ Consent = $false }
+$configuratorUIConsentModal = {
+    param($Form, $Owner)
+    if ($null -eq $Owner) {
+        Invoke-ConfiguratorUIFormClick (Get-ConfiguratorUIFormControl $Form 'Застосувати')
+        return
+    }
+    $confirm = Get-ConfiguratorUIFormControl $Form 'Застосувати'
+    $consent = Get-ConfiguratorUIFormControl $Form 'Я розумію наслідки й хочу зберегти саме так'
+    $configuratorUIConsentSeen.EnabledBefore = $confirm.Enabled
+    if ($configuratorUIConsentSeen.Consent -and $null -ne $consent) { $consent.Checked = $true }
+    $configuratorUIConsentSeen.EnabledAfter = $confirm.Enabled
+    return [System.Windows.Forms.DialogResult]::OK
+}
+$configuratorUIConsentStart = {
+    param($Form, $Owner)
+    if ($null -eq $Owner) { (Get-ConfiguratorUIFormControl $Form 'Override: SFTP глобально увімкнено').Checked = $true
+        (Get-ConfiguratorUIFormControl $Form 'Значення: SFTP глобально увімкнено').SelectedIndex = 1 }
+    & $configuratorUIConsentModal $Form $Owner
+}
+$configuratorUIConsentNo = Invoke-ConfiguratorUIFormScenario -Modal $configuratorUIConsentStart
+$configuratorUIConsentNoState = "$($configuratorUIConsentSeen.EnabledBefore)/$($configuratorUIConsentSeen.EnabledAfter)"
+$configuratorUIConsentSeen.Consent = $true
+$configuratorUIConsentYes = Invoke-ConfiguratorUIFormScenario -Modal $configuratorUIConsentStart
+Test-BRAVOCondition (
+    $configuratorUIConsentNoState -eq 'False/False' -and $configuratorUIConsentNo -eq 'Cancelled' -and
+    $configuratorUIConsentSeen.EnabledAfter -and $configuratorUIConsentYes -eq 'Applied'
+) `
+    'ConfiguratorUI форма: документи BAZA без копії зберігаються лише з явною згодою' `
+    "Без згоди: $configuratorUIConsentNoState -> $configuratorUIConsentNo; зі згодою: $($configuratorUIConsentSeen.EnabledAfter) -> $configuratorUIConsentYes; $($configuratorUIForm.Messages -join ' | ')"
+} finally {
+    if ($null -ne $configuratorUIFormRoot -and (Test-Path -LiteralPath $configuratorUIFormRoot)) { Remove-Item -LiteralPath $configuratorUIFormRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    # Підмінені функції зникають разом зі старим екземпляром модуля.
+    Import-Module (Join-Path $configuratorUIModuleRoot 'BRAVO.Configurator.UI.psm1') -Force
+}
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfiguratorUI/RealForm' } }

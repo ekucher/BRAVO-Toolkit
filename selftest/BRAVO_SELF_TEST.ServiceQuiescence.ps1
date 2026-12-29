@@ -52,6 +52,33 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             Set-BRAVOSelfTestQuiescenceStatePath -Path $Path
         } $quiescenceTestStatePath
 
+        # Maintenance: маркер обірваної реставрації. Живий власник (зокрема цей
+        # самий процес — повторний запуск з тієї ж консолі) блокування не знімає.
+        $suppressedReaderText = [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Maintenance\BRAVO.Maintenance.ServiceCycle.ps1'), [Text.Encoding]::UTF8)
+        $suppressedReader = & $quiescenceStateModule {
+            param($Source, $StatePath)
+            $ast = [Management.Automation.Language.Parser]::ParseInput($Source, [ref]$null, [ref]$null)
+            $definition = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq 'Get-BRAVOMaintenanceSuppressedMarker' })
+            if ($definition.Count -ne 1) { return 'функції немає' }
+            . ([scriptblock]::Create($definition[0].Extent.Text))
+            $services = @(@{ Name = 'BRAVO'; RestartIntent = $true })
+            $facts = @("відсутній=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))")
+            [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_MAINTENANCE' -Services $services)
+            $facts += "без suppressed=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))"
+            [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_DATA_RESTORE' -Services $services -LogFile 'C:\LOGS\r.log' -RestartSuppressed)
+            $own = Get-BRAVOMaintenanceSuppressedMarker
+            $facts += "цей процес=$($null -ne $own -and $own.Owner -ceq 'BRAVO_DATA_RESTORE' -and $own.Message.Contains('C:\LOGS\r.log'))"
+            $raw = [IO.File]::ReadAllText($StatePath)
+            [IO.File]::WriteAllText($StatePath, [regex]::Replace($raw, '"pid"\s*:\s*\d+', '"pid": 999999999'))
+            $facts += "мертвий власник=$($null -ne (Get-BRAVOMaintenanceSuppressedMarker))"
+            [IO.File]::Delete($StatePath)
+            $facts -join '; '
+        } $suppressedReaderText $quiescenceTestStatePath
+        Test-BRAVOCondition `
+            -Condition ($suppressedReader -ceq 'відсутній=False; без suppressed=False; цей процес=True; мертвий власник=True') `
+            -Name 'ServiceQuiescence/MaintenanceSuppressedMarkerReader' `
+            -Failure "маркер restartSuppressed має блокувати реставрацію незалежно від того, чи живий його власник; отримано: $suppressedReader"
+
         # #314 FR-3: профіль -RecoverServices пише маркер власником
         # BRAVO_MAINTENANCE_RECOVER — Write і Read (а отже Health watchdog і
         # Repair-BRAVOOrphanedServiceStartTypes) мають його визнавати.
@@ -116,6 +143,29 @@ function Set-BRAVOSelfTestQuiescenceStatePath {
             ) `
             -Name "ServiceQuiescence/SuppressKeepsOwnershipAndServices" `
             -Failure "Set-...RestartSuppressed має виставляти restartSuppressed=true, зберігаючи owner і services"
+
+        # Невдалий rollback DataRestore переписує маркер цією функцією: набір
+        # компонентів має лишитися, інакше відновлення лише MODEL зняло б захист,
+        # поки BLOG пошкоджений. 0, 1 і 2 компоненти; старий маркер - без поля.
+        $componentsAfterSuppress = & $quiescenceStateModule {
+            $path = Get-BRAVOServiceQuiescenceStatePath
+            $previous = [IO.File]::ReadAllText($path)
+            try {
+                @(foreach ($set in @(@{ Names = @() }, @{ Names = @('MODEL') }, @{ Names = @('MODEL', 'BLOG') })) {
+                    [void](Clear-BRAVOServiceQuiescenceState)
+                    [void](Write-BRAVOServiceQuiescenceState -Owner 'BRAVO_DATA_RESTORE' -Components $set.Names `
+                        -Services @(@{ Name = 'BRAVO'; RestartIntent = $true }) -LogFile 'C:\LOGS\restore.log')
+                    [void](Set-BRAVOServiceQuiescenceRestartSuppressed)
+                    $state = Read-BRAVOServiceQuiescenceState
+                    $field = $state.PSObject.Properties['components']
+                    [string]$state.restartSuppressed + ':' + $(if ($null -eq $field) { 'немає' } else { @($field.Value) -join '+' })
+                }) -join ' / '
+            } finally { [IO.File]::WriteAllText($path, $previous) }
+        }
+        Test-BRAVOCondition `
+            -Condition ($componentsAfterSuppress -ceq 'True:немає / True:MODEL / True:MODEL+BLOG') `
+            -Name "ServiceQuiescence/SuppressKeepsInterruptedComponents" `
+            -Failure "Set-...RestartSuppressed має зберігати components маркера: $componentsAfterSuppress"
 
         # Знеструмлення одразу після позначки: маркер має бути на диску ДО того,
         # як викликач почне змінювати модель, а незаписаний — зупинити його.

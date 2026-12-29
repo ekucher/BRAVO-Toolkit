@@ -9706,6 +9706,60 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
         -Name "Health/RelaunchQuotesPathsWithSpaces" `
         -Failure "-ConfigPath зі пробілами має передаватися одним argv у лапках, а не розпадатися на кілька елементів Start-Process -ArgumentList"
 
+    # UAC-перезапуск BRAVO_ARCHIV.ps1: AUTO-намір не стає явним -ConfigPath.
+    $archiveRuntimeTextForElevation = [IO.File]::ReadAllText(
+        (Join-Path $root 'modules\BRAVO.Archive\BRAVO.Archive.Runtime.ps1'),
+        [Text.Encoding]::UTF8
+    )
+    $archiveElevationBlock = @([Management.Automation.Language.Parser]::ParseInput($archiveRuntimeTextForElevation, [ref]$null, [ref]$null).FindAll({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -ceq '$newArchiveElevationArgument'
+            }, $true))
+    $archiveElevationCode = if ($archiveElevationBlock.Count -eq 1) {
+        [scriptblock]::Create($archiveElevationBlock[0].Right.Extent.Text.Trim().TrimStart('{').TrimEnd('}'))
+    } else { { 'блок $newArchiveElevationArgument не знайдено' } }
+    $archiveElevationTemplate = [regex]::Match(
+        [IO.File]::ReadAllText((Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.psm1'), [Text.Encoding]::UTF8),
+        "ArgumentsTemplate = '([^']+)'"
+    ).Groups[1].Value
+    $archiveElevationProbe = {
+        param($Template, $Explicit)
+        & $archiveElevationCode -ArgumentsTemplate $Template `
+            -ScriptPath 'C:\Program Files\BRAVO-Toolkit\BRAVO_ARCHIV.ps1' `
+            -ConfigPath 'C:\Program Files\BRAVO-Toolkit\BRAVO.config' -ConfigPathWasExplicit $Explicit
+    }
+    $archiveElevationAuto = & $archiveElevationProbe $archiveElevationTemplate $false
+    $archiveElevationExplicit = & $archiveElevationProbe $archiveElevationTemplate $true
+    $archiveElevationExpected = '-NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\BRAVO-Toolkit\BRAVO_ARCHIV.ps1"'
+    Test-BRAVOCondition `
+        -Condition ($archiveElevationAuto -ceq $archiveElevationExpected -and
+            $archiveRuntimeTextForElevation -match '-ConfigPathWasExplicit \$configPathWasExplicit\r?\n\s+if \(\$NoPause\)') `
+        -Name 'Archive/ElevationKeepsAutoConfigIntent' `
+        -Failure "UAC-перезапуск без -ConfigPath оператора не повинен його додавати: [$archiveElevationAuto]"
+    Test-BRAVOCondition `
+        -Condition ($archiveElevationExplicit -ceq ($archiveElevationExpected + ' -ConfigPath "C:\Program Files\BRAVO-Toolkit\BRAVO.config"')) `
+        -Name 'Archive/ElevationKeepsExplicitConfigPath' `
+        -Failure "явний -ConfigPath оператора має дійти до elevated-процесу: [$archiveElevationExplicit]"
+
+    # Кінцевий '\' у -RuntimeRoot інсталятора (Tab) не псує UAC і robocopy.
+    $installTextForTrailing = [IO.File]::ReadAllText((Join-Path $root 'deploy\Install-BRAVOServer.ps1'), [Text.Encoding]::UTF8)
+    $installTrailingModule = New-BRAVOSelfTestRuntimeModule `
+        -SourceText $installTextForTrailing `
+        -FunctionNames @('Remove-BRAVOInstallTrailingSeparator')
+    $installTrailingActual = @(& $installTrailingModule {
+        foreach ($path in @('C:\Program Files\BRAVO-Toolkit\', 'C:\Program Files\BRAVO-Toolkit', 'D:\', '')) {
+            '[' + (Remove-BRAVOInstallTrailingSeparator -Path $path) + ']'
+        }
+    }) -join ''
+    $installNormalizeIndex = $installTextForTrailing.IndexOf('$RuntimeRoot = Remove-BRAVOInstallTrailingSeparator')
+    Test-BRAVOCondition `
+        -Condition ($installTrailingActual -ceq '[C:\Program Files\BRAVO-Toolkit][C:\Program Files\BRAVO-Toolkit][D:\][]' -and
+            $installNormalizeIndex -gt 0 -and
+            $installNormalizeIndex -lt $installTextForTrailing.IndexOf('-Verb RunAs')) `
+        -Name 'Deploy/InstallTrimsTrailingSeparatorBeforeElevation' `
+        -Failure "Install-BRAVOServer.ps1 має прибрати кінцевий '\' до UAC: $installTrailingActual"
+
     # UAC Cancel: Win32Exception(1223) = ERROR_CANCELLED, інколи загорнутий.
     $uacCancelledDetected = & $healthElevationModule {
         try {
@@ -11058,25 +11112,25 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
     $operationsSafelyTotalCount = $operationsSafelyArchiveCount + $operationsSafelyHealthCount + $operationsSafelyMaintenanceCount
     Test-BRAVOCondition `
         -Condition (
-            $operationsSafelyArchiveCount -eq 4 -and
+            $operationsSafelyArchiveCount -eq 5 -and
             $operationsSafelyHealthCount -eq 3 -and
             $operationsSafelyMaintenanceCount -eq 1 -and
-            $operationsSafelyTotalCount -eq 8 -and
+            $operationsSafelyTotalCount -eq 9 -and
             # #448 (real regression, fixed): зовнішній null-check НА CALL
             # SITE лишається навмисно, попри дедуплікацію — PowerShell
             # обчислює ВСІ аргументи викову (включно з
             # $credentialSettings.Targets) ДО входу в
             # Send-BRAVOOperationsEventSafely, тож внутрішній null-check
             # обгортки НЕ рятує від обчислення аргументів, коли звітність
-            # вимкнена. 3 простих сайти Archive (з 4; четвертий — Main-
+            # вимкнена. 4 простих сайти Archive (з 5; п'ятий — Main-
             # fallback із власним Test-Path-гейтом, інша форма) і всі 3
             # Health-сайти мають зберегти літеральний зовнішній if.
-            ([regex]::Matches($archiveScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 3 -and
+            ([regex]::Matches($archiveScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 4 -and
             ([regex]::Matches($healthScriptText, [regex]::Escape('if ($null -ne $operationsReportingSettings) {'))).Count -eq 3
         ) `
         -Name 'OperationsHooks/NotificationCallSiteCountMatchesRecord' `
-        -Failure ("кількість викликів Send-BRAVOOperationsEventSafely мусить лишатися Archive=4/Health=3/" +
-            "Maintenance=1 (разом 8), і 3 простих сайти Archive + усі 3 Health-сайти мусять зберігати " +
+        -Failure ("кількість викликів Send-BRAVOOperationsEventSafely мусить лишатися Archive=5/Health=3/" +
+            "Maintenance=1 (разом 9), і 4 простих сайти Archive + усі 3 Health-сайти мусять зберігати " +
             "зовнішній 'if (`$null -ne `$operationsReportingSettings) {' (аргументи викову обчислюються " +
             "ДО входу в обгортку — внутрішній null-check сам не рятує); " +
             "фактично Archive=$operationsSafelyArchiveCount, Health=$operationsSafelyHealthCount, " +
@@ -14446,6 +14500,12 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                     $r.EmptyModelCount = Get-BRAVORestoreRollbackRetryCount -State (Read-BRAVORestoreState)
                     $noneClass = Get-BRAVORestoreAttemptFailureClass -RollbackStatus 'NONE' -HasCriticalChanges $false -IntegrityEstablished $true
                     $r.NoneClass = $noneClass
+                    # Два таймаути bravocmd обривають repair у різних місцях: набори
+                    # пошкоджених файлів різні, а клас і лічильник мають бути спільні.
+                    $r.InterruptedClasses = @(foreach ($damagedFile in 'ACT.000', 'DEPART.md') {
+                            Get-BRAVORestoreAttemptFailureClass -BravocmdExitCode 258 -RollbackStatus 'SUCCESS' -HasCriticalChanges $true -IntegrityEstablished $true -CriticalFiles @([pscustomobject]@{ File = $damagedFile; Missing = $true })
+                        }) -join '|'
+                    $r.StillRunningClass = Get-BRAVORestoreAttemptFailureClass -BravocmdExitCode 258 -RollbackStatus 'NONE' -HasCriticalChanges $false -IntegrityEstablished $false
                     $r.FailedRollbackClass = Get-BRAVORestoreAttemptFailureClass -RollbackStatus 'FAILED' -HasCriticalChanges $true -IntegrityEstablished $false
                     [pscustomobject]$r
                 } (Join-Path $retry438Root 'early') $retry438Slot
@@ -14453,6 +14513,8 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
                     -Condition (
                         $retry438Early.EmptyModelClass -ceq 'CLASS:EMPTY-MODEL' -and $retry438Early.EmptyModelCount -eq 2 -and
                         $retry438Early.NoneClass -ceq 'CLASS:BRAVOCMD-FAILED' -and
+                        $retry438Early.InterruptedClasses -ceq 'CLASS:BRAVOCMD-FAILED|CLASS:BRAVOCMD-FAILED' -and
+                        $retry438Early.StillRunningClass -ceq 'CLASS:INTEGRITY-NOT-ESTABLISHED' -and
                         $retry438Early.FailedRollbackClass -ceq 'CLASS:ROLLBACK-FAILED'
                     ) `
                     -Name "Maintenance/RestoreEarlyExitFailuresCountAsSameClass" `
@@ -15635,21 +15697,20 @@ $results['E_SnapshotNulled'] = ($null -eq $snapshotsE[0].SecureSecret)
 
         # Регресія: коли Maintenance.DailyAt не потрапляє у вікно Restore,
         # оператор має бути поінформований, що САМЕ цей нічний прогін не
-        # підхоплює пропущену реставрацію. Це вже НЕ WARNING (даний ризик
-        # закритий окремим daily Recovery-тригером на Restore.WindowStart —
-        # BRAVO_TASKS_INSTALL.ps1), тому рівень INFO і текст не повинні
-        # неправдиво стверджувати "лишається лише Recovery/boot".
+        # підхоплює пропущену реставрацію. Recovery-завдання має лише
+        # boot-тригер, тож текст не може обіцяти щоденного підхоплення.
         Test-BRAVOCondition `
             -Condition (
                 $maintenanceRestoreWindowText -match
                 '\$maintenanceDailyAtInsideRestoreWindow\s*=\s*\[TimeSpan\]::TryParse' -and
                 $maintenanceRestoreWindowText -match
                 'if\s*\(-not\s*\$maintenanceDailyAtInsideRestoreWindow\)' -and
-                $maintenanceRestoreWindowText.Contains('використовується daily Recovery-тригер') -and
+                $maintenanceRestoreWindowText.Contains('Автоматично її виконає лише boot-recovery після запуску сервера') -and
+                -not $maintenanceRestoreWindowText.Contains('daily Recovery-тригер') -and
                 -not $maintenanceRestoreWindowText.Contains('лишається лише Recovery/boot')
             ) `
             -Name 'Maintenance/WarnsWhenDailyMaintenanceOutsideRestoreWindow' `
-            -Failure 'коли Maintenance.DailyAt поза вікном Restore.WindowStart/WindowEnd, повідомлення має згадувати daily Recovery-тригер і не стверджувати, що лишається лише Recovery/boot (цей шлях уже покритий окремим щоденним тригером)'
+            -Failure 'коли Maintenance.DailyAt поза вікном Restore.WindowStart/WindowEnd, повідомлення має називати boot-recovery і не згадувати daily Recovery-тригер, якого немає'
 
         # Вивід зовнішнього інструмента на шляху ПОМИЛКИ не має писатися в
         # DEBUG: промислові розгортання працюють на INFO, і причина падіння
@@ -18542,6 +18603,14 @@ function Get-BRAVOForeignServiceQuiescenceContext {
     $probeForeignPresent = @($script:ProbeForeignRestartIntent).Count -gt 0
     return [pscustomobject]@{ Present = $probeForeignPresent; OwnerAlive = $false; Owner = $(if ($probeForeignPresent) { 'BRAVO_MAINTENANCE' } else { $null }); RestartSuppressed = [bool]$script:ProbeForeignRestartSuppressed; RestartIntentNames = @($script:ProbeForeignRestartIntent); HeldSnapshot = @() }
 }
+# Маркер з restartSuppressed на диску — той самий, що його описує контекст вище.
+# $script:ProbeSuppressedMarkerFromRead = N: маркер видно лише з N-го читання.
+function Read-BRAVOServiceQuiescenceState {
+    $script:ProbeMarkerReads = 1 + $(if ($null -ne (Get-Variable -Name ProbeMarkerReads -Scope Script -ErrorAction SilentlyContinue)) { $script:ProbeMarkerReads } else { 0 })
+    $probeVisibleFrom = Get-Variable -Name ProbeSuppressedMarkerFromRead -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    if (-not [bool]$script:ProbeForeignRestartSuppressed -or ($null -ne $probeVisibleFrom -and $script:ProbeMarkerReads -lt [int]$probeVisibleFrom)) { return $null }
+    return [pscustomobject]@{ owner = 'BRAVO_MAINTENANCE'; createdAt = '2026-01-04T21:00:00'; logFile = 'self-test.log'; restartSuppressed = $true }
+}
 function Set-BRAVOServiceQuiescenceRestartSuppressed { param([bool]$Suppressed) }
 function Enter-BRAVOMaintenanceOperationLock {
     Add-ProbeEvent 'LOCK-ENTER'
@@ -19476,7 +19545,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     $maintenanceStartModeOrphanIntent.ServicesStarted -and
                     $maintenanceStartModeOrphanIntent.MarkerCleared -and
                     $maintenanceStartModeSuppressedIntent.ProbeOk -and $maintenanceStartModeSuppressedIntent.StepOrderOk -and
-                    (@($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -like 'MARKER-NO-RESTART *' }) -join ',') -ceq 'MARKER-NO-RESTART BravoWeb' -and
+                    @($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -like 'MARKER-*' -or $_ -like 'NATIVE *' }).Count -eq 0 -and
                     @($maintenanceStartModeSuppressedIntent.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 0
                 ) `
                 -Name "Maintenance/StartModeOrphanRestartIntentSurvivesMarkerRewrite" `
@@ -19721,8 +19790,8 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
 
             # Restore-прогін: утримувана служба, зупинена на момент знімка, але
             # запущена до фази зупинки (до або після запису маркера), отримує
-            # намір перезапуску ДО зупинки й стартує у finally. Чужий маркер із
-            # restartSuppressed не скасовує намір служби, яка фактично працювала.
+            # намір перезапуску ДО зупинки й стартує у finally. За маркера з
+            # restartSuppressed служб не зупиняють і маркера не перезаписують.
             $maintenanceRestoreLate = & $maintenanceStartModeOutcome 'StartModeLateStartInitiallyStopped'
             $maintenanceRestoreLateAfterMarker = & $maintenanceStartModeOutcome 'StartModeLateAfterMarkerInitiallyStopped'
             $maintenanceRestoreLateSuppressed = & $maintenanceStartModeOutcome 'StartModeSuppressedLateStartInitiallyStopped'
@@ -19740,8 +19809,7 @@ $probeResult | Add-Member -NotePropertyName ProbeLeaks -NotePropertyValue @($pro
                     (& $maintenanceOrchestrationEventIndex $maintenanceRestoreLateAfterMarker.Events '^STOP BravoWeb$') -gt ([array]::LastIndexOf([string[]]$maintenanceRestoreLateAfterMarker.Events, 'MARKER-WRITE BRAVO,exchangAPI,BravoWeb')) -and
                     @($maintenanceRestoreLateAfterMarker.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 1 -and
                     $maintenanceRestoreLateSuppressed.ProbeOk -and $maintenanceRestoreLateSuppressed.StepOrderOk -and
-                    (& $maintenanceFinalMarkerNoRestart $maintenanceRestoreLateSuppressed.Events) -ceq '' -and
-                    @($maintenanceRestoreLateSuppressed.Events | Where-Object { $_ -ceq 'START BravoWeb' }).Count -eq 1 -and
+                    @($maintenanceRestoreLateSuppressed.Events | Where-Object { $_ -like 'MARKER-*' -or $_ -like 'STOP *' -or $_ -like 'START *' }).Count -eq 0 -and
                     $maintenanceRestoreLateAfterStop.ProbeOk -and $maintenanceRestoreLateAfterStop.StepOrderOk -and
                     $maintenanceRestoreLateAfterStopBarrierStop -gt (& $maintenanceOrchestrationEventIndex $maintenanceRestoreLateAfterStop.Events '^RESTORE-PHASE$') -and
                     $maintenanceRestoreLateAfterStopBarrierStop -gt ([array]::LastIndexOf([string[]]$maintenanceRestoreLateAfterStop.Events, 'MARKER-WRITE BRAVO,exchangAPI,BravoWeb')) -and
@@ -27222,6 +27290,14 @@ function Test-SevenZipArchiveIntegrity { BRAVO.ArchiveHelpers\Test-SevenZipArchi
         if (Enter-BRAVOSelfTestSection -Name 'Suite/DataRestore') { try {
         . (Join-Path $root 'selftest\BRAVO_SELF_TEST.DataRestore.ps1')
         } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Suite/DataRestore' } }
+    }
+    Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
+
+    if (Test-BRAVOSelfTestSuiteEnabled -Name 'DeployRollback') {
+        Enter-BRAVOSelfTestSuite -Name 'DeployRollback'
+        if (Enter-BRAVOSelfTestSection -Name 'Suite/DeployRollback') { try {
+        . (Join-Path $root 'selftest\BRAVO_SELF_TEST.DeployRollback.ps1')
+        } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Suite/DeployRollback' } }
     }
     Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
 

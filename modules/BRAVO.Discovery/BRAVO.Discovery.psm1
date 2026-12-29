@@ -3128,6 +3128,50 @@ function Get-BRAVOEffectiveSynchronizationConfiguration {
     }
 }
 
+function Get-BRAVOBazaComponentWithoutCopy {
+    # ЄДИНЕ правило «документи BAZA лишилися без жодної копії». Чиста функція:
+    # повертає компоненти з Get-BRAVOEffectiveSynchronizationConfiguration, для
+    # яких копія очікується, але за чинними значеннями не діє жоден канал
+    # (AnyEnabled = $false).
+    #
+    # Копія очікується, якщо хоча б один прапорець компонента ввімкнено:
+    #   - у чинних (сирих) componentSettings.Synchronization: оператор хоче
+    #     копію, але її вимкнув головний вимикач SFTP;
+    #   - або в канонічних дефолтах: копія BAZA APP увімкнена типово, тож її
+    #     зникнення завжди варте уваги.
+    # BAZA WWW типово вимкнена, тому на типовій конфігурації й після свідомого
+    # вимкнення обох її прапорців тривоги немає. Так само немає її, коли
+    # discovery підтвердив відсутність BAZA WWW на сервері (Presence = 'Absent';
+    # 'Error'/'Ambiguous' відсутності не доводять).
+    #
+    # Це не перевірка відповідності профілю інсталятора:
+    # Test-BRAVOConfiguratorBackupDestinationEffective порівнює значення з
+    # профілем, а тут питання одне — чи є хоч якась копія.
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$EffectiveSynchronization,
+        [Parameter(Mandatory = $true)][hashtable]$Synchronization,
+        [Parameter(Mandatory = $true)][hashtable]$DefaultSynchronization,
+        [string]$BazaWWWPresence
+    )
+
+    foreach ($component in @($EffectiveSynchronization.Components)) {
+        if ([bool]$component.AnyEnabled) { continue }
+        $localKey = [string]$component.Name + '_LOCAL'
+        $sftpKey = [string]$component.Name + '_SFTP'
+        $copyExpected = (ConvertTo-BRAVOSyncFlag $Synchronization[$localKey]) -or
+            (ConvertTo-BRAVOSyncFlag $Synchronization[$sftpKey]) -or
+            (ConvertTo-BRAVOSyncFlag $DefaultSynchronization[$localKey]) -or
+            (ConvertTo-BRAVOSyncFlag $DefaultSynchronization[$sftpKey])
+        if (-not $copyExpected) { continue }
+        if ([string]$component.Name -eq 'BAZA_WWW' -and $BazaWWWPresence -eq 'Absent') { continue }
+        [pscustomobject]@{
+            Name = [string]$component.Name
+            DisplayName = [string]$component.DisplayName
+        }
+    }
+}
+
 Export-ModuleMember -Function @(
     'Get-BRAVOServiceExecutablePath',
     'Get-BRAVOServiceInventory',
@@ -3148,6 +3192,7 @@ Export-ModuleMember -Function @(
     'Resolve-BRAVOEffectiveBackupRoot',
     'Get-BRAVOEffectiveStorageConfiguration',
     'Get-BRAVOEffectiveSynchronizationConfiguration',
+    'Get-BRAVOBazaComponentWithoutCopy',
     'Test-BRAVODiscoveryResult',
     'Test-BRAVODiscoveryComponentDrift',
     'Resolve-BRAVOBackupComponentScope',

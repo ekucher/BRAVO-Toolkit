@@ -284,6 +284,27 @@ try {
     Exit 30
 }
 
+# Scriptblock, а не функція: проба оркестрації self-test бере текст від
+# першої функції цього файлу.
+$newArchiveElevationArgument = {
+    # AUTO -> без -ConfigPath: elevated-процес сам повторить те саме рішення.
+    # Інакше типовий шлях став би «явним»: без BRAVO.config запуск завершився б
+    # кодом 30, а залишений від 5.2 файл виконався б без наміру оператора.
+    # EXPLICIT -> точний шлях оператора зберігається.
+    param(
+        [Parameter(Mandatory = $true)][string]$ArgumentsTemplate,
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [string]$ConfigPath,
+        [bool]$ConfigPathWasExplicit
+    )
+
+    $template = $ArgumentsTemplate
+    if (-not $ConfigPathWasExplicit) {
+        $template = $template.Replace(' -ConfigPath "{1}"', '')
+    }
+    return ($template -f $ScriptPath, $ConfigPath)
+}
+
 # Запит на підвищення дозволу виконання скрипта
 if ($requireAdministrator) {
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -297,7 +318,11 @@ if ($requireAdministrator) {
 
         $processInfo = New-Object System.Diagnostics.ProcessStartInfo
         $processInfo.FileName = $elevationSettings.PowerShellExecutable
-        $processInfo.Arguments = $elevationSettings.ArgumentsTemplate -f $EntryScriptPath, $configPath
+        $processInfo.Arguments = & $newArchiveElevationArgument `
+            -ArgumentsTemplate $elevationSettings.ArgumentsTemplate `
+            -ScriptPath $EntryScriptPath `
+            -ConfigPath $configPath `
+            -ConfigPathWasExplicit $configPathWasExplicit
         if ($NoPause) {
             $processInfo.Arguments += " -NoPause"
         }
@@ -4504,7 +4529,10 @@ function New-BRAVOBackupGenerationState {
         # Planned / NotInstalled / DisabledByConfig / Missing / Unknown.
         # Записується в manifest як доказ, що пропущений компонент
         # пропущено свідомо, а не загублено. $null — склад не обчислено.
-        [System.Collections.IDictionary]$ComponentScope
+        [System.Collections.IDictionary]$ComponentScope,
+        # Причина не-COMPLETE статусу рівня generation, коли самі компоненти
+        # успішні (Get-BRAVOArchiveInterruptedRestoreEvidence). $null — немає.
+        [object]$StatusReason
     )
 
     [pscustomobject]@{
@@ -4529,6 +4557,7 @@ function New-BRAVOBackupGenerationState {
         TransferResults = $null
         HealthResult = $null
         Status = $Status
+        StatusReason = $StatusReason
     }
 }
 
@@ -4604,6 +4633,16 @@ function Write-BRAVOBackupGenerationManifest {
     $componentScopeProperty = $GenerationState.PSObject.Properties['ComponentScope']
     if ($null -ne $componentScopeProperty -and $null -ne $componentScopeProperty.Value) {
         $manifest['componentScope'] = $componentScopeProperty.Value
+    }
+    # Необов'язкове поле: пишеться лише за наявності причини, тож звичайний
+    # manifest не змінюється, а споживачі статусу його ігнорують.
+    $statusReasonProperty = $GenerationState.PSObject.Properties['StatusReason']
+    if ($null -ne $statusReasonProperty -and $null -ne $statusReasonProperty.Value) {
+        $manifest['statusReason'] = [ordered]@{
+            code = [string]$statusReasonProperty.Value.Code
+            message = [string]$statusReasonProperty.Value.Message
+            markerOwner = [string]$statusReasonProperty.Value.MarkerOwner
+        }
     }
     # dev.14: generation manifest-и живуть у виділеному MANIFESTS\, а не
     # поруч з архівами — lifecycle прив'язаний до generation (retention
@@ -6842,6 +6881,118 @@ function Send-BRAVOPendingIncompatibleNameAlerts {
                 -DetectedUtc $pendingAlert.DetectedUtc
         } catch {
             Write-BRAVOLog -Component 'SFTP' -Message "Не вдалося підготувати сповіщення про несумісні імена $($pendingAlert.ComponentName): $($_.Exception.Message)" -Level "ERROR"
+        }
+    }
+}
+
+function Get-BRAVOArchiveInterruptedRestoreEvidence {
+    # Ознака того, що джерела MODEL/BLOG/BRAVOEXCH можуть бути частковими:
+    # Maintenance чи DataRestore не завершили зміну даних (маркер з
+    # restartSuppressed). Така generation не сміє стати
+    # COMPLETE, інакше її автоматично візьмуть DataRestore і
+    # BRAVO_RESTORE_TEST, а retention почне витісняти нею справжні копії.
+    # $null — ознаки немає (маркера немає або він без suppressed).
+    # Викликається лише під operation-lock, тому живий процес-власник нічого
+    # не скасовує: це закінчений прогін у ще відкритій консолі. Саме тому не
+    # Get-BRAVOForeignServiceQuiescenceContext, який таких власників не показує.
+    param([switch]$ReportInvalidMarker)
+
+    $markerPath = Get-BRAVOServiceQuiescenceStatePath
+    $state = Read-BRAVOServiceQuiescenceState
+    if ($null -eq $state) {
+        # Archive власного маркера не пише, тож наявний файл без стану —
+        # зіпсований або чужий (інший hostname). Рішення не змінює (як і в
+        # Health), але слід у журналі лишає; -Environmental — код завершення
+        # від цього не залежить.
+        if ($ReportInvalidMarker -and [IO.File]::Exists($markerPath)) {
+            Write-BRAVOLog -Component 'ARCHIVE' -Message (
+                "Маркер $markerPath є, але не читається або належить іншому серверу: " +
+                'чи не було перервано відновлення даних, перевірити не вдалося. Перевірте файл вручну'
+            ) -Level 'WARNING' -Environmental
+        }
+        return $null
+    }
+    if (-not [bool]$state.restartSuppressed) { return $null }
+
+    return [pscustomobject]@{
+        Code = 'InterruptedRestore'
+        MarkerOwner = [string]$state.owner
+        MarkerPath = [string]$markerPath
+        Message = "відновлення даних ($([string]$state.owner)) перервано або не завершено; дані MODEL/BLOG/BRAVOEXCH можуть бути частковими"
+    }
+}
+
+function Send-BRAVOArchiveInterruptedRestoreAlert {
+    # CRITICAL: копію створено з даних після незавершеного відновлення.
+    # Повторюється щопрогону, доки маркер на місці. Збій доставки лише
+    # логується; Operations-подія не залежить від гейта сповіщень.
+    param(
+        [Parameter(Mandatory = $true)][object]$Evidence,
+        [Parameter(Mandatory = $true)][string]$GenerationId,
+        [Parameter(Mandatory = $true)][string]$GenerationStatus
+    )
+
+    if ($NoSlack -or $script:notificationMode -eq 'none') {
+        Write-BRAVOLog -Component 'ARCHIVE' -Message 'Критичне сповіщення про копію після незавершеного відновлення не відправлено: сповіщення вимкнено параметрами запуску або конфігурацією' -Level 'WARNING'
+    } else {
+        try {
+            $archiveBuildIdText = if ([string]::IsNullOrWhiteSpace([string]$ScriptBuildId)) {
+                'невідома'
+            } else {
+                [string]$ScriptBuildId
+            }
+            $message = New-BRAVOOperatorNotificationMessage `
+                -Severity 'CRITICAL' `
+                -Operation 'BRAVO ARCHIVE — КОПІЯ З ДАНИХ ПІСЛЯ НЕЗАВЕРШЕНОГО ВІДНОВЛЕННЯ' `
+                -ActionText ('1) відновити дані за OPERATIONS.md, розділ про код 43; ' +
+                    "2) якщо маркер $([string]$Evidence.MarkerPath) лишився — видалити його; " +
+                    '3) запустити BRAVO_ARCHIV.ps1, щоб отримати придатну копію.') `
+                -ReasonLines @("Причина: $([string]$Evidence.Message)") `
+                -InstitutionName ([string]$backupMonitoring.InstitutionName) `
+                -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
+                -HostInformation (Get-HostInformation) `
+                -ResultLines @(
+                    "Generation ${GenerationId}: $GenerationStatus. Для відновлення за замовчуванням не використовується.",
+                    'Попередні придатні копії збережено, старі копії цим прогоном не видаляються.'
+                ) `
+                -Timestamp (Get-Date) `
+                -ProductName 'BRAVO Archive' `
+                -Version ([string]$ScriptVersion) `
+                -BuildId $archiveBuildIdText `
+                -LogPath ([string]$script:logFile) `
+                -LogLabel 'Журнал'
+            $delivery = Send-BRAVONotification `
+                -Severity 'CRITICAL' `
+                -Message $message `
+                -Provider $script:notificationProvider `
+                -NotificationMode $script:notificationMode `
+                -RoutingTable $backupMonitoring.NotificationRouting `
+                -CredentialTargets $backupMonitoring.NotificationCredentialTargets `
+                -TimeoutSeconds $script:notificationRequestTimeoutSeconds `
+                -SkipWhenEndpointUnavailable `
+                -PassThru
+            if ([bool]$delivery.Sent) {
+                Write-BRAVOLog -Component 'ARCHIVE' -Message "Критичне сповіщення про копію після незавершеного відновлення відправлено у $($script:notificationProviderDisplayName)" -Level 'INFO'
+            } else {
+                Write-BRAVOLog -Component 'ARCHIVE' -Message "Критичне сповіщення про копію після незавершеного відновлення не відправлено: $([string]$delivery.Reason)" -Level 'WARNING'
+            }
+        } catch {
+            Write-BRAVOLog -Component 'ARCHIVE' -Message "Не вдалося відправити критичне сповіщення про копію після незавершеного відновлення: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -Level 'ERROR'
+        }
+    }
+
+    if ($null -ne $operationsReportingSettings) {
+        try {
+            Send-BRAVOOperationsEventSafely `
+                -OperationsReportingSettings $operationsReportingSettings `
+                -CredentialTargets $credentialSettings.Targets `
+                -InstitutionCode ([string]$backupMonitoring.InstitutionCode) `
+                -Category 'backup' -Severity 'CRITICAL' `
+                -Component 'Archive' `
+                -Message "Копія ${GenerationId} ($GenerationStatus) не придатна для відновлення за замовчуванням: $([string]$Evidence.Message)" `
+                -Details @{ generationId = $GenerationId; status = $GenerationStatus; statusReasonCode = [string]$Evidence.Code; markerOwner = [string]$Evidence.MarkerOwner }
+        } catch {
+            Write-BRAVOLog -Component 'ARCHIVE' -Message "Не вдалося відправити подію в Operations: $(Protect-BRAVOLogSecret -Text $_.Exception.Message)" -Level 'WARNING'
         }
     }
 }
@@ -9477,6 +9628,16 @@ function Main {
         return
     }
 
+    # Перша з двох перевірок (друга — перед фіналізацією generation). Копія
+    # все одно створюється: вона потрібна як доказ стану даних.
+    $interruptedRestore = $null
+    if ($enabledArchives.Count -gt 0) {
+        $interruptedRestore = Get-BRAVOArchiveInterruptedRestoreEvidence -ReportInvalidMarker
+        if ($null -ne $interruptedRestore) {
+            Write-BRAVOLog -Component 'ARCHIVE' -Message "Копія цього прогону не отримає статус COMPLETE: $($interruptedRestore.Message) (маркер: $($interruptedRestore.MarkerPath))" -Level 'ERROR'
+        }
+    }
+
     # dev.16 (review round 3): План/dynamic Total нижче навмисно
     # розташовані ПІСЛЯ if ($SyncBAZA) { ...; return } вище, а не до
     # нього — -SyncBAZA це окремий, ізольований SFTP-only flow (BAZA_APP/
@@ -9773,7 +9934,7 @@ function Main {
         -Name 'Перевірка вільного місця' `
         -Status $(if ($archiveFreeSpaceResult.Success) { 'OK' } else { 'ERROR' }) `
         -Duration ((Get-Date) - $freeSpaceCheckStartedAt) `
-        -Details $archiveFreeSpaceReason
+        -Details $(if ($archiveFreeSpaceResult.Success) { $null } else { Get-BRAVODiskSpaceStepDetails -Results $archiveSpaceDecision.Results })
 
     if (-not $archiveFreeSpaceResult.Success) {
         Send-BRAVOArchiveFreeSpaceAlert `
@@ -10839,6 +11000,16 @@ function Main {
         } else {
             'INCOMPLETE'
         }
+        # Повторна перевірка: власник маркера міг загинути вже під час
+        # прогону. Ознака, знайдена на старті, не скасовується зникненням
+        # маркера — дані вже прочитано зі знімка.
+        if ($null -eq $interruptedRestore -and $enabledArchives.Count -gt 0) {
+            $interruptedRestore = Get-BRAVOArchiveInterruptedRestoreEvidence
+        }
+        if ($null -ne $interruptedRestore) {
+            $operationFailed = $true
+            if ($script:backupGenerationStatus -eq 'COMPLETE') { $script:backupGenerationStatus = 'INCOMPLETE' }
+        }
         # Windows PowerShell 5.1 binder кидає System.ArgumentException
         # ("Argument types do not match") для @($genericList). Явно
         # materialize List[object], перш ніж передавати результати у state.
@@ -10850,7 +11021,8 @@ function Main {
             -SnapshotSet $generationSnapshotSet `
             -Components $generationResultsArray `
             -Status $script:backupGenerationStatus `
-            -ComponentScope $(if ($null -ne $backupScope) { $backupScope.Components } else { $null })
+            -ComponentScope $(if ($null -ne $backupScope) { $backupScope.Components } else { $null }) `
+            -StatusReason $interruptedRestore
         if ($enabledArchives.Count -gt 0) {
             try {
                 $generationManifestPath = Write-BRAVOBackupGenerationManifest `
@@ -10886,6 +11058,12 @@ function Main {
         $generationFinalizationFailed = $true
         $generationFinalizationFailureReason = $_.Exception.Message
         $operationFailed = $true
+    }
+    if ($null -ne $interruptedRestore) {
+        Send-BRAVOArchiveInterruptedRestoreAlert `
+            -Evidence $interruptedRestore `
+            -GenerationId $generationId `
+            -GenerationStatus ([string]$script:backupGenerationStatus)
     }
     # Автоматичне створення й доповнення discovery baseline (рішення
     # власника 2026-10-01): лише після COMPLETE generation з чистою
@@ -10991,7 +11169,8 @@ function Main {
         }
     }
 
-    if ($enableLunchArchiveCleanup) {
+    # Після обірваного відновлення старі копії не видаляються зовсім.
+    if ($enableLunchArchiveCleanup -and $null -eq $interruptedRestore) {
         $effectiveLunchArchiveRetentionMonths = 2
         try {
             if ($null -ne $lunchArchiveRetentionMonths -and [int]$lunchArchiveRetentionMonths -gt 0) {
@@ -11604,7 +11783,7 @@ function Main {
         $script:processExitCode = Resolve-BRAVOExitCode `
             -InvalidConfiguration:(-not $sftpConfigurationValid -or -not $smbConfigurationValid -or -not $archiveConsistencyValid -or -not $systemAccessValid -or -not $discoveryBaselineValid) `
             -CredentialsUnavailable:(-not $archiveCredentialValid) `
-            -LocalArchiveFailed:($anyLocalArchiveFailed -or $generationFinalizationFailed) `
+            -LocalArchiveFailed:($anyLocalArchiveFailed -or $generationFinalizationFailed -or $null -ne $interruptedRestore) `
             -IntegrityTestFailed:$anyIntegrityTestFailed `
             -HashValidationFailed:$anyHashValidationFailed `
             -SftpFailed:([bool]$sftpStepFailed) `
@@ -11668,6 +11847,10 @@ function Main {
                 componentReasons = @(Get-BRAVOArchiveComponentReasons -Results $results)
             }
         }
+        if ($null -ne $interruptedRestore) {
+            $script:archiveFinalOperationsEventContext.Message += "; $($interruptedRestore.Message)"
+            $script:archiveFinalOperationsEventContext.Details['statusReasonCode'] = [string]$interruptedRestore.Code
+        }
     } catch {
         $script:archiveFinalOperationsEventContext = $null
         Write-Log "Не вдалося зібрати контекст фінальної події Operations: $($_.Exception.Message) — буде надіслано мінімальну подію" -Level "WARNING"
@@ -11722,6 +11905,8 @@ function Main {
         $summaryReason = Get-BRAVOArchiveGenerationFailureSummaryReason `
             -GenerationFinalizationFailed $generationFinalizationFailed `
             -GenerationFinalizationFailureReason $generationFinalizationFailureReason
+    } elseif ($null -ne $interruptedRestore) {
+        $summaryReason = "Generation: $($script:backupGenerationStatus). Причина: $($interruptedRestore.Message)"
     } elseif ($null -ne $firstFailedComponent) {
         $failedResult = $results[$firstFailedComponent.Type]
         # #560: класифікована причина (код + підказка) має пріоритет над
@@ -11999,6 +12184,16 @@ function Send-BRAVOArchiveFinalOperationsEvent {
             # актуальним результат попереднього прогону.
             $finalMessage = "Прогін BRAVO_ARCHIV завершився без зведення generation (код завершення $finalExitCode / $finalExitCodeName) — зупинка сталася до фінального етапу"
             $finalDetails = @{ earlyTermination = $true }
+            # Етапи називають причину зупинки (наприклад, який диск заповнено).
+            # Лише коли прогін зупинився саме на збійному етапі. Після краху
+            # (код 90) попередній збій етапу причиною зупинки не є.
+            $finalStepHistory = Get-Variable -Name BRAVOArchiveStepHistory -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+            if ($null -ne $finalStepHistory) {
+                $finalStages = $finalStepHistory.ToArray()
+                if ($finalExitCode -ne 90 -and $finalStages.Count -gt 0 -and [string]$finalStages[-1].status -eq 'ERROR') {
+                    $finalDetails['stages'] = $finalStages
+                }
+            }
         }
         $finalDetails['exitCode'] = $finalExitCode
         $finalDetails['exitCodeName'] = [string]$finalExitCodeName

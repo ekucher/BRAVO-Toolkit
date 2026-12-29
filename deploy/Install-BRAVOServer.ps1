@@ -478,6 +478,18 @@ if (-not (Test-Path -LiteralPath $script:StagingHelperPath -PathType Leaf)) {
 }
 . $script:StagingHelperPath
 
+function Remove-BRAVOInstallTrailingSeparator {
+    # Кінцевий '\' (його додає Tab) перед закривальною лапкою псує аргументи
+    # UAC-перезапуску й robocopy. Корінь диска лишається як є.
+    param([AllowNull()][AllowEmptyString()][string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+    $trimmed = $Path.TrimEnd('\', '/')
+    if ($trimmed.Length -eq 0 -or $trimmed.EndsWith(':')) { return $Path }
+    return $trimmed
+}
+$RuntimeRoot = Remove-BRAVOInstallTrailingSeparator -Path $RuntimeRoot
+$StagingRoot = Remove-BRAVOInstallTrailingSeparator -Path $StagingRoot
+
 # --- 0. Передумови ----------------------------------------------------------
 
 Write-Step '0. Передумови'

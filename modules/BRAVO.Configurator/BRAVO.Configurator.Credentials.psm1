@@ -109,9 +109,11 @@ function Invoke-BRAVOConfiguratorCredentialCheck {
         # "SFTP"), ніколи секрет; -Action Test не приймає й не читає
         # відкритих значень. Canonical назва параметра
         # BRAVO_CREDENTIALS_SETUP.ps1 — перевірено реальним прогоном.
+        # Start-Process у PS 5.1 з'єднує елементи пробілами без лапок: шлях
+        # комплекту з пробілом (C:\Program Files\...) лапкуємо самі.
         $processArgs = @(
             '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-            '-File', $scriptPath,
+            '-File', ('"{0}"' -f $scriptPath),
             '-Action', 'Test',
             '-Component', $Component
         )
@@ -201,7 +203,7 @@ function Invoke-BRAVOConfiguratorCredentialSetup {
 
     $process = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
         '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', $scriptPath,
+        '-File', ('"{0}"' -f $scriptPath),
         '-Action', 'Ensure',
         '-Component', $Component
     ) -NoNewWindow -PassThru -Wait

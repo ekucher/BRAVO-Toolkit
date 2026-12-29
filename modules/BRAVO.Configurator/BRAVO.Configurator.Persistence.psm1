@@ -486,6 +486,67 @@ function Test-BRAVOConfiguratorPostApplyVerification {
     }
 }
 
+function Resolve-BRAVOConfiguratorFailedReplace {
+    <#
+    .SYNOPSIS
+        Після невдалої заміни перевіряє, що насправді стало з
+        BRAVO.local.config, за потреби повертає його й описує фактичний стан.
+    .DESCRIPTION
+        [IO.File]::Replace зазвичай лишає цільовий файл на місці, але за
+        помилок 1176/1177 (ReplaceFile) він може зникнути: стара версія тоді
+        лежить під $ReplaceBackupPath. Повертається саме вона (зі своїми
+        правами), а якщо її немає — копія $BackupPath. Файл, що є на місці, не
+        перезаписується ніколи: його міг змінити хтось інший.
+    .OUTPUTS
+        Рядок для Reasons.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        # Порожньо — до запису файлу не було.
+        [AllowNull()][AllowEmptyString()][string]$ExpectedSha256,
+        [AllowNull()][AllowEmptyString()][string]$BackupPath,
+        [AllowNull()][AllowEmptyString()][string]$ReplaceBackupPath
+    )
+
+    $restoredFrom = ''
+    if (-not [IO.File]::Exists($Path)) {
+        if ([string]::IsNullOrEmpty($ExpectedSha256)) { return 'Файл не створено.' }
+        $restoreErrors = @()
+        foreach ($source in @($ReplaceBackupPath, $BackupPath)) {
+            if ([string]::IsNullOrEmpty($source) -or -not [IO.File]::Exists($source)) { continue }
+            try {
+                # Обидва методи відмовляють, якщо файл тим часом з'явився.
+                if ($source -eq $ReplaceBackupPath) { [IO.File]::Move($source, $Path) } else { [IO.File]::Copy($source, $Path) }
+                $restoredFrom = $source
+                break
+            } catch {
+                $restoreErrors += $_.Exception.Message
+            }
+        }
+        if (-not [IO.File]::Exists($Path)) {
+            return "КРИТИЧНО: $Path зараз ВІДСУТНІЙ, автоматично повернути його не вдалося ($($restoreErrors -join '; ')). Скопіюйте його вручну з $BackupPath до наступного запуску завдань."
+        }
+    }
+
+    try {
+        $currentSha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    } catch {
+        return "Файл $Path на місці, але перевірити його вміст не вдалося ($($_.Exception.Message)). Перевірте його вручну; копія до запису: $BackupPath"
+    }
+    if ([string]::IsNullOrEmpty($ExpectedSha256)) {
+        return "Файл $Path з'явився паралельно; Configurator його не змінював."
+    }
+    if ($currentSha256 -ine $ExpectedSha256) {
+        return "УВАГА: вміст $Path відрізняється від того, що був до запису. Перевірте його вручну; копія до запису: $BackupPath"
+    }
+    if ($restoredFrom) {
+        return "Під час заміни файл зник, його попередній вміст повернуто з $restoredFrom."
+    }
+    return 'Production файл НЕ змінено.'
+}
+
 function Invoke-BRAVOConfiguratorApply {
     <#
     .SYNOPSIS
@@ -654,13 +715,16 @@ function Invoke-BRAVOConfiguratorApply {
     }
 
     # Крок 12: atomic replace — write у temp У ТІЙ САМІЙ директорії (той
-    # самий том => Move-Item є атомарним rename, не copy+delete), потім
-    # Move-Item поверх продакшн-файлу.
+    # самий том), потім [IO.File]::Replace: права цільового файлу
+    # зберігаються, а за помилки він лишається на місці. Move-Item -Force тут
+    # не годиться: у PS 5.1 він спершу видаляє ціль, і якщо temp тримає інша
+    # програма, сервер лишається без BRAVO.local.config.
     $tempWritePath = "$productionConfigPath.tmp-$([Guid]::NewGuid().ToString('N'))"
+    $replaceBackupPath = "$tempWritePath.old"
     try {
         [IO.File]::WriteAllText($tempWritePath, $candidateText, (New-Object System.Text.UTF8Encoding($false)))
 
-        # Друга (вужча) race-перевірка безпосередньо перед Move-Item (P2-фікс
+        # Друга (вужча) race-перевірка безпосередньо перед заміною (P2-фікс
         # за результатами незалежного review): backup/серіалізація між
         # кроком 10 і сюди займають вимірюваний час, протягом якого файл
         # усе ще міг змінитися паралельно. Це НЕ замінює крок 10 (та
@@ -677,13 +741,23 @@ function Invoke-BRAVOConfiguratorApply {
             }
         }
 
-        Move-Item -LiteralPath $tempWritePath -Destination $productionConfigPath -Force -ErrorAction Stop
+        if ($ProductionBaseline.Present) {
+            [IO.File]::Replace($tempWritePath, $productionConfigPath, $replaceBackupPath)
+            Remove-Item -LiteralPath $replaceBackupPath -Force -ErrorAction SilentlyContinue
+        } else {
+            # Файлу не було: Move відмовляє, якщо він з'явився паралельно.
+            [IO.File]::Move($tempWritePath, $productionConfigPath)
+        }
     } catch {
+        $replaceError = $_.Exception.Message
+        $actualState = Resolve-BRAVOConfiguratorFailedReplace -Path $productionConfigPath `
+            -ExpectedSha256 $ProductionBaseline.BaselineHash -BackupPath $backupPath -ReplaceBackupPath $replaceBackupPath
         Remove-Item -LiteralPath $tempWritePath -Force -ErrorAction SilentlyContinue
+        if ([IO.File]::Exists($tempWritePath)) { $actualState += " Лишився тимчасовий файл, його можна видалити: $tempWritePath" }
         return [pscustomobject]@{
             Applied = $false
             Stage   = 'AtomicReplace'
-            Reasons = @("Не вдалося атомарно записати BRAVO.local.config: $($_.Exception.Message). Production файл НЕ змінено.")
+            Reasons = @("Не вдалося записати BRAVO.local.config: $replaceError $actualState")
         }
     }
 

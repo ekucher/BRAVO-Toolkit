@@ -654,11 +654,9 @@ try {
 }
 
 # ===== P2-A.1: hermetic AtomicReplace forced-failure (§Stage='AtomicReplace') =====
-# Crок 12 (Move-Item temp -> production) провалюється, якщо production-файл
+# Крок 12 (заміна production файлом temp) провалюється, якщо production-файл
 # відкритий БЕЗ FileShare.Delete — реальний, детермінований, без потреби у
-# test-only seam чи змінах Persistence-коду (перевірено окремим прототипом:
-# Move-Item -Force дійсно кидає "Cannot create a file when that file already
-# exists" на такому handle).
+# test-only seam чи змінах Persistence-коду.
 $configuratorAtomicReplaceRoot = Join-Path ([IO.Path]::GetTempPath()) `
     ("BRAVO_CONFIGURATOR_ATOMICREPLACE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($configuratorAtomicReplaceRoot)
@@ -699,6 +697,119 @@ try {
          "Reasons=$($persistApplyAtomicReplaceFailure.Reasons -join '; ')")
 } finally {
     Remove-Item -LiteralPath $configuratorAtomicReplaceRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Тимчасовий файл тримає інша програма (антивірус, резервне копіювання):
+# запис не вдається, але BRAVO.local.config мусить лишитися на місці з тим
+# самим вмістом. Файл займається з підміненого читання стану безпосередньо
+# перед заміною — там, де це стається насправді. Дочірня область: змінні блоку
+# не витрачають спільний $MaximumVariableCount (#163).
+& {
+    $caseRoot = Join-Path ([IO.Path]::GetTempPath()) ("BRAVO_CONFIGURATOR_REPLACE_SELF_TEST_{0}" -f [guid]::NewGuid().ToString('N'))
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $catalog = $configuratorSchemaCatalog
+    $newCase = {
+        param([string]$Name, [bool]$WithFile)
+        $directory = Join-Path $caseRoot $Name
+        [void][IO.Directory]::CreateDirectory($directory)
+        $path = Join-Path $directory 'BRAVO.local.config'
+        if ($WithFile) { [IO.File]::WriteAllText($path, (ConvertTo-BRAVOConfiguratorLocalConfigText -MergedOverrides @{ 'consoleSettings.ConsoleLevel' = 'ERROR' }), $utf8) }
+        $baseline = Get-BRAVOConfiguratorProductionOverrideState -RuntimeRoot $configuratorFixtureRuntimeRoot -ProductionConfigDirectory $directory
+        $model = Get-BRAVOConfiguratorModel -SchemaCatalog $catalog -DefaultConfig $configuratorDefaultConfig -LocalOverrides $baseline.Overrides
+        [pscustomobject]@{ Directory = $directory; Path = $path; Apply = @{
+                RuntimeRoot = $configuratorFixtureRuntimeRoot; ProductionConfigDirectory = $directory; SchemaCatalog = $catalog; ProductionBaseline = $baseline
+                Model = Set-BRAVOConfiguratorOverride -Model $model -Path 'consoleSettings.ConsoleLevel' -Value 'WARNING' } }
+    }
+    $leftovers = { param($Case) @(Get-ChildItem -LiteralPath $Case.Directory -Filter 'BRAVO.local.config.tmp-*') }
+    try {
+        $locked = & $newCase 'temp-locked' $true
+        $lockedBefore = [IO.File]::ReadAllText($locked.Path)
+        $hold = @{ Streams = @() }
+        & $configuratorPersistenceModule {
+            param($Hold)
+            $script:SelfTestReplaceHold = $Hold
+            $script:SelfTestReplaceOriginal = ${function:Get-BRAVOConfiguratorProductionOverrideState}
+            ${function:script:Get-BRAVOConfiguratorProductionOverrideState} = {
+                param([string]$RuntimeRoot, [string]$ProductionConfigDirectory)
+                foreach ($file in @([IO.Directory]::GetFiles($ProductionConfigDirectory, 'BRAVO.local.config.tmp-*'))) {
+                    $script:SelfTestReplaceHold.Streams += [IO.File]::Open($file, 'Open', 'Read', 'Read')
+                }
+                & $script:SelfTestReplaceOriginal -RuntimeRoot $RuntimeRoot -ProductionConfigDirectory $ProductionConfigDirectory
+            }
+        } $hold
+        try {
+            $lockedArguments = $locked.Apply
+            $lockedResult = & $configuratorPersistenceModule { param($Arguments) Invoke-BRAVOConfiguratorApply @Arguments } $lockedArguments
+        } finally {
+            foreach ($stream in $hold.Streams) { $stream.Dispose() }
+            & $configuratorPersistenceModule {
+                ${function:script:Get-BRAVOConfiguratorProductionOverrideState} = $script:SelfTestReplaceOriginal
+                Remove-Variable -Name SelfTestReplaceHold, SelfTestReplaceOriginal -Scope Script
+            }
+        }
+        $lockedText = [string]($lockedResult.Reasons -join ' ')
+        Test-BRAVOCondition (
+            @($hold.Streams).Count -eq 1 -and -not $lockedResult.Applied -and $lockedResult.Stage -eq 'AtomicReplace' -and
+            [IO.File]::Exists($locked.Path) -and [IO.File]::ReadAllText($locked.Path) -ceq $lockedBefore -and
+            $lockedText -match 'НЕ змінено' -and $lockedText -match 'Лишився тимчасовий файл'
+        ) `
+            'Configurator Persistence: тимчасовий файл зайнятий іншою програмою -> BRAVO.local.config лишається на місці без змін' `
+            "Утримань=$(@($hold.Streams).Count) Stage=$($lockedResult.Stage) Файл є=$([IO.File]::Exists($locked.Path)) Reasons=$lockedText"
+
+        # Успішна заміна: новий вміст, права файлу (без успадкування) збережено.
+        $kept = & $newCase 'acl' $true
+        $keptAcl = [IO.File]::GetAccessControl($kept.Path)
+        $keptAcl.SetAccessRuleProtection($true, $false)
+        $keptAcl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User, 'FullControl', 'Allow')))
+        [IO.File]::SetAccessControl($kept.Path, $keptAcl)
+        $keptSddl = [IO.File]::GetAccessControl($kept.Path).GetSecurityDescriptorSddlForm('Access')
+        $keptArguments = $kept.Apply
+        $keptResult = Invoke-BRAVOConfiguratorApply @keptArguments
+        $keptAfter = [IO.File]::GetAccessControl($kept.Path).GetSecurityDescriptorSddlForm('Access')
+        Test-BRAVOCondition (
+            $keptResult.Applied -and $keptAfter -ceq $keptSddl -and [IO.File]::ReadAllText($kept.Path) -match "'WARNING'" -and
+            [IO.File]::ReadAllText($keptResult.BackupPath) -match "'ERROR'" -and @(& $leftovers $kept).Count -eq 0
+        ) `
+            'Configurator Persistence: після запису права файлу ті самі, вміст новий, стара версія в .bak, зайвих файлів немає' `
+            "Applied=$($keptResult.Applied) Reasons=$($keptResult.Reasons -join ' ') До=$keptSddl Після=$keptAfter Зайві=$(@(& $leftovers $kept).Count)"
+
+        $first = & $newCase 'first' $false
+        $firstArguments = $first.Apply
+        $firstResult = Invoke-BRAVOConfiguratorApply @firstArguments
+        Test-BRAVOCondition (
+            $firstResult.Applied -and $null -eq $firstResult.BackupPath -and [IO.File]::ReadAllText($first.Path) -match "'WARNING'" -and
+            @([IO.Directory]::GetFiles($first.Directory)).Count -eq 1
+        ) `
+            'Configurator Persistence: перший запис створює файл, коли його ще не було' `
+            "Applied=$($firstResult.Applied) Reasons=$($firstResult.Reasons -join ' ')"
+
+        # Помилки ReplaceFile 1176/1177: цільового файлу вже немає. Повідомлення
+        # мусить відповідати тому, що насправді лежить на диску.
+        $stateFailures = @(foreach ($stateCase in @(
+                    @{ Name = 'intact'; Files = @{ T = 'old' }; After = 'old'; Text = 'НЕ змінено' }
+                    @{ Name = 'from-replace-backup'; Files = @{ O = 'old'; B = 'old' }; After = 'old'; Text = 'повернуто з .*\.old' }
+                    @{ Name = 'from-bak'; Files = @{ B = 'old' }; After = 'old'; Text = 'повернуто з .*\.bak' }
+                    @{ Name = 'lost'; Files = @{}; After = $null; Text = 'КРИТИЧНО.*ВІДСУТНІЙ' }
+                    @{ Name = 'foreign'; Files = @{ T = 'other'; B = 'old' }; After = 'other'; Text = 'УВАГА: вміст' }
+                    @{ Name = 'first-none'; Files = @{}; First = $true; After = $null; Text = 'Файл не створено' }
+                    @{ Name = 'first-foreign'; Files = @{ T = 'other' }; First = $true; After = 'other'; Text = 'з''явився паралельно' })) {
+                $stateDirectory = Join-Path $caseRoot $stateCase.Name
+                [void][IO.Directory]::CreateDirectory($stateDirectory)
+                $statePaths = @{ T = "$stateDirectory\c"; O = "$stateDirectory\c.old"; B = "$stateDirectory\c.bak" }
+                foreach ($key in $stateCase.Files.Keys) { [IO.File]::WriteAllText($statePaths[$key], $stateCase.Files[$key], $utf8) }
+                [IO.File]::WriteAllText("$stateDirectory\expected", 'old', $utf8)
+                $stateArguments = @{ Path = $statePaths.T; BackupPath = $statePaths.B; ReplaceBackupPath = $statePaths.O; ExpectedSha256 = (Get-FileHash -LiteralPath "$stateDirectory\expected" -Algorithm SHA256).Hash }
+                if ($stateCase.ContainsKey('First')) { $stateArguments.ExpectedSha256 = $null }
+                $stateText = & $configuratorPersistenceModule { param($Arguments) Resolve-BRAVOConfiguratorFailedReplace @Arguments } $stateArguments
+                $stateAfter = if ([IO.File]::Exists($statePaths.T)) { [IO.File]::ReadAllText($statePaths.T) } else { $null }
+                if ($stateText -notmatch $stateCase.Text -or $stateAfter -cne $stateCase.After) { "$($stateCase.Name): '$stateAfter' / $stateText" }
+            })
+        Test-BRAVOCondition ($stateFailures.Count -eq 0) `
+            'Configurator Persistence: після невдалої заміни зниклий файл повертається, чужий не чіпається, а повідомлення відповідає стану диска' `
+            ($stateFailures -join ' | ')
+    } finally {
+        Remove-Item -LiteralPath $caseRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # ===== P2-A.2: PostApplyVerification forced-mismatch (§Stage='PostApplyVerification') =====
@@ -887,6 +998,29 @@ Test-BRAVOCondition ($configuratorCredentialCheckResult.Status -in @('Found', 'M
     'Configurator Credentials: Invoke-BRAVOConfiguratorCredentialCheck повертає валідний статус без винятку (CI-гермет, не прив''язано до Found/Missing)' `
     "Status=$($configuratorCredentialCheckResult.Status) ExitCode=$($configuratorCredentialCheckResult.ExitCode) Reason=$($configuratorCredentialCheckResult.Reason)"
 
+# Комплект стоїть у C:\Program Files\BRAVO-Toolkit: шлях із пробілом мусить
+# дійти до powershell.exe одним аргументом. Заглушка замість реального
+# BRAVO_CREDENTIALS_SETUP.ps1 — Credential Manager не зачіпається.
+$configuratorSpacedRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO kit ' + [Guid]::NewGuid().ToString('N'))
+try {
+    [void][IO.Directory]::CreateDirectory($configuratorSpacedRoot)
+    [IO.File]::WriteAllText(
+        (Join-Path $configuratorSpacedRoot 'BRAVO_CREDENTIALS_SETUP.ps1'),
+        "param([string]`$Action, [string]`$Component)`r`nif (`$Component -cne 'SMB') { exit 9 }`r`nif (`$Action -ceq 'Test') { exit 0 }`r`nif (`$Action -ceq 'Ensure') { exit 5 }`r`nexit 9`r`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    $configuratorSpacedCheck = Invoke-BRAVOConfiguratorCredentialCheck -RuntimeRoot $configuratorSpacedRoot -Component 'SMB' -TimeoutSeconds 60
+    $configuratorSpacedSetup = Invoke-BRAVOConfiguratorCredentialSetup -RuntimeRoot $configuratorSpacedRoot -Component 'SMB'
+    Test-BRAVOCondition ($configuratorSpacedCheck.Status -ceq 'Found' -and $configuratorSpacedCheck.ExitCode -eq 0) `
+        'Configurator Credentials: перевірка креденшелів працює, коли шлях комплекту містить пробіл' `
+        "Status=$($configuratorSpacedCheck.Status) ExitCode=$($configuratorSpacedCheck.ExitCode) Reason=$($configuratorSpacedCheck.Reason)"
+    Test-BRAVOCondition ($configuratorSpacedSetup.ExitCode -eq 5) `
+        'Configurator Credentials: введення креденшелів запускається, коли шлях комплекту містить пробіл' `
+        "ExitCode=$($configuratorSpacedSetup.ExitCode)"
+} finally {
+    Remove-Item -LiteralPath $configuratorSpacedRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # ===== P1.6 Presets: чисті model-трансформації (не пишуть файл) =====
 
 $configuratorPresetBaseModel = Get-BRAVOConfiguratorModel -SchemaCatalog $configuratorSchemaCatalog -DefaultConfig $configuratorDefaultConfig -LocalOverrides @{}
@@ -972,10 +1106,8 @@ Test-BRAVOCondition (
     'Configurator Presets: LocalOnly НЕ виставляє override для BAZA_APP_SFTP/BAZA_WWW_SFTP' `
     "AppSftpOverridePresent=$($configuratorPresetLocalOnlyBazaAppSftp[0].OverridePresent) WwwSftpOverridePresent=$($configuratorPresetLocalOnlyBazaWwwSftp[0].OverridePresent)"
 
-# AC4: LocalPlusSMB регресія (критичний негативний тест) — застосування
-# LocalPlusSMB до моделі з ПОПЕРЕДНЬО виставленими BAZA-override НЕ
-# змінює їх. Немає BAZA-over-SMB transport у кодовій базі — вимкнення
-# BAZA_*_LOCAL тут осиротило б BAZA без жодного каналу синхронізації.
+# AC4: LocalPlusSMB не вимикає локальну копію BAZA (BAZA-over-SMB немає) і
+# не змінює сирі BAZA_*_SFTP: їх усе одно вимикає головний вимикач SFTP.
 $configuratorPresetSmbBazaBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.Synchronization.BAZA_APP_LOCAL' -Value $true
 $configuratorPresetSmbBazaBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetSmbBazaBase -Path 'componentSettings.Synchronization.BAZA_WWW_SFTP' -Value $true
 $configuratorPresetLocalPlusSmb = Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetSmbBazaBase -PresetName 'LocalPlusSMB'
@@ -985,7 +1117,7 @@ Test-BRAVOCondition (
     [bool]$configuratorPresetLocalPlusSmbBazaAppLocal[0].OverrideValue -eq $true -and
     [bool]$configuratorPresetLocalPlusSmbBazaWwwSftp[0].OverrideValue -eq $true
 ) `
-    'Configurator Presets: LocalPlusSMB НЕ змінює раніше виставлені BAZA-overrides (немає BAZA-over-SMB каналу)' `
+    'Configurator Presets: LocalPlusSMB лишає локальну копію BAZA і не змінює сирий BAZA_WWW_SFTP' `
     "BAZA_APP_LOCAL=$($configuratorPresetLocalPlusSmbBazaAppLocal[0].OverrideValue) BAZA_WWW_SFTP=$($configuratorPresetLocalPlusSmbBazaWwwSftp[0].OverrideValue)"
 
 # AC5: LocalPlusSFTP / LocalPlusSFTPAndSMB -> BAZA_APP_LOCAL=false,
@@ -1023,6 +1155,90 @@ $configuratorPresetSftpBothTwiceBazaWwwSftp = @($configuratorPresetSftpBothTwice
 Test-BRAVOCondition ([bool]$configuratorPresetSftpBothTwiceBazaWwwSftp[0].OverrideValue -eq $true) `
     'Configurator Presets: повторне застосування LocalPlusSFTPAndSMB — ідемпотентне для BAZA_WWW_SFTP' `
     "BAZA_WWW_SFTP=$($configuratorPresetSftpBothTwiceBazaWwwSftp[0].OverrideValue)"
+
+# Пресет мусить давати копії, які обіцяє його назва: рахується чинний стан
+# через справжній loader, а не самі прапорці. Старт — модель, де вивантаження
+# архіву на SFTP раніше вимкнули, а документи BAZA копіюються лише на SFTP.
+$configuratorCopyBase = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.SFTP.ArchiveUpload' -Value $false
+$configuratorCopyAfterSftp = Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyBase -PresetName 'LocalPlusSFTP'
+$configuratorCopyExpected = [ordered]@{
+    'LocalPlusSFTP'                = @{ Model = $configuratorCopyAfterSftp; Upload = $true; SmbCopy = $false }
+    'LocalPlusSFTPAndSMB'          = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyBase -PresetName 'LocalPlusSFTPAndSMB'); Upload = $true; SmbCopy = $true }
+    'LocalPlusSMB'                 = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB'); Upload = $false; SmbCopy = $true }
+    'LocalPlusSFTP->LocalPlusSMB'  = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyAfterSftp -PresetName 'LocalPlusSMB'); Upload = $false; SmbCopy = $true }
+    'LocalPlusSFTP->LocalOnly'     = @{ Model = (Invoke-BRAVOConfiguratorPreset -Model $configuratorCopyAfterSftp -PresetName 'LocalOnly'); Upload = $false; SmbCopy = $false }
+}
+$configuratorCopyFailures = @()
+foreach ($configuratorCopyCase in $configuratorCopyExpected.Keys) {
+    $configuratorCopyEntry = $configuratorCopyExpected[$configuratorCopyCase]
+    $configuratorCopyEffective = Invoke-BRAVOConfiguratorEffectiveComputation -RuntimeRoot $configuratorFixtureRuntimeRoot `
+        -CandidateOverrides (ConvertTo-BRAVOConfiguratorOverrideHashtable -Model $configuratorCopyEntry.Model)
+    $configuratorCopyUncovered = @($configuratorCopyEffective.bazaSyncEffective.Components | Where-Object { -not $_.AnyEnabled } | ForEach-Object { $_.Name })
+    if ([bool]$configuratorCopyEffective.storageEffective.SFTP.ArchiveUpload -ne $configuratorCopyEntry.Upload -or
+        [bool]$configuratorCopyEffective.storageEffective.SMB.ArchiveCopy -ne $configuratorCopyEntry.SmbCopy -or
+        $configuratorCopyUncovered.Count -gt 0) {
+        $configuratorCopyFailures += "${configuratorCopyCase}: ArchiveUpload=$($configuratorCopyEffective.storageEffective.SFTP.ArchiveUpload) ArchiveCopy=$($configuratorCopyEffective.storageEffective.SMB.ArchiveCopy) BAZA без копії=$($configuratorCopyUncovered -join ',')"
+    }
+}
+Test-BRAVOCondition ($configuratorCopyFailures.Count -eq 0) `
+    'Configurator Presets: кожен пресет справді дає копії архівів і BAZA у своїх напрямках (також після іншого пресета)' `
+    ($configuratorCopyFailures -join ' | ')
+
+# Компонент BAZA без жодної копії -> WARNING зі згодою, незалежно від пресета.
+# Матриця чистого правила: типова конфігурація й свідомо вимкнена BAZA WWW
+# тривоги не дають.
+Import-Module (Join-Path $root 'modules\BRAVO.Discovery\BRAVO.Discovery.psd1') -Force
+Import-Module (Join-Path $root 'modules\BRAVO.Configuration\BRAVO.Configuration.psd1') -Force
+$configuratorBazaDefaults = (Get-BRAVODefaultConfiguration).componentSettings.Synchronization
+$configuratorBazaCases = @(
+    @{ Name = 'типова'; Sftp = $true; Set = @{}; Presence = 'Present'; Expected = '' }
+    @{ Name = 'SFTP вимкнено'; Sftp = $false; Set = @{}; Presence = 'Present'; Expected = 'BAZA_APP' }
+    @{ Name = 'SFTP вимкнено, WWW хотіли в хмару'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Present'; Expected = 'BAZA_APP,BAZA_WWW' }
+    @{ Name = 'те саме, WWW на сервері немає'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Absent'; Expected = 'BAZA_APP' }
+    @{ Name = 'те саме, WWW не вдалося визначити'; Sftp = $false; Set = @{ BAZA_WWW_SFTP = $true }; Presence = 'Error'; Expected = 'BAZA_APP,BAZA_WWW' }
+    @{ Name = 'SFTP вимкнено, APP локально'; Sftp = $false; Set = @{ BAZA_APP_LOCAL = $true }; Presence = 'Present'; Expected = '' }
+    @{ Name = 'APP вимкнено обома прапорцями'; Sftp = $true; Set = @{ BAZA_APP_SFTP = $false }; Presence = 'Present'; Expected = 'BAZA_APP' }
+)
+$configuratorBazaFailures = @()
+foreach ($configuratorBazaCase in $configuratorBazaCases) {
+    $configuratorBazaSync = @{}
+    foreach ($configuratorBazaKey in $configuratorBazaDefaults.Keys) { $configuratorBazaSync[$configuratorBazaKey] = $configuratorBazaDefaults[$configuratorBazaKey] }
+    foreach ($configuratorBazaKey in $configuratorBazaCase.Set.Keys) { $configuratorBazaSync[$configuratorBazaKey] = $configuratorBazaCase.Set[$configuratorBazaKey] }
+    $configuratorBazaActual = @(Get-BRAVOBazaComponentWithoutCopy `
+        -EffectiveSynchronization (Get-BRAVOEffectiveSynchronizationConfiguration -Synchronization $configuratorBazaSync -GlobalSftpEnabled $configuratorBazaCase.Sftp) `
+        -Synchronization $configuratorBazaSync -DefaultSynchronization $configuratorBazaDefaults -BazaWWWPresence $configuratorBazaCase.Presence |
+        ForEach-Object { $_.Name }) -join ','
+    if ($configuratorBazaActual -ne $configuratorBazaCase.Expected) { $configuratorBazaFailures += "$($configuratorBazaCase.Name): '$configuratorBazaActual' замість '$($configuratorBazaCase.Expected)'" }
+}
+Test-BRAVOCondition ($configuratorBazaFailures.Count -eq 0) `
+    'Discovery/BazaComponentWithoutCopy: тривога лише там, де копія очікується, а жоден канал не діє' `
+    ($configuratorBazaFailures -join ' | ')
+
+$configuratorBazaOffModel = Set-BRAVOConfiguratorOverride -Model $configuratorPresetBaseModel -Path 'componentSettings.SFTP.Enabled' -Value $false
+$configuratorBazaOffModel = Update-BRAVOConfiguratorEffective -Model $configuratorBazaOffModel -RuntimeRoot $configuratorFixtureRuntimeRoot
+$configuratorBazaDefaultModel = Update-BRAVOConfiguratorEffective -Model $configuratorPresetBaseModel -RuntimeRoot $configuratorFixtureRuntimeRoot
+$configuratorBazaOffPreview = Get-BRAVOConfiguratorPreview -ModelBefore $configuratorBazaDefaultModel -ModelAfter $configuratorBazaOffModel
+$configuratorBazaDefaultPreview = Get-BRAVOConfiguratorPreview -ModelBefore $configuratorBazaDefaultModel -ModelAfter $configuratorBazaDefaultModel
+Test-BRAVOCondition (
+    @($configuratorBazaOffPreview.ConsentFindings).Count -eq 1 -and
+    [string]$configuratorBazaOffPreview.ConsentFindings[0].Path -eq 'componentSettings.Synchronization.BAZA_APP_LOCAL' -and
+    [string]$configuratorBazaOffPreview.ConsentFindings[0].Severity -eq 'WARNING' -and
+    @($configuratorBazaDefaultPreview.ConsentFindings).Count -eq 0
+) `
+    'Configurator Preview: вимкнений вручну SFTP лишає BAZA APP без копії -> потрібна згода; на типовій конфігурації згоди не треба' `
+    "Off=$(@($configuratorBazaOffPreview.ConsentFindings | ForEach-Object { $_.Path }) -join ',') Default=$(@($configuratorBazaDefaultPreview.ConsentFindings).Count)"
+
+# Перелік «було -> стане» перед пресетом: лише значення, що справді зміняться.
+$configuratorPresetChanges = @(Get-BRAVOConfiguratorPresetChange -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB')
+$configuratorPresetChangesText = @($configuratorPresetChanges | ForEach-Object { "$($_.Path):$($_.Before)->$($_.After)" } | Sort-Object) -join ' '
+$configuratorPresetRepeat = @(Get-BRAVOConfiguratorPresetChange -Model (Invoke-BRAVOConfiguratorPreset -Model $configuratorPresetBaseModel -PresetName 'LocalPlusSMB') -PresetName 'LocalPlusSMB')
+Test-BRAVOCondition (
+    $configuratorPresetChangesText -eq ('componentSettings.SFTP.Enabled:True->False componentSettings.SMB.ArchiveCopy:False->True ' +
+        'componentSettings.Synchronization.BAZA_APP_LOCAL:False->True componentSettings.Synchronization.BAZA_WWW_LOCAL:False->True') -and
+    $configuratorPresetRepeat.Count -eq 0
+) `
+    'Configurator Presets: перелік змін містить лише те, що зміниться; повторно — порожній' `
+    "Changes=$configuratorPresetChangesText Repeat=$($configuratorPresetRepeat.Count)"
 
 # ===== P1.8 Preview: семантичний diff =====
 

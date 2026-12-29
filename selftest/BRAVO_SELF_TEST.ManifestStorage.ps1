@@ -61,7 +61,9 @@ function Write-BRAVOLog {
 
         return [pscustomobject]@{
             GenerationId = $GenerationId
-            StartedAt = (Get-Date)
+            # [datetime]::Now, а не Get-Date: як і параметр [datetime] справжнього
+            # New-BRAVOBackupGenerationState, без ETS-обгортки в JSON.
+            StartedAt = [datetime]::Now
             SnapshotSetId = $null
             Status = 'COMPLETE'
             SnapshotCreatedAt = $null
@@ -103,6 +105,32 @@ function Write-BRAVOLog {
             ) `
             -Name "ManifestStorage/WriterWritesToManifestsRoot" `
             -Failure "Write-BRAVOBackupGenerationManifest має писати новий manifest у BackupRoot\MANIFESTS (створюючи каталог за потреби), а не в корінь BackupRoot"
+
+        # Причина статусу рівня generation: пишеться лише коли вона є, а
+        # справжній selector таку INCOMPLETE generation не обирає.
+        $reasonState = New-BRAVOManifestStorageTestGenerationState -GenerationId '20260810_120000'
+        $reasonState.Status = 'INCOMPLETE'
+        Add-Member -InputObject $reasonState -NotePropertyName StatusReason -NotePropertyValue ([pscustomobject]@{
+                Code = 'InterruptedRestore'; MarkerOwner = 'BRAVO_MAINTENANCE'; MarkerPath = 'x'; Message = 'self-test'
+            })
+        $reasonManifestPath = & $manifestWriterModule {
+            param($State, $BackupRoot)
+            Write-BRAVOBackupGenerationManifest -GenerationState $State -BackupRoot $BackupRoot
+        } $reasonState $writerTestRoot
+        $reasonManifest = [IO.File]::ReadAllText($reasonManifestPath) | ConvertFrom-Json
+        $plainManifest = [IO.File]::ReadAllText($writtenManifestPath) | ConvertFrom-Json
+        $reasonSelected = Get-BRAVORestoreGenerationManifest -BackupRoot $writerTestRoot
+        Test-BRAVOCondition `
+            -Condition (
+                $null -eq $plainManifest.PSObject.Properties['statusReason'] -and
+                $null -ne $reasonManifest.PSObject.Properties['statusReason'] -and
+                [string]$reasonManifest.statusReason.code -eq 'InterruptedRestore' -and
+                [string]$reasonManifest.statusReason.markerOwner -eq 'BRAVO_MAINTENANCE' -and
+                [string]$reasonSelected.Manifest.generationId -eq '20260809_120000'
+            ) `
+            -Name 'ManifestStorage/StatusReasonIsOptionalAndIncompleteIsNotSelected' `
+            -Failure "statusReason пишеться лише за наявності причини, а selector обирає попередню COMPLETE; обрано: $([string]$reasonSelected.Manifest.generationId)"
+        Remove-Item -LiteralPath $reasonManifestPath -Force
 
         $writerGenerationState.HealthResult = [pscustomobject]@{ Status = 'successful rewrite' }
         $rewrittenManifestPath = & $manifestWriterModule {

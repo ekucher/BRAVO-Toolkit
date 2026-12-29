@@ -185,6 +185,34 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
             '[void][IO.Directory]::CreateDirectory($ARC_DIR)'
         )
 
+        # Маркер обірваного прогону; BRAVO стоїть, решта служб працює.
+        $serviceRecoverySuppressedSeed = @(
+            '$script:ProbeServices = @{ ''BRAVO'' = ''Stopped''; ''exchangAPI'' = ''Running''; ''BravoWeb'' = ''Running'' }',
+            '$script:ProbeForeignRestartIntent = @(''BRAVO'')',
+            '$script:ProbeForeignRestartSuppressed = $true'
+        )
+        # Запланована (не примусова) реставрація.
+        $serviceRecoveryAutomaticSeed = @(
+            '$ForceRestore = $false',
+            '$script:ProbePreLockShould = $true',
+            '$script:ProbePreLockMissedDue = $true',
+            '$missedRestoreDue = $true',
+            '$preLockRestoreSnapshot = New-ProbeRestoreSnapshot -Kind ''Unchanged'' -Purpose ''PreLock'' -Should $true -MissedDue $true'
+        )
+        # Before-архів і bravocmd успішні: прогін доходить до деструктивної фази.
+        $serviceRecoveryDestructiveSeed = @(
+            '$script:ProbeNativeExitCodeByDescription = @{ ''Архівація моделі'' = 0; ''Виконання реставрації моделі'' = 0 }',
+            '$RestoreSmallFileThreshold = [pscustomobject]@{ InvalidValue = $null; ThresholdBytes = 1048576 }',
+            '$ARCH_NAME2 = ''self-test_after.mdz''',
+            '$MAIN_MODEL_FILE = Join-Path $MODEL_PATH ''self-test.md'''
+        )
+        $serviceRecoveryRetentionSeed = @(
+            '$script:ProbeServices = @{ ''BRAVO'' = ''Stopped''; ''exchangAPI'' = ''Running''; ''BravoWeb'' = ''Running'' }',
+            '$FAILED_ARCHIVE_RETENTION_DAYS = 30',
+            'function Get-BRAVORestoreArchiveMainFiles { param($Path, $ArchivePrefix) return @{ Failed = $false; Missing = $false; Files = @(''20260101_0100'', ''20260108_0100'' | ForEach-Object { [pscustomobject]@{ Name = "self-test_before_$_.mdz"; CreationTime = [datetime]''2026-01-01'' } }) } }',
+            'function Remove-OldRestoreArchives { param($Path, $ArchivePrefix, $KeepCount, $InvalidRetentionDays, [switch]$ReportOnly, $Outcome, [switch]$ProtectBeforeOnlySessions) Add-ProbeEvent "RETENTION ReportOnly=$([bool]$ReportOnly)" }'
+        )
+
         # Сценарії: ім'я -> рядки scenario-seed.ps1 (виконуються після seed проби).
         $serviceRecoveryScenarios = [ordered]@{
             # Усі служби працюють, Bis відкрито: повний цикл.
@@ -252,6 +280,46 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
                 '$restoreOnDisabledBravo = $true',
                 '$script:ProbeServices = @{ ''BRAVO'' = ''Stopped''; ''exchangAPI'' = ''Running''; ''BravoWeb'' = ''Running'' }'
             ))
+            # Маркер обірваної реставрації (restartSuppressed): реставрацію не
+            # починають, служб не чіпають, маркера не перезаписують і не знімають.
+            'SRForceRestoreSuppressedMarker' = @($serviceRecoveryForceRestoreSeed + $serviceRecoverySuppressedSeed)
+            'SRForceRestoreDisabledBravoSuppressedMarker' = @($serviceRecoveryForceRestoreSeed + $serviceRecoverySuppressedSeed + @(
+                '$script:ProbeStrayProcesses = @(''Bis'')',
+                '$BravoMaintenanceEnabled = $false',
+                '$BravoServiceDisabledBySystem = $true',
+                '$restoreOnDisabledBravo = $true'
+            ))
+            'SRNightlyRestoreSuppressedMarker' = @($serviceRecoveryForceRestoreSeed + $serviceRecoverySuppressedSeed + $serviceRecoveryAutomaticSeed)
+            'SRBootHoldSuppressedMarker' = @($serviceRecoveryForceRestoreSeed + $serviceRecoverySuppressedSeed + $serviceRecoveryAutomaticSeed + @(
+                '$RunMissedRestoreOnly = $true',
+                '$bootRestoreIgnoresWindow = $true'
+            ))
+            # Маркер з'явився після першої перевірки: before-архів не знімають.
+            'SRForceRestoreSuppressedBeforeArchive' = @($serviceRecoveryForceRestoreSeed + @(
+                '$script:ProbeForeignRestartSuppressed = $true',
+                '$script:ProbeSuppressedMarkerFromRead = 2'
+            ))
+            # Усі служби Disabled: власний suppressed-маркер пишеться і без зупинки служб.
+            'SRForceRestoreAllDisabledWritesMarker' = @($serviceRecoveryForceRestoreSeed + $serviceRecoveryDestructiveSeed + @(
+                '$BravoMaintenanceEnabled = $false',
+                '$BravoServiceDisabledBySystem = $true',
+                '$restoreOnDisabledBravo = $true',
+                '$exchangAPIServiceEnabled = $false',
+                '$BravoWebMaintenanceEnabled = $false',
+                '$script:ProbeServices = @{ ''BRAVO'' = ''Stopped''; ''exchangAPI'' = ''Stopped''; ''BravoWeb'' = ''Stopped'' }',
+                'function Write-BRAVOServiceQuiescenceState { param($Owner, $Services, $LogFile, [switch]$RestartSuppressed, $StartTypeSnapshot) Add-ProbeEvent ("MARKER-WRITE {0} intent={1} suppressed={2}" -f (@($Services)[0].Name), (@($Services)[0].RestartIntent), [bool]$RestartSuppressed) }'
+            ))
+            # bravocmd.exe не вдалося завершити: ні архіву, ні вимкнення, ні старту служб.
+            'SRBravocmdStillRunning' = @($serviceRecoveryForceRestoreSeed + $serviceRecoveryDestructiveSeed + @(
+                '$script:EnableArchiveAfterMaintenance = $true',
+                '$script:EnableAutoShutdown = $true',
+                'function Invoke-AutoShutdown { param($Timeout) Add-ProbeEvent ''AUTOSHUTDOWN''; return ''Scheduled'' }',
+                'function Invoke-BRAVOModelRestoreRecovery { param($BravocmdExitCode, $BravocmdStarted, $BravocmdExitConfirmed, $BravocmdProcessId) Add-ProbeEvent "RECOVERY started=$BravocmdStarted confirmed=$BravocmdExitConfirmed pid=$BravocmdProcessId"; return [pscustomobject]@{ RemovedByRepairCount = 0; CriticalCount = 0; MainModelValid = $false; RollbackStatus = ''NONE''; IntegrityEstablished = $false; HasCriticalChanges = $false; CriticalFiles = @(); FailureClass = '''' } }',
+                'function Invoke-CommandWithLog { param($Command, $Arguments, $Description, $TimeoutSeconds, $StandardInputText, [hashtable]$ProcessOutcome) Add-ProbeEvent "NATIVE $Description"; if ($null -eq $ProcessOutcome) { return 0 }; $ProcessOutcome.ExitConfirmed = $false; $ProcessOutcome.ProcessId = 4242; return 258 }'
+            ))
+            # Retention: сесій більше за ArchivesKeepCount, з маркером і без нього.
+            'SRRetentionSuppressedMarker' = @($serviceRecoveryRetentionSeed + $serviceRecoverySuppressedSeed)
+            'SRRetentionNoMarker' = @($serviceRecoveryRetentionSeed)
             # -ForceRestore, exchangAPI зупинена до прогону: #314 FR-2 — після
             # реставрації її теж запускають (раніше лишалась зупиненою).
             'SRForceRestoreExchangeStoppedBeforeRun' = @($serviceRecoveryForceRestoreSeed + @(
@@ -690,6 +758,64 @@ $script:ProbeRecoveryStatePath = Join-Path (Join-Path $probeWorkRoot 'state') 'B
             if ($null -eq $result -or $null -eq $result.PSObject.Properties['ExitCode']) { return $null }
             return [int]$result.ExitCode
         }
+
+        # Маркер обірваної реставрації: жоден шлях не починає нової, а слід аварії
+        # переживає прогін (маркера не пишуть і не знімають, служб не чіпають).
+        foreach ($srSuppressedCase in @(
+                @{ Scenario = 'SRForceRestoreSuppressedMarker'; ExitCode = 60; Level = 'ERROR'; Step = 'FAIL' },
+                @{ Scenario = 'SRForceRestoreDisabledBravoSuppressedMarker'; ExitCode = 60; Level = 'ERROR'; Step = 'FAIL' },
+                @{ Scenario = 'SRNightlyRestoreSuppressedMarker'; ExitCode = 10; Level = 'WARNING'; Step = 'SKIPPED' },
+                @{ Scenario = 'SRBootHoldSuppressedMarker'; ExitCode = 10; Level = 'WARNING'; Step = 'SKIPPED' })) {
+            $srSuppressedEvents = @(& $serviceRecoveryEvents $srSuppressedCase.Scenario)
+            $srSuppressedTouched = @($srSuppressedEvents | Where-Object { $_ -match '^(MARKER-|STOP|START |NATIVE |CLIENT-|HOLD |RESTORE-BEGIN)' })
+            Test-BRAVOCondition `
+                -Condition (
+                    (& $serviceRecoveryExitCode $srSuppressedCase.Scenario) -eq $srSuppressedCase.ExitCode -and
+                    $srSuppressedTouched.Count -eq 0 -and
+                    $srSuppressedEvents -ccontains "STEP 4/8 Реставрація моделі $($srSuppressedCase.Step)" -and
+                    @($srSuppressedEvents | Where-Object { $_ -like "LOG-$($srSuppressedCase.Level) *Реставрацію моделі не розпочато*OPERATIONS.md (код 43)*видаліть*BRAVO_SERVICE_QUIESCENCE.json*" }).Count -eq 1
+                ) `
+                -Name "ServiceRecovery/SuppressedMarkerBlocksRestore.$($srSuppressedCase.Scenario)" `
+                -Failure "за маркера restartSuppressed реставрація не починається (код $($srSuppressedCase.ExitCode)), маркер і служби недоторкані; код=$(& $serviceRecoveryExitCode $srSuppressedCase.Scenario), зайве: $($srSuppressedTouched -join ' | '); події: $($srSuppressedEvents -join ' || ')"
+        }
+        $srLateMarkerEvents = @(& $serviceRecoveryEvents 'SRForceRestoreSuppressedBeforeArchive')
+        Test-BRAVOCondition `
+            -Condition (
+                (& $serviceRecoveryExitCode 'SRForceRestoreSuppressedBeforeArchive') -eq 40 -and
+                @($srLateMarkerEvents | Where-Object { $_ -like 'NATIVE *' }).Count -eq 0 -and
+                @($srLateMarkerEvents | Where-Object { $_ -like 'LOG-ERROR *Реставрацію моделі не розпочато*' }).Count -eq 1
+            ) `
+            -Name 'ServiceRecovery/SuppressedMarkerRecheckedBeforeArchive' `
+            -Failure "маркер restartSuppressed, що з'явився після першої перевірки, має зупинити реставрацію до before-архіву; події: $($srLateMarkerEvents -join ' || ')"
+        $srAllDisabledEvents = @(& $serviceRecoveryEvents 'SRForceRestoreAllDisabledWritesMarker')
+        $srAllDisabledMarker = [array]::IndexOf($srAllDisabledEvents, 'MARKER-WRITE BRAVO intent=False suppressed=True')
+        $srAllDisabledBravocmd = [array]::IndexOf($srAllDisabledEvents, 'NATIVE Виконання реставрації моделі (self-test)')
+        Test-BRAVOCondition `
+            -Condition (
+                (& $serviceRecoveryExitCode 'SRForceRestoreAllDisabledWritesMarker') -eq 0 -and
+                $srAllDisabledMarker -ge 0 -and $srAllDisabledBravocmd -gt $srAllDisabledMarker -and
+                $srAllDisabledEvents -ccontains 'MARKER-CLEAR' -and
+                @($srAllDisabledEvents | Where-Object { $_ -like 'START *' }).Count -eq 0
+            ) `
+            -Name 'ServiceRecovery/ForceRestoreAllDisabledLeavesCrashTrace' `
+            -Failure "-ForceRestore, коли всі служби Disabled: suppressed-маркер має з'явитися до bravocmd.exe і зникнути після успіху; події: $($srAllDisabledEvents -join ' || ')"
+        $srStillRunningEvents = @(& $serviceRecoveryEvents 'SRBravocmdStillRunning')
+        Test-BRAVOCondition `
+            -Condition (
+                (& $serviceRecoveryExitCode 'SRBravocmdStillRunning') -eq 43 -and
+                $srStillRunningEvents -ccontains 'RECOVERY started=True confirmed=False pid=4242' -and
+                $srStillRunningEvents -ccontains 'RESTORE-ACCOUNTING CLASS:INTEGRITY-NOT-ESTABLISHED' -and
+                @($srStillRunningEvents | Where-Object { $_ -match '^(START |MARKER-CLEAR|AUTOSHUTDOWN|NATIVE Архівація моделі після)' -or $_ -like 'LOG-INFO Запуск скрипту BRAVO_ARCHIV*' }).Count -eq 0 -and
+                @($srStillRunningEvents | Where-Object { $_ -like 'LOG-WARNING BRAVO_ARCHIV не запущено: bravocmd.exe ще працює*' }).Count -eq 1
+            ) `
+            -Name 'ServiceRecovery/BravocmdStillRunningHoldsEverything' `
+            -Failure "bravocmd.exe ще працює: код 43, служби не стартують, маркер лишається, архіву й вимкнення сервера немає; код=$(& $serviceRecoveryExitCode 'SRBravocmdStillRunning'); події: $($srStillRunningEvents -join ' || ')"
+        $srRetentionHeld = @(& $serviceRecoveryEvents 'SRRetentionSuppressedMarker' | Where-Object { $_ -like 'RETENTION *' }) -join '|'
+        $srRetentionFree = @(& $serviceRecoveryEvents 'SRRetentionNoMarker' | Where-Object { $_ -like 'RETENTION *' }) -join '|'
+        Test-BRAVOCondition `
+            -Condition ($srRetentionHeld -ceq 'RETENTION ReportOnly=True' -and $srRetentionFree -ceq 'RETENTION ReportOnly=False') `
+            -Name 'ServiceRecovery/SuppressedMarkerKeepsRestoreArchives' `
+            -Failure "за маркера restartSuppressed архіви реставрації лише перевіряються, без маркера — звичайне видалення; отримано з маркером '$srRetentionHeld', без маркера '$srRetentionFree'"
 
         # (12) ТЗ §6 п. 7, FR-5: спроба нічного прогону рахується в state-файлі
         # незалежно від результату запуску (успіх і збій — по одній мітці).

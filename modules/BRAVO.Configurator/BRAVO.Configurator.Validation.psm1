@@ -11,9 +11,11 @@ function New-BRAVOConfiguratorValidationFinding {
     param(
         [Parameter(Mandatory = $true)][ValidateSet('INFO', 'WARNING', 'ERROR')][string]$Severity,
         [Parameter(Mandatory = $true)][string]$Path,
-        [Parameter(Mandatory = $true)][string]$Message
+        [Parameter(Mandatory = $true)][string]$Message,
+        # Зберегти можна лише після явної згоди оператора (вікно перегляду).
+        [switch]$RequiresConsent
     )
-    return [pscustomobject]@{ Severity = $Severity; Path = $Path; Message = $Message }
+    return [pscustomobject]@{ Severity = $Severity; Path = $Path; Message = $Message; RequiresConsent = [bool]$RequiresConsent }
 }
 
 function Test-BRAVOConfiguratorSMBArchiveConsistency {
@@ -88,6 +90,24 @@ function Test-BRAVOConfiguratorRawChildMasterMismatch {
     return $findings.ToArray()
 }
 
+function Test-BRAVOConfiguratorBazaWithoutCopy {
+    <#
+    .SYNOPSIS
+        WARNING зі згодою: компонент BAZA лишається без жодної копії. Правило
+        належить Get-BRAVOBazaComponentWithoutCopy (BRAVO.Discovery), сюди
+        приходить готова позначка від Update-BRAVOConfiguratorEffective.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][array]$Model)
+
+    foreach ($setting in $Model) {
+        if ($null -eq $setting.PSObject.Properties['DependencyState'] -or $null -eq $setting.DependencyState) { continue }
+        $displayName = [string]$setting.DependencyState.BazaWithoutCopy
+        New-BRAVOConfiguratorValidationFinding -Severity 'WARNING' -Path ([string]$setting.Path) -RequiresConsent `
+            -Message "Документи $displayName не копіюватимуться нікуди: ні в хмару, ні на цей сервер. Увімкніть локальну копію або копію в хмару."
+    }
+}
+
 function Invoke-BRAVOConfiguratorValidation {
     <#
     .SYNOPSIS
@@ -99,6 +119,7 @@ function Invoke-BRAVOConfiguratorValidation {
 
     $allFindings = New-Object System.Collections.Generic.List[object]
     foreach ($finding in (Test-BRAVOConfiguratorSMBArchiveConsistency -Model $Model)) { $allFindings.Add($finding) }
+    foreach ($finding in @(Test-BRAVOConfiguratorBazaWithoutCopy -Model $Model)) { $allFindings.Add($finding) }
     foreach ($finding in (Test-BRAVOConfiguratorRawChildMasterMismatch -Model $Model)) { $allFindings.Add($finding) }
 
     $severityRank = @{ 'ERROR' = 0; 'WARNING' = 1; 'INFO' = 2 }
@@ -117,5 +138,6 @@ Export-ModuleMember -Function @(
     'New-BRAVOConfiguratorValidationFinding',
     'Test-BRAVOConfiguratorSMBArchiveConsistency',
     'Test-BRAVOConfiguratorRawChildMasterMismatch',
+    'Test-BRAVOConfiguratorBazaWithoutCopy',
     'Invoke-BRAVOConfiguratorValidation'
 )

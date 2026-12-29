@@ -212,6 +212,12 @@ function Invoke-BRAVOConfiguratorEffectiveComputation {
             '        $snapshot[$name] = $null',
             '        if ($null -ne $variable) { $snapshot[$name] = $variable.Value }',
             '    }',
+            # Правило «BAZA без жодної копії» рахується тут, над справжніми
+            # глобальними значеннями loader-а (зокрема discovery), а не
+            # відтворюється в GUI.
+            '    Import-Module -Name (Join-Path $RuntimeRoot ''modules\BRAVO.Discovery\BRAVO.Discovery.psd1'') -ErrorAction Stop',
+            '    Import-Module -Name (Join-Path $RuntimeRoot ''modules\BRAVO.Configuration\BRAVO.Configuration.psd1'') -ErrorAction Stop',
+            '    $snapshot[''bazaWithoutCopy''] = @(Get-BRAVOBazaComponentWithoutCopy -EffectiveSynchronization $global:bazaSyncEffective -Synchronization $global:componentSettings.Synchronization -DefaultSynchronization (Get-BRAVODefaultConfiguration).componentSettings.Synchronization -BazaWWWPresence ([string]$global:bazaWWWDetection.Presence))',
             '    $snapshot | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $ResultJsonPath -Encoding UTF8',
             '} catch {',
             '    $errorDetail = [pscustomobject]@{ Message = $_.Exception.Message; ScriptStackTrace = $_.ScriptStackTrace }',

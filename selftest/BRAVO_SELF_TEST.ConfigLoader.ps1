@@ -3005,9 +3005,13 @@ try {
     $errorPath = Join-Path $workDir 'error.clixml'
     $stdoutPath = Join-Path $workDir 'stdout.log'
     $stderrPath = Join-Path $workDir 'stderr.log'
-    $processArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $childScriptPath,
-        '-RuntimeRoot', $root, '-ConfigRoot', $ConfigRoot, '-InvocationPath', $invocationPath,
-        '-OutputPath', $outputPath, '-ErrorPath', $errorPath)
+    # Start-Process у PS 5.1 з'єднує елементи пробілами без лапок: комплект у
+    # C:\Program Files\... інакше розпадається на кілька аргументів. Кінцеві
+    # '\' перед закриваючою лапкою подвоюються (CommandLineToArgvW).
+    $quotePath = { param([string]$Value) '"' + ([regex]::Replace($Value, '(\\*)$', '$1$1')) + '"' }
+    $processArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (& $quotePath $childScriptPath),
+        '-RuntimeRoot', (& $quotePath $root), '-ConfigRoot', (& $quotePath $ConfigRoot), '-InvocationPath', (& $quotePath $invocationPath),
+        '-OutputPath', (& $quotePath $outputPath), '-ErrorPath', (& $quotePath $errorPath))
     if (@($ProbeVariableName).Count -gt 0) {
         $processArgs += @('-ProbeVariableNames', ([string]::Join(',', @($ProbeVariableName))))
     }

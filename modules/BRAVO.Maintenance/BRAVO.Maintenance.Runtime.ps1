@@ -2693,8 +2693,12 @@ function Get-BRAVORestoreRollbackFingerprint {
 
 # Клас збою спроби за результатом Invoke-BRAVOModelRestoreRecovery.
 # Файлові збої -> fingerprint набору; решта -> причина.
+# Ненульовий код bravocmd.exe завжди веде до відкату, тож клас визначає він, а
+# не набір файлів: два таймаути обривають repair у різних місцях, набір щоразу
+# інший, і лічильник однакових невдач ніколи не дійшов би до ліміту.
 function Get-BRAVORestoreAttemptFailureClass {
     param(
+        [int]$BravocmdExitCode = 0,
         [AllowEmptyString()][string]$RollbackStatus = 'NONE',
         [bool]$HasCriticalChanges = $false,
         [bool]$IntegrityEstablished = $true,
@@ -2702,6 +2706,7 @@ function Get-BRAVORestoreAttemptFailureClass {
         [AllowEmptyString()][string]$FailureClass = ''
     )
     if ($RollbackStatus -ceq 'FAILED') { return 'CLASS:ROLLBACK-FAILED' }
+    if ($BravocmdExitCode -ne 0 -and $IntegrityEstablished) { return 'CLASS:BRAVOCMD-FAILED' }
     if ($HasCriticalChanges) {
         return (Get-BRAVORestoreRollbackFingerprint -CriticalFiles $CriticalFiles -FailureClass $FailureClass)
     }
@@ -7569,13 +7574,19 @@ function Restore-FromArchive {
             $script:restoreArchiveFailed = $true
             return 3
         }
+        $cleanupStarted = $false
         try {
             foreach ($child in @(Get-ChildItem -LiteralPath $Destination -Force -ErrorAction Stop)) {
+                $cleanupStarted = $true
                 Remove-Item -LiteralPath $child.FullName -Recurse -Force -ErrorAction Stop
             }
             Write-Log "Каталог MODEL очищено перед відкатом: $Destination" -Level "INFO"
         } catch {
-            $errorMsg = "Відкат скасовано: не вдалося очистити каталог MODEL перед розпакуванням: $($_.Exception.Message)"
+            $errorMsg = if ($cleanupStarted) {
+                "Відкат не завершено: каталог MODEL очищено не повністю, тож MODEL може бути частковою (частину файлів уже видалено, архів не розпаковано). Відновіть її вручну з before-архіву $ArchivePath. Причина: $($_.Exception.Message)"
+            } else {
+                "Відкат скасовано: не вдалося прочитати вміст каталогу MODEL перед очищенням, файли не видалялись. before-архів: $ArchivePath. Причина: $($_.Exception.Message)"
+            }
             Write-Log "ПОМИЛКА: $errorMsg" -Level "ERROR"
             Send-SlackAlert -Message $errorMsg -IsCritical
             $script:criticalErrorOccurred = $true
@@ -7602,6 +7613,9 @@ function Restore-FromArchive {
     } else {
         $exitDescription = Get-BRAVOSevenZipExitCodeDescription -ExitCode $exitCode
         $errorMsg = "Не вдалося відновити модель з архіву! Код 7-Zip: $exitCode — $exitDescription"
+        if ($CleanDestinationFirst) {
+            $errorMsg += ". Каталог MODEL уже очищено, тож MODEL може бути частковою; before-архів: $ArchivePath"
+        }
         Write-Log "ПОМИЛКА: $errorMsg" -Level "ERROR"
         Send-SlackAlert -Message $errorMsg -IsCritical
         $script:criticalErrorOccurred = $true
@@ -7621,17 +7635,23 @@ function Restore-FromArchive {
 # виконується завжди (незалежно від окремого прапорця -DisableSizeCheck,
 # що керує лише окремим кроком Check-MdFileSizes «.md > ліміт»).
 #
-# Рішення про відкат залежить ЛИШЕ від фактичного стану моделі
-# (HasCriticalChanges), а не від коду виходу bravocmd:
-#   - критичних змін немає  -> модель консистентна, відкат не потрібен
-#     (навіть якщо bravocmd перервано — модель не постраждала);
-#   - критичні зміни є       -> відкат із before-архіву (очистити→розпакувати)
-#     і повторна перевірка.
+# Незмінні розміри доводять цілісність ЛИШЕ після коду 0: перерваний repair
+# міг переписати сторінки файлів, не змінивши їхнього розміру. Тому:
+#   - bravocmd.exe ще працює (завершення не підтверджено) -> файли не чіпаємо
+#     взагалі: відкат змагався б із живим процесом за ту саму модель;
+#   - запустився і завершився з кодом, відмінним від 0 (зокрема таймаут) ->
+#     завжди відкат із before-архіву і повторна перевірка;
+#   - код 0 або процес не запустився -> відкат лише за критичних змін.
 # Повертає структурований результат; script-прапорці exit-коду/гейта
 # служб виставляє викликач за цим результатом.
 function Invoke-BRAVOModelRestoreRecovery {
     param(
         [int]$BravocmdExitCode,
+        # Чим закінчився запуск — див. Invoke-CommandWithLog -ProcessOutcome
+        # (код 258 сам по собі не розрізняє цих випадків).
+        [bool]$BravocmdStarted = $true,
+        [bool]$BravocmdExitConfirmed = $true,
+        [string]$BravocmdProcessId = '',
         [Parameter(Mandatory = $true)][string]$BeforeFile,
         [Parameter(Mandatory = $true)][string]$ModelPath,
         [AllowNull()][string]$MainModelRelativePath = $null,
@@ -7640,6 +7660,23 @@ function Invoke-BRAVOModelRestoreRecovery {
         [int]$MinSizeBytes = 2048,
         [long]$SmallFileThresholdBytes = 1048576
     )
+
+    if ($BravocmdStarted -and -not $BravocmdExitConfirmed) {
+        $errorMsg = "bravocmd.exe (PID $BravocmdProcessId) ще працює: його не вдалося завершити після збою чи таймауту. Відкат не виконувався, бо процес може далі змінювати MODEL. Завершіть процес, відновіть MODEL вручну з before-архіву $BeforeArchivePath і лише тоді запускайте служби BRAVO (OPERATIONS.md, код 43)."
+        Write-Log -Message "КРИТИЧНО: $errorMsg" -Level "ERROR"
+        Send-SlackAlert -Message $errorMsg -IsCritical
+        $script:criticalErrorOccurred = $true
+        return [PSCustomObject]@{
+            IntegrityEstablished = $false
+            RollbackStatus       = 'NONE'
+            HasCriticalChanges   = $false
+            RemovedByRepairCount = 0
+            CriticalCount        = 0
+            CriticalFiles        = @()
+            FailureClass         = ''
+            MainModelValid       = $false
+        }
+    }
 
     $compare = Compare-FileSizes `
         -BeforeFile $BeforeFile `
@@ -7650,9 +7687,14 @@ function Invoke-BRAVOModelRestoreRecovery {
 
     $rollbackStatus = 'NONE'
     $integrityEstablished = -not $compare.HasCriticalChanges -and $compare.MainModelValid
+    $repairInterrupted = $BravocmdStarted -and $BravocmdExitCode -ne 0
 
-    if ($compare.HasCriticalChanges) {
-        Write-Log -Message "Виявлено критичні зміни моделі після repair — відкат із before-архіву..." -Level "WARNING"
+    if ($compare.HasCriticalChanges -or $repairInterrupted) {
+        if ($compare.HasCriticalChanges) {
+            Write-Log -Message "Виявлено критичні зміни моделі після repair — відкат із before-архіву..." -Level "WARNING"
+        } else {
+            Write-Log -Message "bravocmd.exe завершився з кодом $BravocmdExitCode посеред зміни моделі; незмінні розміри файлів не доводять її цілісності — відкат із before-архіву..." -Level "WARNING"
+        }
         $rollbackExit = Restore-FromArchive `
             -ArchivePath $BeforeArchivePath `
             -Destination $ModelPath `
@@ -7714,10 +7756,22 @@ function Invoke-CommandWithLog {
         [array]$Arguments,
         [string]$Description,
         [int]$TimeoutSeconds = $NativeCommandTimeoutSeconds,
-        [AllowNull()][string]$StandardInputText = $null
+        [AllowNull()][string]$StandardInputText = $null,
+        # Код 258 означає і таймаут, і «процес не запустився», і «процес не
+        # вдалося завершити». Кому різниця важлива, передає hashtable:
+        #   Started       - процес запустився;
+        #   ExitConfirmed - процес точно не працює (зокрема не запускався);
+        #   ProcessId     - PID запущеного процесу або $null.
+        # Дочірні процеси команди тут не відстежуються.
+        [AllowNull()][hashtable]$ProcessOutcome = $null
     )
     
     Write-Log "$Description..." -Level "INFO"
+    if ($null -ne $ProcessOutcome) {
+        $ProcessOutcome['Started'] = $false
+        $ProcessOutcome['ExitConfirmed'] = $true
+        $ProcessOutcome['ProcessId'] = $null
+    }
     $process = $null
     $outputCapture = $null
     $commandStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -7773,12 +7827,14 @@ function Invoke-CommandWithLog {
         if (-not $completed) {
             try {
                 $process.Kill()
-                [void]$process.WaitForExit(5000)
             } catch {
                 Write-Log "Не вдалося завершити процес після таймауту: $($_.Exception.Message)" -Level "WARNING"
             }
+            # Чекаємо й після збою Kill(): він відмовляє і процесу, який саме
+            # завершується.
+            [void]$process.WaitForExit(5000)
             if (-not $process.HasExited) {
-                throw "${Description}: процес не завершився після таймауту"
+                throw "${Description}: процес (PID $($process.Id)) не завершився після таймауту"
             }
         }
 
@@ -7827,6 +7883,14 @@ function Invoke-CommandWithLog {
             }
         }
         if ($null -ne $process) {
+            # PowerShell не кидає винятків геттерів .NET, а повертає $null: Id
+            # порожній у процесу, що не запустився, а непрочитаний HasExited
+            # дає $false, тобто «завершення не підтверджено».
+            if ($null -ne $ProcessOutcome -and $process.Id) {
+                $ProcessOutcome['Started'] = $true
+                $ProcessOutcome['ProcessId'] = [int]$process.Id
+                $ProcessOutcome['ExitConfirmed'] = [bool]$process.HasExited
+            }
             $process.Dispose()
         }
     }
@@ -8630,6 +8694,8 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
     )
 
     Write-Log "Перевірка вільного місця на всіх локальних дисках..." -Level "DEBUG"
+    # Пояснення для кроку; без відповіді класифікатора місце не перевірено.
+    $script:BRAVOMaintenanceDiskSpaceDetails = 'місце не перевірено'
 
     try {
         # M10: активна write-heavy Maintenance-операція (Maintenance
@@ -8660,6 +8726,7 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
         if ($PSBoundParameters.ContainsKey('Drives')) { $classifierParams.Drives = $Drives }
         $classified = Invoke-BRAVODiskSpaceClassifier @classifierParams
         Write-BRAVODiskSpaceDecisionLog -Results $classified.Results -Logger { param($line) Write-Log $line -Level 'INFO' }
+        $script:BRAVOMaintenanceDiskSpaceDetails = Get-BRAVODiskSpaceStepDetails -Results $classified.Results
 
         foreach ($result in $classified.Results) {
             if ($result.Roles -contains 'HealthOnly' -and $result.CapacityState -eq 'Known') {
@@ -8693,6 +8760,7 @@ function Invoke-BRAVOMaintenanceDiskSpaceCheck {
         return $true
     }
     catch {
+        $script:BRAVOMaintenanceDiskSpaceDetails = 'місце не перевірено'
         $errorMsg = "Помилка перевірки місця: $($_.Exception.Message)"
         Write-Log "ПОМИЛКА: $errorMsg" -Level "ERROR"
         # В режимі "none" не відправляємо повідомлення
@@ -8779,7 +8847,8 @@ function Verify-Backup {
     return $valid
 }
 
-# Функція перевірки розмірів .md файлів
+# Функція перевірки розмірів .md файлів. Повертає пояснення для кроку: які
+# саме файли завеликі (до трьох найбільших) і яка межа; без таких — нічого.
 function Check-MdFileSizes {
     param(
         $MODEL_PATH,
@@ -8860,7 +8929,13 @@ function Check-MdFileSizes {
             'Повний перелік — у журналі BRAVO_MAINTENANCE.'
         )
         Write-Log $message -Level "WARNING"
-        Send-SlackAlert -Message ($largeMdAlertLines -join "`n") -IsCritical
+        $null = Send-SlackAlert -Message ($largeMdAlertLines -join "`n") -IsCritical
+
+        $detailParts = @($largeFiles | Sort-Object -Property Length -Descending | Select-Object -First 3 | ForEach-Object {
+                "$(Get-BRAVOModelRelativePath -FullName $_.FullName -RootPath $MODEL_PATH): $(Format-FileSize $_.Length)"
+            })
+        if ($largeFiles.Count -gt 3) { $detailParts += "ще файлів: $($largeFiles.Count - 3)" }
+        return (($detailParts + "межа: $(Format-FileSize $MAX_MD_FILE_SIZE)") -join '; ')
     } elseif ($oversizedFiles.Count -gt 0) {
         Write-Log "Усі великі файли .md виключені з контролю розміру налаштуваннями конфігурації." -Level "DEBUG"
     } else {
@@ -9911,15 +9986,15 @@ if ($BravoMaintenanceEnabled) {
         ) -Level "INFO"
     }
     if (-not $maintenanceDailyAtInsideRestoreWindow) {
-        # INFO, не WARNING: Recovery-таск має власний daily trigger саме на
-        # Restore.WindowStart (BRAVO_TASKS_INSTALL.ps1, New-BRAVOTaskDefinition),
-        # тому підхоплення пропущеної реставрації НЕ втрачається через
-        # розсинхронізацію Maintenance.DailyAt і вікна — лише не бере участі
-        # цей конкретний нічний прогін.
+        # Recovery-завдання має лише boot-тригер і лише на профілі робочого часу
+        # (Restore.BootRestoreMode="HoldServices"); на 24/7-профілі за такого
+        # розсинхрону пропущену реставрацію не підхоплює ніщо.
         Write-Log -Message (
             "Maintenance.DailyAt ($($schedulerSettings.Maintenance.DailyAt)) поза вікном Restore " +
             "$RestoreWindowStart-${RestoreWindowEnd}: підхоплення пропущеної реставрації цим нічним " +
-            "прогоном недоступне; використовується daily Recovery-тригер о $RestoreWindowStart і boot-recovery."
+            "прогоном недоступне. Автоматично її виконає лише boot-recovery після запуску сервера " +
+            "(Restore.BootRestoreMode=HoldServices); інакше перенесіть Maintenance.DailyAt у вікно Restore " +
+            "або запустіть -ForceRestore."
         ) -Level "INFO"
     }
 }
@@ -10028,11 +10103,12 @@ Write-BRAVOProgressPhase -Phase 'Перевірка вільного місця'
 $spaceCheckCriticalBefore = $script:criticalErrorOccurred
 $spaceCheckWarningsBefore = $script:BRAVOWarningCount
 $spaceCheckErrorsBefore = $script:BRAVOErrorLogCount
+$script:BRAVOMaintenanceDiskSpaceDetails = ''
 $spaceCheckResult = Invoke-BRAVOMaintenanceDiskSpaceCheck -ROOT_LIMS $ROOT_LIMS -ExcludedDrives $FREE_SPACE_EXCLUDED_DRIVES
 
 # Перевірка критичних помилок після перевірки місця
 if (-not $spaceCheckResult) {
-    Write-BRAVOMaintenanceStep -Name 'Перевірка вільного місця' -Status 'FAIL' -Details 'недостатньо місця'
+    Write-BRAVOMaintenanceStep -Name 'Перевірка вільного місця' -Status 'FAIL' -Details $script:BRAVOMaintenanceDiskSpaceDetails
     Write-Log -Message "Критична помилка перевірки місця. Завершення скрипта." -Level "ERROR"
     $diskPreflightExitCode = Get-BRAVOMaintenanceResolvedExitCode
     $script:maintenanceRuntimeExitCode = $diskPreflightExitCode
@@ -10071,7 +10147,8 @@ Write-BRAVOMaintenanceStep `
     -Name 'Перевірка вільного місця' `
     -Status (Get-BRAVOMaintenanceStepStatus `
         -CriticalBefore $spaceCheckCriticalBefore `
-        -WarningsBefore $spaceCheckWarningsBefore -ErrorsBefore $spaceCheckErrorsBefore)
+        -WarningsBefore $spaceCheckWarningsBefore -ErrorsBefore $spaceCheckErrorsBefore) `
+    -Details $script:BRAVOMaintenanceDiskSpaceDetails
 
 # ===== СТВОРЕННЯ НЕОБХІДНИХ ДИРЕКТОРІЙ =====
 # Перевіряємо, чи потрібно створювати будь-які директорії
@@ -10451,6 +10528,9 @@ $restoreCompletedAt = $null
 # не існувати (служба створює його асинхронно) — крок контролю діапазонів
 # ID використовує прапорець, щоб дочекатися файла замість false WARNING.
 $script:bravoServiceStartedThisRun = $false
+# true = bravocmd.exe не вдалося завершити: він може далі змінювати MODEL, тож
+# архів моделі після обслуговування і вимкнення сервера цей прогін пропускає.
+$script:restoreBravocmdStillRunning = $false
 
 try {
 # StartPending рахується як «працювала»: служба, що саме стартує на
@@ -10557,8 +10637,32 @@ if ($foreignQuiescenceContext.Present -and -not $foreignQuiescenceContext.OwnerA
         Write-Log -Message "Успадковано намір перезапуску служб від аварійно перерваного прогону $($foreignQuiescenceContext.Owner): $($inheritedRestartIntentNames -join ', ') — їх буде запущено після обслуговування (#349)" -Level "INFO"
     }
 }
-if ($foreignQuiescenceContext.Present -and $foreignQuiescenceContext.RestartSuppressed) {
-    $failedServicesAtStart = @(Revoke-BRAVOMaintenanceFailedServiceRestartIntent -FailedServices $failedServicesAtStart -RestartIntent $serviceWasRunning -Owner $foreignQuiescenceContext.Owner)
+# Слід реставрації, обірваної посеред зміни моделі. Доки оператор його не
+# прибере, цей прогін не починає реставрації (before-архів зняв би вже
+# пошкоджену копію) і не зупиняє та не запускає служб: для зупинки потрібен
+# власний ownership-маркер, а він перезаписав би цей слід і прибрав його в кінці.
+$suppressedQuiescenceMarker = Get-BRAVOMaintenanceSuppressedMarker
+$restoreBlockedBySuppressedMarker = $false
+if ($null -ne $suppressedQuiescenceMarker) {
+    $failedServicesAtStart = @(Revoke-BRAVOMaintenanceFailedServiceRestartIntent -FailedServices $failedServicesAtStart -RestartIntent $serviceWasRunning -Owner $suppressedQuiescenceMarker.Owner)
+    foreach ($serviceKey in @('Bravo', 'ExchangeApi', 'BravoWeb')) { $serviceWasRunning[$serviceKey] = $false }
+    if ($shouldRestore) {
+        $shouldRestore = $false
+        # Без реставрації немає підстав закривати BIS при Disabled BRAVO.
+        $restoreOnDisabledBravo = $false
+        $restoreBlockedBySuppressedMarker = $true
+        if ($ForceRestore) {
+            # Оператор просив саме реставрацію, і її не виконано: код 60.
+            Write-Log -Message "ПОМИЛКА: $($suppressedQuiescenceMarker.Message)" -Level "ERROR"
+            Send-SlackAlert -Message $suppressedQuiescenceMarker.Message -IsCritical
+            $script:criticalErrorOccurred = $true
+        } else {
+            # Решта обслуговування триває: той самий рівень, що й у
+            # попередження про утримані служби (HeldSuppressed) вище.
+            Write-Log -Message $suppressedQuiescenceMarker.Message -Level "WARNING"
+            Send-SlackAlert -Message $suppressedQuiescenceMarker.Message -Severity WARNING
+        }
+    }
 }
 
 # #360: lifecycle-контракт служб (склад маркера, утримання, намір
@@ -10589,7 +10693,7 @@ $serviceIntentPromotedAtStop = @{ Bravo = $false; ExchangeApi = $false; BravoWeb
 $script:maintenanceServiceStopAttempted = $false
 $lateStartedServiceNames = @()
 foreach ($managedService in $maintenanceManagedServices) {
-    if (-not $managedService.Enabled) { continue }
+    if (-not $managedService.Enabled -or $null -ne $suppressedQuiescenceMarker) { continue }
     # Нечитабельний стан тут не вважається активним (і не обриває прогін під
     # Set-StrictMode): фаза зупинки перечитує стан і обробляє збій як помилку.
     $managedServiceObject = Get-Service -Name $managedService.Name -ErrorAction SilentlyContinue
@@ -10826,6 +10930,10 @@ function Confirm-BRAVOMaintenanceServiceStopContract {
     )
     $serviceIntentPromotedAtStop[$Key] = $false
     if ([string]::IsNullOrEmpty($Status) -or $Status -eq 'Stopped') { return $false }
+    if ($null -ne $suppressedQuiescenceMarker) {
+        Write-Log -Message "Служба $Name у стані $Status — Maintenance її не зупиняє: чинний маркер обірваної реставрації (restartSuppressed) не можна перезаписати" -Level "WARNING"
+        return $false
+    }
     if ($Status -notin @('Running', 'StartPending', 'StopPending') -or
         ($Status -eq 'StopPending' -and -not $serviceWasRunning[$Key])) {
         # Призупинена (Paused/PausePending/ContinuePending) служба не
@@ -11075,6 +11183,10 @@ if ($bravoFilePhaseAllowed) {
                 Remove-Item -LiteralPath $beforeHashPath -Force -ErrorAction Stop
                 Write-Log "Видалено попередній hash-файл перед повторним створенням архіву: $beforeHashPath" -Level "WARNING"
             }
+            # Повторно, бо між першою перевіркою і цим місцем минають закриття
+            # BIS і зупинка служб. До плану бар'єра: той може записати маркер.
+            $preArchiveSuppressedMarker = Get-BRAVOMaintenanceSuppressedMarker
+            if ($null -ne $preArchiveSuppressedMarker) { throw $preArchiveSuppressedMarker.Message }
             # #297: жорстка перевірка ДО before-архіву. Служба, яку SCM
             # (Delayed Start) чи recovery action підняв після зупинки, до
             # утримання або попри його збій, зупиняється знову — архів іще
@@ -11225,11 +11337,30 @@ if ($bravoFilePhaseAllowed) {
                         $restoreAbortedByReopenedClient = $true
                         $exitCode = $null
                     }
-                    if ($quiescenceSuppressionReady -and $script:quiescenceMarkerWrittenThisRun) {
+                    if ($quiescenceSuppressionReady) {
                         try {
-                            [void](Set-BRAVOServiceQuiescenceRestartSuppressed)
+                            if ($script:quiescenceMarkerWrittenThisRun) {
+                                [void](Set-BRAVOServiceQuiescenceRestartSuppressed)
+                            } else {
+                                # -ForceRestore, коли зупиняти й утримувати нічого (усі служби
+                                # Disabled): маркера ще немає, а без нього обірвана реставрація
+                                # не лишила б сліду.
+                                $quiescenceServices = @(@{ Name = $BravoServiceName; RestartIntent = $false })
+                                [void](Write-BRAVOServiceQuiescenceState `
+                                    -Owner 'BRAVO_MAINTENANCE' `
+                                    -Services $quiescenceServices `
+                                    -LogFile ([string]$LOG_FILE) `
+                                    -RestartSuppressed)
+                                $script:quiescenceMarkerWrittenThisRun = $true
+                            }
                             $script:quiescenceMarkerSuppressedForRestore = $true
                         } catch {
+                            # Маркер, записаний саме тут, міг лягти на диск до збою:
+                            # модель не торкнута, тож сліду аварії лишати не можна
+                            # (Clear прибирає лише власний маркер).
+                            if (-not $script:quiescenceMarkerWrittenThisRun) {
+                                try { [void](Clear-BRAVOServiceQuiescenceState) } catch { Write-Log -Message "Не вдалося прибрати ownership-маркер: $($_.Exception.Message)" -Level "WARNING" }
+                            }
                             $quiescenceSuppressionReady = $false
                             $restoreAbortedBeforeDestructivePhase = $true
                             $exitCode = $null
@@ -11286,8 +11417,10 @@ if ($bravoFilePhaseAllowed) {
                         # Без суфікса продукту в описі: проєкт моделі може бути
                         # будь-яким (назва деривується з bravo.ini MODEL=), тож
                         # операторський підстатус показує фактичне ім'я моделі.
-                        $exitCode = Invoke-CommandWithLog -Command $BRAVOCMD_PATH -Arguments $restoreArgs -Description "Виконання реставрації моделі ($MODEL_NAME)"
+                        $bravocmdOutcome = @{ Started = $true; ExitConfirmed = $true; ProcessId = $null }
+                        $exitCode = Invoke-CommandWithLog -Command $BRAVOCMD_PATH -Arguments $restoreArgs -Description "Виконання реставрації моделі ($MODEL_NAME)" -ProcessOutcome $bravocmdOutcome
                         $restoreBravocmdExitCode = $exitCode
+                        $script:restoreBravocmdStillRunning = -not [bool]$bravocmdOutcome.ExitConfirmed
                     }
                 }
 
@@ -11307,7 +11440,9 @@ if ($bravoFilePhaseAllowed) {
                     $restoreBravocmdSucceeded = ($exitCode -eq 0)
                     if ($restoreBravocmdSucceeded) {
                         Write-Log -Message "bravocmd.exe завершено, код 0. Перевірка результату repair..." -Level "INFO"
-                    } else {
+                    } elseif (-not $bravocmdOutcome.Started) {
+                        Write-Log -Message "bravocmd.exe не запустився — модель він не змінював. Перевірка стану моделі..." -Level "WARNING"
+                    } elseif ($bravocmdOutcome.ExitConfirmed) {
                         Write-Log -Message "bravocmd.exe завершено з кодом $exitCode — реставрацію не підтверджено. Перевірка стану моделі..." -Level "WARNING"
                     }
 
@@ -11336,6 +11471,9 @@ if ($bravoFilePhaseAllowed) {
                     # виконується завжди (незалежно від -DisableSizeCheck).
                     $recovery = Invoke-BRAVOModelRestoreRecovery `
                         -BravocmdExitCode $exitCode `
+                        -BravocmdStarted ([bool]$bravocmdOutcome.Started) `
+                        -BravocmdExitConfirmed ([bool]$bravocmdOutcome.ExitConfirmed) `
+                        -BravocmdProcessId ([string]$bravocmdOutcome.ProcessId) `
                         -BeforeFile $SIZES_FILE `
                         -ModelPath $MODEL_PATH `
                         -MainModelRelativePath $mainModelRelativeHint `
@@ -11519,6 +11657,7 @@ if ($bravoFilePhaseAllowed) {
                         # лише уточнюється клас. Збій запису лічильника не
                         # змінює код завершення (43 лишається за restoreFailed).
                         $restoreFailureClass = Get-BRAVORestoreAttemptFailureClass `
+                            -BravocmdExitCode ([int]$restoreBravocmdExitCode) `
                             -RollbackStatus ([string]$restoreRollbackStatus) `
                             -HasCriticalChanges ([bool]$recovery.HasCriticalChanges) `
                             -IntegrityEstablished ([bool]$recovery.IntegrityEstablished) `
@@ -11640,7 +11779,7 @@ elseif ($BravoMaintenanceEnabled -or $restoreOnDisabledBravo) {
 # гілка ($shouldRestore, вище) її не надрукувала — з трьох причин,
 # які варто розрізняти в Details:
 # - вікно закрилося під час очікування lock/підготовки (Barrier 1) — було
-#   заплановано, безпечно відкладено, наступний daily Recovery повторить;
+#   заплановано, безпечно відкладено, наступний плановий прогін повторить;
 # - $shouldRestore було true, але службу BRAVO не вдалося зупинити —
 #   заплановане й невиконане, а не «не настав час»;
 # - $shouldRestore було false від самого початку — реставрація цього
@@ -11652,6 +11791,13 @@ elseif ($BravoMaintenanceEnabled -or $restoreOnDisabledBravo) {
 # номер [5/8], а Restore-SKIPPED зсувався на [6/8], міняючи затверджений
 # порядок місцями. Переміщено вище рендеру Logs, щоб порядок номерів
 # лишався стабільним у БУДЬ-якому сценарії.
+if ($restoreBlockedBySuppressedMarker) {
+    Write-BRAVOMaintenanceStep `
+        -Name 'Реставрація моделі' `
+        -Status $(if ($ForceRestore) { 'FAIL' } else { 'SKIPPED' }) `
+        -Details 'не розпочато: попередню реставрацію обірвано, MODEL не підтверджено (OPERATIONS.md, код 43)'
+    $restoreStepReported = $true
+}
 if (-not $restoreStepReported) {
     Write-BRAVOMaintenanceStep `
         -Name 'Реставрація моделі' `
@@ -11678,12 +11824,14 @@ $checkSizeErrorsBefore = $script:BRAVOErrorLogCount
 # dev.15: крок завжди рендериться (стабільна нумерація [N/8]) — SKIPPED
 # 'вимкнено', коли перевірку розмірів вимкнено, а не пропуск номера кроку.
 if ($script:BRAVOMaintenanceCheckSizeStepEnabled) {
-    Check-MdFileSizes -MODEL_PATH $MODEL_PATH -MAX_MD_FILE_SIZE $MAX_MD_FILE_SIZE -ExcludePatterns $MD_FILE_SIZE_EXCLUSIONS
+    $checkSizeDetails = [string](Check-MdFileSizes -MODEL_PATH $MODEL_PATH -MAX_MD_FILE_SIZE $MAX_MD_FILE_SIZE -ExcludePatterns $MD_FILE_SIZE_EXCLUSIONS |
+            Select-Object -Last 1)
     Write-BRAVOMaintenanceStep `
         -Name 'Перевірка розмірів .md' `
         -Status (Get-BRAVOMaintenanceStepStatus `
             -CriticalBefore $checkSizeCriticalBefore `
-            -WarningsBefore $checkSizeWarningsBefore -ErrorsBefore $checkSizeErrorsBefore)
+            -WarningsBefore $checkSizeWarningsBefore -ErrorsBefore $checkSizeErrorsBefore) `
+        -Details $checkSizeDetails
 } else {
     Write-BRAVOMaintenanceStep `
         -Name 'Перевірка розмірів .md' `
@@ -12860,6 +13008,12 @@ if ($COMPRESSED_LOG_DELETION_ENABLED -and $expiredCompressedLogCount -gt 0) {
 $restoreRetentionStateRead = Get-BRAVORestoreStateReadResult
 $restoreRetentionProtectBeforeOnly = Test-BRAVORestoreRetentionProtectionActive `
     -State $restoreRetentionStateRead.State -StateCorrupt ($restoreRetentionStateRead.Status -ceq 'Corrupt')
+# За чинного маркера обірваної реставрації before-архів може бути єдиною цілою
+# копією моделі: сесії лише перевіряються, жодну не видалено.
+if ($restoreArchiveDeleteCandidateGroups.Count -gt 0 -and $null -ne (Get-BRAVOMaintenanceSuppressedMarker)) {
+    $restoreArchiveDeleteCandidateGroups = @()
+    Write-Log -Message "Архіви реставрації не видаляються: діє маркер обірваної реставрації (restartSuppressed), before-архів може знадобитися для відновлення MODEL." -Level "INFO"
+}
 if ($BravoMaintenanceEnabled -and $restoreArchiveDeleteCandidateGroups.Count -gt 0 -and -not $restoreSessionUnsafeForRetention) {
     Remove-OldRestoreArchives `
         -Path $ARC_DIR `
@@ -12874,7 +13028,8 @@ if ($BravoMaintenanceEnabled -and $restoreArchiveDeleteCandidateGroups.Count -gt
     # #424: сесій ≤ ArchivesKeepCount — видаляти нічого, але придатність
     # сесій перевіряється щоночі з тією самою діагностикою (WARNING → exit
     # 10; немає жодної придатної точки → ERROR, exit 41). Без видалення.
-    Write-Log -Message "Retention архівів реставрації: сесій $restoreArchiveGroupCount ≤ ArchivesKeepCount $RESTORE_ARCHIVES_KEEP_COUNT — лише перевірка придатності, без видалення." -Level "DEBUG"
+    # Сюди ж потрапляє прогін за чинного маркера обірваної реставрації.
+    Write-Log -Message "Retention архівів реставрації: сесій $restoreArchiveGroupCount, ArchivesKeepCount $RESTORE_ARCHIVES_KEEP_COUNT — лише перевірка придатності, без видалення." -Level "DEBUG"
     Remove-OldRestoreArchives `
         -Path $ARC_DIR `
         -ArchivePrefix $ArchivePrefix `
@@ -12960,7 +13115,11 @@ $archiveWarningsBefore = $script:BRAVOWarningCount
 $archiveErrorsBefore = $script:BRAVOErrorLogCount
 $script:archiveOperationReported = $false
 $archiveOperationDetail = $null
-if ($script:EnableArchiveAfterMaintenance) {
+if ($script:EnableArchiveAfterMaintenance -and $script:restoreBravocmdStillRunning) {
+    # Резервна копія моделі, яку bravocmd.exe ще змінює, була б непридатною.
+    Write-Log -Message "BRAVO_ARCHIV не запущено: bravocmd.exe ще працює з MODEL" -Level "WARNING"
+    $archiveOperationDetail = 'не запущено: bravocmd.exe ще працює з MODEL'
+} elseif ($script:EnableArchiveAfterMaintenance) {
     # Дочірній BRAVO_ARCHIV сам захоплює той самий lock. Перед передачею
     # керування звільняємо maintenance-lock; служби вже повернуті до
     # початкового стану блоком finally вище.
@@ -13317,6 +13476,10 @@ Invoke-BRAVOMaintenanceOwnLogUpload
 # підсумок прогону ще не визначені).
 Invoke-BRAVOMaintenanceRuntimeLogSync
 
+if ($script:EnableAutoShutdown -and $script:restoreBravocmdStillRunning) {
+    Write-Log -Message "Автоматичне вимкнення сервера скасовано: bravocmd.exe ще працює з MODEL" -Level "WARNING"
+    $script:EnableAutoShutdown = $false
+}
 # ===== ВИКЛИК ФУНКЦІЇ АВТОМАТИЧНОГО ВИМКНЕННЯ (P2-6: після SFTP-вивантаження) =====
 # Свідомо ПІСЛЯ Send-BRAVOOwnLogFile/Dispose вище — фактичний shutdown.exe
 # і 60-секундний countdown НЕ повинні стартувати до того, як власний лог

@@ -13,6 +13,7 @@
         'Test-BRAVODiskSpaceEntity',
         'Resolve-BRAVODiskSpaceGroupDecision',
         'Invoke-BRAVODiskSpaceClassifier',
+        'Get-BRAVODiskSpaceStepDetails',
         'Write-BRAVODiskSpaceDecisionLog'
     )
     VariablesToExport = @()

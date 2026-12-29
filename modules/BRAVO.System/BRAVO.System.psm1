@@ -441,6 +441,9 @@ function Write-BRAVOServiceQuiescenceState {
         [Parameter(Mandatory = $true)][object[]]$Services,
         [string]$LogFile,
         [switch]$RestartSuppressed,
+        # Необов'язково: компоненти, які власник змінює (DataRestore). Після
+        # обриву показує, що саме треба відновити, перш ніж зняти маркер.
+        [string[]]$Components = @(),
         # #297: точні початкові start type служб, які власник тимчасово
         # переводить у Disabled на час restore (@{ Name; StartMode }).
         # Пишеться ДО зміни (write-ahead) — див. Suspend-BRAVOServiceAutostart.
@@ -499,6 +502,7 @@ function Write-BRAVOServiceQuiescenceState {
             [ordered]@{ Name = [string]$_.Name; StartMode = [string]$_.StartMode }
         })
     }
+    if ($Components.Count -gt 0) { $state['components'] = @($Components) }
     $temporaryStatePath = Join-Path $stateDirectory ('.BRAVO_SERVICE_QUIESCENCE_{0}.tmp' -f [guid]::NewGuid().ToString('N'))
     $backupStatePath = Join-Path $stateDirectory ('.BRAVO_SERVICE_QUIESCENCE_{0}.bak' -f [guid]::NewGuid().ToString('N'))
     $stateReplaced = $false
@@ -638,11 +642,16 @@ function Set-BRAVOServiceQuiescenceRestartSuppressed {
     $services = @($state.services | ForEach-Object {
         @{ Name = [string]$_.Name; RestartIntent = [bool]$_.RestartIntent }
     })
+    # Набір компонентів обірваного прогону: без нього наступне відновлення лише
+    # частини зняло б маркер, поки решта ще пошкоджена. Старий маркер набору не має.
+    $recordedComponents = $state.PSObject.Properties['components']
+    $components = @(if ($null -ne $recordedComponents) { @($recordedComponents.Value) | ForEach-Object { [string]$_ } })
     return Write-BRAVOServiceQuiescenceState `
         -Owner ([string]$state.owner) `
         -Services $services `
         -LogFile ([string]$state.logFile) `
         -RestartSuppressed `
+        -Components $components `
         -StartTypeSnapshot @($state.startTypeSnapshot)
 }
 
