@@ -497,4 +497,20 @@
     # адміністратором Operations, не є product-default):
     # 'credentialSettings.Targets.OperationsBootstrapSecret' = 'BRAVO_OPERATIONS_BOOTSTRAP_SECRET'
     # 'credentialSettings.Targets.OperationsApiKey' = 'BRAVO_OPERATIONS_API_KEY'
+
+    # =========================================================
+    # ЗВІТ ПРО ОНОВЛЕННЯ У BHUB (bhubSettings)
+    # =========================================================
+    # Вимкнено за замовчуванням. Токен сервера — лише в Credential Manager:
+    # BRAVO_CREDENTIALS_SETUP.ps1 -Action Set -Component BHub -StoreFor Both
+    # 'bhubSettings.Enabled' = $true
+    # 'bhubSettings.BaseUrl' = 'https://bhub.example.com'
+    # Скільки секунд чекати відповіді BHub:
+    # 'bhubSettings.RequestTimeoutSeconds' = 60
+    # Лише якщо UPGRADE лежить не в каталозі інсталяції:
+    # 'bhubSettings.UpgradeDirectories' = @('D:\LIMS\UPGRADE')
+    # Завдання BRAVO_BHUB_REPORT створює BRAVO_TASKS_INSTALL.ps1 лише при
+    # Enabled = $true; інтервал у годинах (1..24):
+    # 'schedulerSettings.BHubReport.RepeatEveryHours' = 4
+    # 'credentialSettings.Targets.BHubToken' = 'BRAVO_BHUB_TOKEN'
 }

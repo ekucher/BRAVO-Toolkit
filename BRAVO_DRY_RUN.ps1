@@ -486,6 +486,14 @@ function Get-RequiredCredentialDescriptors {
         })
     }
 
+    if (Test-SettingEnabled $bhubSettings.Enabled) {
+        [void]$descriptors.Add([pscustomobject]@{
+            Name = "Токен BHub"
+            Target = Get-ConfiguredTarget "BHubToken"
+            Kind = "BHubToken"
+        })
+    }
+
     $notificationMode = ([string]$bravoSettings.NotificationMode).Trim().ToLowerInvariant()
     if ($notificationMode -ne "none") {
         $provider = ([string]$bravoSettings.NotificationProvider).Trim().ToLowerInvariant()

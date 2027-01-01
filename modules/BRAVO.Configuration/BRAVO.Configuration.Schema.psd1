@@ -6,6 +6,7 @@
     FunctionsToExport = @(
         'Get-BRAVOConfigurationSchema',
         'Test-BRAVOConfigurationOverrideSchema',
+        'Remove-BRAVOBHubInvalidOverride',
         'Get-BRAVOConfigurationSchemaVersionContract',
         'Resolve-BRAVOConfigurationSchemaVersion',
         'Get-BRAVOConfigurationSchemaVersionDeclarationLine',

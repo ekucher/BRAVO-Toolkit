@@ -72,7 +72,7 @@ function Get-BRAVOTaskResultDescription {
 
 function Format-BRAVODiagnoseTaskNextRun {
     param(
-        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")]
+        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat", "BHubReport")]
         [string]$TaskType,
         $TaskSettings,
         $NextRunTime
@@ -507,8 +507,9 @@ try {
         BackupCatchUp = @('-NoPause', '-CatchUpMissedBackup')
         ServiceRecovery = @('-NoPause', '-RecoverServices')
         OperationsHeartbeat = @('-NoPause')
+        BHubReport = @('-NoPause')
     }
-    foreach ($taskType in @("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")) {
+    foreach ($taskType in @("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat", "BHubReport")) {
         $settings = $schedulerSettings[$taskType]
         if ($null -eq $settings -or -not [bool]$settings.Enabled) {
             Write-Host "[SKIP] ${taskType}: вимкнено в конфігурації" -ForegroundColor Gray

@@ -1684,7 +1684,7 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
         -Name "Authorization/RegistryCoversEveryCanonicalLeaf" `
         -Failure "авторизаційний реєстр мусить мати рівно один запис на кожен канонічний лист: відсутні=$($authMissingLeaves.Count) ($([string]::Join(', ', $authMissingLeaves))), осиротілі=$($authOrphanEntries.Count) ($([string]::Join(', ', $authOrphanEntries)))"
 
-    # --- Authorization/Exactly291CanonicalLeaves ---
+    # --- Authorization/Exactly297CanonicalLeaves ---
     # 278 -> 282 (#316, закриття клієнтів BIS перед реставрацією):
     # maintenanceSettings.Restore.ClientClose.{WaitMinutes,ReminderMinutes,
     # PollSeconds,ProcessNames} — чотири нові канонічні листи, усі
@@ -1725,10 +1725,14 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # рівно +3 ALLOW_SITE і +3 ALLOW_WITH_VALIDATOR, а не перерозподіл.
     # 290 -> 291: schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes
     # (інтервал heartbeat, ALLOW_SITE з нормалізацією в loader).
+    # 291 -> 297 (звіт у BHub): bhubSettings.{Enabled,BaseUrl,
+    # RequestTimeoutSeconds,UpgradeDirectories},
+    # credentialSettings.Targets.BHubToken і
+    # schedulerSettings.BHubReport.RepeatEveryHours — усі ALLOW_SITE.
     Test-BRAVOCondition `
-        -Condition ($authLeaves.Count -eq 291) `
-        -Name "Authorization/Exactly291CanonicalLeaves" `
-        -Failure "контракт фіксує рівно 291 канонічний лист (1 heartbeat + 271 Wave 2 + 6 BSYSTEM Operations 5.3.0 + 1 Restore.IntegritySmallFileThresholdBytes + 4 #316 ClientClose + 2 #364 LogSync + 5 #561 Exclusions + 1 #560 CloudPlaceholderPolicy); фактично отримано $($authLeaves.Count) — контракт і схема розійшлися, потребує повторного узгодження, а не мовчазної зміни очікуваного числа"
+        -Condition ($authLeaves.Count -eq 297) `
+        -Name "Authorization/Exactly297CanonicalLeaves" `
+        -Failure "контракт фіксує рівно 297 канонічних листів (6 BHub + 1 heartbeat + 271 Wave 2 + 6 BSYSTEM Operations 5.3.0 + 1 Restore.IntegritySmallFileThresholdBytes + 4 #316 ClientClose + 2 #364 LogSync + 5 #561 Exclusions + 1 #560 CloudPlaceholderPolicy); фактично отримано $($authLeaves.Count) — контракт і схема розійшлися, потребує повторного узгодження, а не мовчазної зміни очікуваного числа"
 
     # --- Authorization/AllClassesRecognized ---
     $authUnrecognizedClasses = @(@($authRegistry.Values) | ForEach-Object { [string]$_.Class } | Where-Object { $authKnownClasses -notcontains $_ } | Select-Object -Unique)
@@ -1781,15 +1785,16 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # Files): +1 ALLOW_WITH_VALIDATOR — backupConsistency.CloudPlaceholderPolicy.
     # Разом 28->34, TOTAL 284->290.
     # Heartbeat: +1 ALLOW_SITE (212->213), TOTAL 290->291.
+    # Звіт у BHub: +6 ALLOW_SITE (213->219), TOTAL 291->297.
     Test-BRAVOCondition `
         -Condition (
-            $authAllowSiteCount -eq 213 -and $authAllowValidatorCount -eq 34 -and
+            $authAllowSiteCount -eq 219 -and $authAllowValidatorCount -eq 34 -and
             $authDenyDerivedCount -eq 0 -and $authDenyCredentialCount -eq 0 -and
             $authDenySecurityCount -eq 6 -and $authDenyExecutionCount -eq 21 -and
             $authDenyInternalCount -eq 17
         ) `
         -Name "Authorization/ClassCountsMatchContract" `
-        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(213) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(34) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
+        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(219) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(34) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
 
     # --- Authorization/EveryValidatorIdentifierResolves ---
     # Кожен ALLOW_WITH_VALIDATOR-запис мусить посилатись на валідатор,

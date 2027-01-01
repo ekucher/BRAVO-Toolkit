@@ -2539,6 +2539,7 @@ try {
         "BRAVO_TASKS_UNINSTALL.ps1",
         "BRAVO_TASKS_DIAGNOSE.ps1",
         "BRAVO_RESTORE_TEST.ps1",
+        "BRAVO_BHUB_REPORT.ps1",
         "BRAVO_SELF_TEST.ps1"
     )
     foreach ($fileName in $helperEntryPoints) {
@@ -5375,6 +5376,7 @@ if ($r.StateUpdated -and -not [IO.File]::Exists($PassedPath)) { exit 0 } else { 
             (Resolve-BRAVOExitCode -HashValidationFailed) -eq 42 -and
             (Resolve-BRAVOExitCode -SftpFailed) -eq 50 -and
             (Resolve-BRAVOExitCode -SmbFailed) -eq 51 -and
+            (Resolve-BRAVOExitCode -BHubFailed) -eq 52 -and
             (Resolve-BRAVOExitCode -MaintenanceFailed) -eq 60 -and
             (Resolve-BRAVOExitCode -HealthCritical) -eq 70 -and
             (Resolve-BRAVOExitCode -InternalError) -eq 90 -and
@@ -32327,7 +32329,8 @@ $FAILED_ARCHIVE_RETENTION_DAYS = 30
     # визначення могло б оголошуватись invalid у Diagnose.
     Test-BRAVOCondition `
         -Condition (
-            $tasksDiagnoseTextForRuntime.Contains('@("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")') -and
+            $tasksDiagnoseTextForRuntime.Contains('@("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat", "BHubReport")') -and
+            $tasksDiagnoseTextForRuntime.Contains("BHubReport = @('-NoPause')") -and
             $tasksDiagnoseTextForRuntime.Contains("ServiceRecovery = @('-NoPause', '-RecoverServices')") -and
             $tasksDiagnoseTextForRuntime.Contains('function Test-BRAVOScheduledTaskDefinition') -and
             $tasksDiagnoseTextForRuntime.Contains('BAZASync      = @(''-NoPause'', ''-SyncBAZA'')') -and
@@ -33119,6 +33122,13 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
             Settings = @{ StartAt = "08:30"; RepeatEveryHours = 2 }
             NextRunTime = [datetime]"2026-08-09T08:30:00"
             Expected = "09.08.2026 08:30"
+        },
+        [pscustomobject]@{
+            Name = "SchedulerDiagnose/BHubReportDoesNotRequireStartupDelay"
+            Type = "BHubReport"
+            Settings = @{ StartAt = "01:10"; RepeatEveryHours = 4 }
+            NextRunTime = [datetime]"2026-08-09T01:10:00"
+            Expected = "09.08.2026 01:10"
         },
         [pscustomobject]@{
             Name = "SchedulerDiagnose/RecoveryUsesStartupDelay"
@@ -34757,7 +34767,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
     $configPathMatrixTaskServiceForTest.Connect()
     $configPathMatrixFailures = New-Object System.Collections.Generic.List[string]
     try {
-        foreach ($matrixTaskType in @('Backup', 'Maintenance', 'Health', 'Recovery', 'BAZASync', 'RestoreVerify', 'ServiceRecovery')) {
+        foreach ($matrixTaskType in @('Backup', 'Maintenance', 'Health', 'Recovery', 'BAZASync', 'RestoreVerify', 'ServiceRecovery', 'BHubReport')) {
             $matrixTaskSettings = $global:schedulerSettings.$matrixTaskType
             foreach ($matrixCase in @(
                     @{ Explicit = $false; Label = 'AUTO' },
@@ -34791,7 +34801,7 @@ function Set-LockLogHolder { param($Holder) $script:LockLogHolder = $Holder; $sc
     Test-BRAVOCondition `
         -Condition ($configPathMatrixFailures.Count -eq 0) `
         -Name "TaskDefinition/ConfigPathAutoExplicitMatrix" `
-        -Failure "AUTO-встановлене завдання не повинно містити -ConfigPath у Arguments, EXPLICIT — точний шлях; для ВСІХ типів завдань (Backup/Maintenance/Health/Recovery/BAZASync/RestoreVerify/ServiceRecovery). Розбіжності: $($configPathMatrixFailures -join ' | ')"
+        -Failure "AUTO-встановлене завдання не повинно містити -ConfigPath у Arguments, EXPLICIT — точний шлях; для ВСІХ типів завдань (Backup/Maintenance/Health/Recovery/BAZASync/RestoreVerify/ServiceRecovery/BHubReport). Розбіжності: $($configPathMatrixFailures -join ' | ')"
 
     # --- BootRestore/StartTypeClassificationMatrix: класифікація дій
     # Set-BRAVOBootRestoreServiceStartType (BRAVO.System) для обох профілів;
@@ -37234,6 +37244,13 @@ function Write-BRAVOLog {
         if (Enter-BRAVOSelfTestSection -Name 'Suite/Operations') { try {
         . (Join-Path $root 'selftest\BRAVO_SELF_TEST.Operations.ps1')
         } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Suite/Operations' } }
+    }
+    Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
+    if (Test-BRAVOSelfTestSuiteEnabled -Name 'BHub') {
+        Enter-BRAVOSelfTestSuite -Name 'BHub'
+        if (Enter-BRAVOSelfTestSection -Name 'Suite/BHub') { try {
+        . (Join-Path $root 'selftest\BRAVO_SELF_TEST.BHub.ps1')
+        } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'Suite/BHub' } }
     }
     Enter-BRAVOSelfTestSuite -Name 'Root (inline)'
     # SFTP-сценарії добового Trace-архіву використовують
@@ -41270,10 +41287,11 @@ foreach ($case in $cases) {
 
     # M3. Таблиця модулів закріплена: ПОВНИЙ перелік каталогів modules\BRAVO.* і
     # відповідний suite для кожного. Новий модуль ламає тест і вимагає свідомого
-    # рішення про мапу (станом на #364: 24 модулі, 11 з suite — додано LogSync; #281: +SchedulerDiagnostics без suite — тести в кореневому TaskConfigPath/*).
+    # рішення про мапу (станом на #364: 24 модулі, 11 з suite — додано LogSync; далі +BHub із власним suite; #281: +SchedulerDiagnostics без suite — тести в кореневому TaskConfigPath/*).
     $suiteMapModuleSuites = @{
         'Archive'                = 'Archive'
         'BazaSync'               = 'BazaSync'
+        'BHub'                   = 'BHub'
         'Configuration'          = 'Configuration'
         'Configurator'           = 'Configurator'
         'DataRestore'            = 'DataRestore'

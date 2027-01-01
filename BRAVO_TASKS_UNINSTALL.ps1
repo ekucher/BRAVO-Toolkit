@@ -146,6 +146,11 @@ try {
         $taskNames += [string]$schedulerSettings.OperationsHeartbeat.TaskName
         $expectedTaskNameCount++
     }
+    if ($schedulerSettings.Contains('BHubReport') -and
+        $schedulerSettings.BHubReport -is [System.Collections.IDictionary]) {
+        $taskNames += [string]$schedulerSettings.BHubReport.TaskName
+        $expectedTaskNameCount++
+    }
     if ($taskNames.Count -ne $expectedTaskNameCount -or
         @($taskNames | Where-Object { [string]::IsNullOrWhiteSpace($_) -or $_ -match '[\\/]' }).Count -gt 0) {
         throw "У конфігурації вказано некоректні імена завдань"

@@ -120,6 +120,9 @@ $script:BRAVOConfigurationSchemaUndeterminedLeaf = @{
     'componentSettings.Archive.Exclusions.BRAVOEXCH'         = @{ Kind = 'Array'; ElementKind = 'String' }
     'componentSettings.Synchronization.Exclusions.BAZA_APP'  = @{ Kind = 'Array'; ElementKind = 'String' }
     'componentSettings.Synchronization.Exclusions.BAZA_WWW'  = @{ Kind = 'Array'; ElementKind = 'String' }
+
+    # Каталоги UPGRADE для звіту в BHub — дефолт @() (автоматично).
+    'bhubSettings.UpgradeDirectories' = @{ Kind = 'Array'; ElementKind = 'String' }
 }
 
 function Get-BRAVOConfigurationSchemaValueKind {
@@ -422,6 +425,38 @@ function Add-BRAVOConfigurationSchemaViolation {
     }
 }
 
+function Remove-BRAVOBHubInvalidOverride {
+    # Звіт у BHub необов'язковий: хибний ТИП його ключа в BRAVO.local.config не
+    # має зупиняти резервні копії. Решта ключів лишається fail-closed.
+    # Повертає { Overrides; InvalidPaths }; вхідний шар не змінюється. Після
+    # хибного bhubSettings.* адреса порожня, тож увімкнений звіт завершиться
+    # кодом 30 і не надішле стану, з'ясованого за чужими налаштуваннями.
+    # Значень не повертає: замість адреси міг бути вставлений токен.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$DotPathOverrides,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$Schema
+    )
+
+    $invalidPaths = @(
+        foreach ($path in @($DotPathOverrides.Keys)) {
+            if ($path -notmatch '^(bhubSettings|schedulerSettings\.BHubReport)(\.|$)') { continue }
+            $single = @{ $path = $DotPathOverrides[$path] }
+            if (-not (Test-BRAVOConfigurationOverrideSchema -DotPathOverrides $single -Schema $Schema).IsValid) { $path }
+        }
+    )
+    $overrides = $DotPathOverrides.Clone()
+    foreach ($path in $invalidPaths) { $overrides.Remove($path) }
+    if (@($invalidPaths | Where-Object { $_ -match '^bhubSettings(\.|$)' }).Count -gt 0) {
+        foreach ($path in @($overrides.Keys)) {
+            if ($path -match '^bhubSettings(\.|$)' -and $path -ne 'bhubSettings.Enabled') { $overrides.Remove($path) }
+        }
+        $overrides['bhubSettings.BaseUrl'] = ''
+    }
+    return [pscustomobject]@{ Overrides = $overrides; InvalidPaths = @($invalidPaths | Sort-Object) }
+}
+
 function Test-BRAVOConfigurationOverrideSchema {
     <#
     .SYNOPSIS
@@ -713,6 +748,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     # що таргети — імена, а не креденшели).
     'credentialSettings.Targets.OperationsApiKey' = @{ Class = 'ALLOW_SITE' }
     'credentialSettings.Targets.OperationsBootstrapSecret' = @{ Class = 'ALLOW_SITE' }
+    'credentialSettings.Targets.BHubToken' = @{ Class = 'ALLOW_SITE' }
     # PR #224 review (P2, "Preserve trimming for defaultLogLevel"):
     # EnumTrimmed (не Enum) — той самий доведений pre-Wave-2 tolerance, що
     # ConsoleLevel/FileLevel вище: Write-Log (BRAVO.Archive.Runtime.ps1)
@@ -866,6 +902,14 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'operationsReportingSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
     'operationsReportingSettings.ProductType' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:LIMS,VETOFFICE' }
     'operationsReportingSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'IntegerRange:1,600' }
+    # Звіт у BHub необов'язковий, тож валідаторів тут немає: хибне значення
+    # зупинило б завантаження конфігурації для архівації, обслуговування й
+    # health-check, а текст відмови надрукував би його. Адресу й таймаут
+    # перевіряє Invoke-BRAVOBHubReport (код 30).
+    'bhubSettings.BaseUrl' = @{ Class = 'ALLOW_SITE' }
+    'bhubSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
+    'bhubSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_SITE' }
+    'bhubSettings.UpgradeDirectories' = @{ Class = 'ALLOW_SITE' }
     'orphanTempRetentionHours' = @{ Class = 'ALLOW_SITE' }
     'pathSettings.BackupRoot' = @{ Class = 'ALLOW_SITE' }
     'pathSettings.LIMSRoot' = @{ Class = 'ALLOW_SITE' }
@@ -898,6 +942,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'schedulerSettings.BAZASync.RepeatEveryHours' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.BAZASync.StartAt' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.BAZASync.TaskName' = @{ Class = 'DENY_EXECUTION_CONTROL' }
+    'schedulerSettings.BHubReport.RepeatEveryHours' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.DontStopIfGoingOnBatteries' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Health.BusyWaitMinutes' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Health.Description' = @{ Class = 'ALLOW_SITE' }
@@ -2074,6 +2119,7 @@ Export-ModuleMember -Function @(
     'Test-BRAVOExclusionPattern',
     'Test-BRAVOSyncExclusionPattern',
     'Test-BRAVOConfigurationOverrideSchema',
+    'Remove-BRAVOBHubInvalidOverride',
     'Get-BRAVOConfigurationSchemaVersionContract',
     'Resolve-BRAVOConfigurationSchemaVersion',
     'Get-BRAVOConfigurationSchemaVersionDeclarationLine'

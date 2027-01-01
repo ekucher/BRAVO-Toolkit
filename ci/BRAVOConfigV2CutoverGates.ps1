@@ -90,7 +90,8 @@ function Get-BRAVOProductionEntryPointRelativePath {
         # primary-шар. Щоб наступний новий entrypoint не випав так само,
         # перелік тепер звіряється з фактичними викликачами AST-інваріантом
         # повноти (Test-BRAVOConfigLoaderCallerCompleteness нижче).
-        'BRAVO_OPERATIONS_HEARTBEAT.ps1'
+        'BRAVO_OPERATIONS_HEARTBEAT.ps1',
+        'BRAVO_BHUB_REPORT.ps1'
     )
 }
 

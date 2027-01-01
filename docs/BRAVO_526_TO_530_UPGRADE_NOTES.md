@@ -67,7 +67,7 @@ Unblock-File -LiteralPath '<шлях до BRAVO-Toolkit-5.3.0.zip>'
 - не додавайте рядок `configSchemaVersion = 2` і не копіюйте файл із
   `BRAVO.local.config.example` комплекту 5.3.0 (там цей рядок є);
 - не редагуйте файл через `BRAVO_CONFIGURATOR.ps1` з комплекту 5.3.0;
-- не додавайте ключів, що з'явилися в 5.3: `operationsReportingSettings.*`,
+- не додавайте ключів, що з'явилися в 5.3: `operationsReportingSettings.*`, `bhubSettings.*`,
   `componentSettings.Archive.Exclusions.*`,
   `maintenanceSettings.Restore.ClientClose.*`,
   `schedulerSettings.RestoreVerify.*` та інших. Їх додають після оновлення.
@@ -297,7 +297,7 @@ Web теж на відкладений запуск. `Update-BRAVOServer.ps1` р
 видалити не вдалося):
 
 ```powershell
-$old = @(Get-ScheduledTask | Where-Object { @('BRAVO_RESTORE_VERIFY', 'BRAVO_SERVICE_RECOVERY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_OPERATIONS_HEARTBEAT') -contains $_.TaskName })
+$old = @(Get-ScheduledTask | Where-Object { @('BRAVO_RESTORE_VERIFY', 'BRAVO_SERVICE_RECOVERY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_OPERATIONS_HEARTBEAT', 'BRAVO_BHUB_REPORT') -contains $_.TaskName })
 $old | Select-Object TaskPath, TaskName, State
 ```
 
@@ -386,7 +386,7 @@ $copy    = "$runtime.before_rollback"
 $saved   = "$runtime\BRAVO.local.config.5.3"
 $names   = @('BRAVO_ARCHIV', 'BRAVO_MAINTENANCE', 'BRAVO_ARCHIV_HEALTH', 'BRAVO_RESTORE_RECOVERY',
     'BRAVO BAZA Synchronization', 'BRAVO_RESTORE_VERIFY', 'BRAVO_ARCHIV_CATCHUP', 'BRAVO_SERVICE_RECOVERY',
-    'BRAVO_OPERATIONS_HEARTBEAT')
+    'BRAVO_OPERATIONS_HEARTBEAT', 'BRAVO_BHUB_REPORT')
 $excludeFiles = @('BRAVO.config', 'BRAVO.local.config', 'TOOLS_INTEGRITY.json', 'WinSCP.ini', 'BRAVO_OPERATION.lock')
 $excludeDirs  = @('LOGS', 'MODEL', 'BLOG', 'BRAVOEXCH', 'BAZA', 'BAZA_APP', 'BAZA_WWW', 'MANIFESTS',
     'RESTORE_DRILL', 'RESTORE_STAGING', 'artifacts')

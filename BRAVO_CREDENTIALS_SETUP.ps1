@@ -22,6 +22,7 @@ param(
         "Archive",
         "Institution",
         "Operations",
+        "BHub",
         "BRAVO_7Z_PASSWORD",
         "BRAVO_SFTP_LOGIN",
         "BRAVO_SFTP_PASSWORD",
@@ -34,7 +35,8 @@ param(
         "BRAVO_INSTITUTION_NAME",
         "BRAVO_INSTITUTION_CODE",
         "BRAVO_ARCHIVE_PREFIX",
-        "BRAVO_OPERATIONS_BOOTSTRAP_SECRET"
+        "BRAVO_OPERATIONS_BOOTSTRAP_SECRET",
+        "BRAVO_BHUB_TOKEN"
     )]
     [string[]]$Component = @("All"),
 
@@ -302,6 +304,10 @@ function Resolve-RequestedComponents {
                     -not $resolved.Contains("Operations")) {
                     [void]$resolved.Add("Operations")
                 }
+
+                if ($bhubSettings.Enabled -and -not $resolved.Contains("BHub")) {
+                    [void]$resolved.Add("BHub")
+                }
             }
             "All" {
                 # 5.2.1: legacy provider-wide групи "Slack"/"Discord"
@@ -317,6 +323,11 @@ function Resolve-RequestedComponents {
                     $null -ne $bravoSettings.InstitutionCode -and
                     $null -ne $bravoSettings.ArchivePrefix) {
                     $allNames = @("Institution") + $allNames
+                }
+                # Токен є лише там, де звіт у BHub увімкнено: інакше «Усі записи»
+                # вимагали б його від кожного сервера. Видалення прибирає завжди.
+                if ($bhubSettings.Enabled -or $Action -eq "Remove") {
+                    $allNames += "BHub"
                 }
                 foreach ($name in $allNames) {
                     if (-not $resolved.Contains($name)) {
@@ -359,6 +370,7 @@ function Get-CredentialTarget {
         "InstitutionCode" = "InstitutionCode"
         "ArchivePrefix" = "ArchivePrefix"
         "OperationsBootstrapSecret" = "OperationsBootstrapSecret"
+        "BHubToken" = "BHubToken"
     }
     if ([string]::IsNullOrEmpty($Name) -or -not $componentTargetKeys.ContainsKey($Name)) {
         throw "Невідомий компонент секрету: $Name"
@@ -583,6 +595,13 @@ function Get-CredentialDescriptors {
                     Component = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET"
                     Target = Get-CredentialTarget -Name "OperationsBootstrapSecret"
                     Prompt = "BSYSTEM Operations bootstrap-секрет (видає адміністратор Operations для self-enrollment цього сервера)"
+                })
+            }
+            { $_ -in @("BHub", "BRAVO_BHUB_TOKEN") } {
+                [void]$descriptors.Add([pscustomobject]@{
+                    Component = "BRAVO_BHUB_TOKEN"
+                    Target = Get-CredentialTarget -Name "BHubToken"
+                    Prompt = "Токен BHub цього сервера"
                 })
             }
             "BRAVO_OPERATIONS_BOOTSTRAP_SECRET" {
@@ -1190,7 +1209,8 @@ function Show-BRAVOCredentialMenu {
         [pscustomobject]@{ Number = 19; Value = "Discord.General"; Label = "Discord webhook — загальні повідомлення" },
         [pscustomobject]@{ Number = 20; Value = "Discord.Alerts"; Label = "Discord webhook — проблеми та аварії" },
         [pscustomobject]@{ Number = 21; Value = "Operations"; Label = "BSYSTEM Operations bootstrap-секрет" },
-        [pscustomobject]@{ Number = 22; Value = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET"; Label = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET" }
+        [pscustomobject]@{ Number = 22; Value = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET"; Label = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET" },
+        [pscustomobject]@{ Number = 23; Value = "BHub"; Label = "BHub — токен звіту про оновлення" }
     )
 
     :ActionMenu while ($true) {
@@ -1226,7 +1246,7 @@ function Show-BRAVOCredentialMenu {
 
             $targetNumber = Read-BRAVOMenuNumber `
                 -Prompt "Запис" `
-                -AllowedValues @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+                -AllowedValues @(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23)
             if ($targetNumber -eq 0) {
                 continue ActionMenu
             }

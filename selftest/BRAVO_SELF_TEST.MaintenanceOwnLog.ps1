@@ -280,6 +280,7 @@ $secretMaskSyntheticByKey = [ordered]@{
     ArchivePassword           = (& $secretMaskNewValue 'Arch7z!')
     OperationsBootstrapSecret = (& $secretMaskNewValue 'Boot')
     OperationsApiKey          = (& $secretMaskNewValue 'ops-')
+    BHubToken                 = (& $secretMaskNewValue 'bhub-')
     SlackWebhookGeneral       = ($secretMaskWebhookFormat -f 'hooks.example.invalid', 'slack-general', (& $secretMaskNewValue 'W'))
     SlackWebhookAlerts        = ($secretMaskWebhookFormat -f 'hooks.example.invalid', 'slack-alerts', (& $secretMaskNewValue 'W'))
     DiscordWebhookGeneral     = ($secretMaskWebhookFormat -f 'chat.example.invalid', 'discord-general', (& $secretMaskNewValue 'W'))
@@ -305,6 +306,7 @@ $secretMaskTargetNameByKey = [ordered]@{
     ArchivePassword           = $secretMask7zTarget
     OperationsBootstrapSecret = 'BRAVO_OPERATIONS_BOOTSTRAP_SECRET'
     OperationsApiKey          = $secretMaskOpsApiTarget
+    BHubToken                 = 'BRAVO_BHUB_TOKEN'
     SlackWebhookGeneral       = 'BRAVO_SLACK_GENERAL_URL'
     SlackWebhookAlerts        = 'BRAVO_SLACK_ALERTS_URL'
     DiscordWebhookGeneral     = 'BRAVO_DISCORD_GENERAL_URL'
@@ -707,7 +709,7 @@ Test-BRAVOCondition (@($secretMaskResolverMismatches).Count -eq 0) `
 
 # --- (7) Набір секретів для маскування: кожен підтримуваний target
 # (SFTP, SMB, ArchivePassword, OperationsBootstrapSecret, OperationsApiKey,
-# 4 webhook-и), відсутній target пропускається, недоступний (CredRead
+# BHubToken, 4 webhook-и), відсутній target пропускається, недоступний (CredRead
 # кидає під SYSTEM) пропускається з причиною БЕЗ тексту винятку, решта
 # секретів лишається в наборі.
 $secretMaskSetResult = $null
@@ -740,13 +742,13 @@ if ($null -ne $secretMaskSetResult) {
     $secretMaskSetSkipped = @($secretMaskSetResult.Skipped)
 }
 $secretMaskSetMissingKeys = New-Object System.Collections.Generic.List[string]
-foreach ($secretMaskKey in @('SFTPPassword', 'SMBPassword', 'OperationsBootstrapSecret', 'OperationsApiKey', 'SlackWebhookGeneral', 'SlackWebhookAlerts', 'DiscordWebhookGeneral')) {
+foreach ($secretMaskKey in @('SFTPPassword', 'SMBPassword', 'OperationsBootstrapSecret', 'OperationsApiKey', 'BHubToken', 'SlackWebhookGeneral', 'SlackWebhookAlerts', 'DiscordWebhookGeneral')) {
     if ($secretMaskSetValues -cnotcontains [string]$secretMaskSyntheticByKey[$secretMaskKey]) { $secretMaskSetMissingKeys.Add($secretMaskKey) }
 }
 Test-BRAVOCondition (
     $null -ne $secretMaskSetResult -and $secretMaskSetMissingKeys.Count -eq 0
 ) -Name 'Credentials/LogMaskSecretSetCoversEverySupportedTarget' `
-    -Failure "Get-BRAVOLogMaskSecretSet має повертати значення КОЖНОГО підтримуваного target-а (SFTP/SMB/Operations x2/webhook x4) через канонічний resolver; бракує ключів: $($secretMaskSetMissingKeys -join ', '); помилка: $secretMaskSetError"
+    -Failure "Get-BRAVOLogMaskSecretSet має повертати значення КОЖНОГО підтримуваного target-а (SFTP/SMB/Operations x2/BHub/webhook x4) через канонічний resolver; бракує ключів: $($secretMaskSetMissingKeys -join ', '); помилка: $secretMaskSetError"
 
 $secretMaskSkippedTargets = @($secretMaskSetSkipped | ForEach-Object { [string]$_.Target })
 $secretMaskSkippedText = (@($secretMaskSetSkipped | ForEach-Object { "$($_.Target)=$($_.Reason)" }) -join '; ')
@@ -1967,6 +1969,7 @@ $setupTargetComponentKeyMap = [ordered]@{
     'InstitutionCode'           = 'InstitutionCode'
     'ArchivePrefix'             = 'ArchivePrefix'
     'OperationsBootstrapSecret' = 'OperationsBootstrapSecret'
+    'BHubToken'                 = 'BHubToken'
 }
 $setupTargetModule = $null
 $setupTargetSetupError = ''

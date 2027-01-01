@@ -66,8 +66,8 @@ Advisories → *Report a vulnerability*. Звіт видно лише супро
 ## 3. Модель секретів
 
 Секрети (SFTP login/password, SMB login/password, пароль архівів 7-Zip,
-Slack/Discord webhook URL, секрети BSYSTEM Operations) runtime 5.3 читає
-**лише** з Windows Credential Manager — окремо для поточного адміністратора
+Slack/Discord webhook URL, секрети BSYSTEM Operations, токен BHub) runtime 5.3
+читає **лише** з Windows Credential Manager — окремо для поточного адміністратора
 (ручні запуски) і для `NT AUTHORITY\SYSTEM` (заплановані завдання),
 `-StoreFor Both` при `BRAVO_CREDENTIALS_SETUP.ps1`/`BRAVO_SETUP.ps1`.
 Виняток за походженням — API-ключ BSYSTEM Operations: його видає бекенд
@@ -108,7 +108,7 @@ bootstrap-секрет.
   (Archive/Health/Maintenance/DataRestore, `BRAVO_RESTORE_TEST.ps1`)
   одразу після появи `$credentialSettings` реєструє resolver на
   `Get-BRAVOLogMaskSecretSet` (пароль архіву, SFTP/SMB, API-ключ і
-  bootstrap-секрет Operations, webhook-и). Resolver викликається на кожну
+  bootstrap-секрет Operations, токен BHub, webhook-и). Resolver викликається на кожну
   подію без кешу, тож значення, прочитані пізніше, теж потрапляють у набір;
   `BRAVO.Notifications` і `BRAVO.Operations` самі облікових даних не
   резолвлять. Маскування стоїть ДО обрізання по довжині: інакше зріз міг би

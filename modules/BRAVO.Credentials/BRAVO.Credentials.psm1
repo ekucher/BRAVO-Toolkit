@@ -441,6 +441,7 @@ function Get-BRAVOCredentialTargetName {
         ArchivePrefix             = 'BRAVO_ARCHIVE_PREFIX'
         OperationsBootstrapSecret = 'BRAVO_OPERATIONS_BOOTSTRAP_SECRET'
         OperationsApiKey          = 'BRAVO_OPERATIONS_API_KEY'
+        BHubToken                 = 'BRAVO_BHUB_TOKEN'
     }
     if (-not $defaultTargets.ContainsKey($Key)) {
         throw "Невідомий ключ credentialSettings.Targets: '$Key'"
@@ -491,8 +492,8 @@ function Get-BRAVOLogMaskSecretSet {
         -KnownSecret). Target-и — через Get-BRAVOCredentialTargetName.
 
         Набір: паролі SFTP/SMB, пароль архівів 7-Zip, bootstrap-секрет і
-        API-ключ Operations, чотири webhook-URL (Slack/Discord, general/
-        alerts). Логіни SFTP/SMB і параметри установи (назва/код/префікс)
+        API-ключ Operations, токен BHub, чотири webhook-URL (Slack/Discord,
+        general/alerts). Логіни SFTP/SMB і параметри установи (назва/код/префікс)
         свідомо НЕ входять: це ідентифікатори, а не облікові секрети, і
         вони потрібні в журналі для діагностики (SFTP-хост резолвиться з
         логіна).
@@ -535,7 +536,7 @@ function Get-BRAVOLogMaskSecretSet {
 
     $secretTargetKeys = @(
         'SFTPPassword', 'SMBPassword', 'ArchivePassword',
-        'OperationsBootstrapSecret', 'OperationsApiKey',
+        'OperationsBootstrapSecret', 'OperationsApiKey', 'BHubToken',
         'SlackWebhookGeneral', 'SlackWebhookAlerts',
         'DiscordWebhookGeneral', 'DiscordWebhookAlerts'
     )

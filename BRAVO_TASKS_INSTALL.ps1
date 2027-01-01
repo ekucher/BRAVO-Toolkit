@@ -743,7 +743,7 @@ function New-BRAVOTaskDefinition {
     param(
         $TaskService,
         [hashtable]$TaskSettings,
-        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")]
+        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat", "BHubReport")]
         [string]$TaskType,
         [string]$ResolvedConfigPath,
 
@@ -812,7 +812,7 @@ function New-BRAVOTaskDefinition {
     $definition.Principal.LogonType = $expectedPrincipal.LogonType
     $definition.Principal.RunLevel = $expectedPrincipal.RunLevel
 
-    $triggerTime = if ($TaskType -eq "Health" -or $TaskType -eq "BAZASync" -or $TaskType -eq "OperationsHeartbeat") {
+    $triggerTime = if ($TaskType -eq "Health" -or $TaskType -eq "BAZASync" -or $TaskType -eq "OperationsHeartbeat" -or $TaskType -eq "BHubReport") {
         ConvertTo-ScheduleTime `
             -Value $TaskSettings.StartAt `
             -SettingName "$TaskType.StartAt"
@@ -880,7 +880,7 @@ function New-BRAVOTaskDefinition {
         $trigger.Repetition.Duration = "P1D"
         $trigger.Repetition.StopAtDurationEnd = $false
     }
-    if ($TaskType -eq "BAZASync") {
+    if ($TaskType -eq "BAZASync" -or $TaskType -eq "BHubReport") {
         $trigger.Repetition.Interval = [System.Xml.XmlConvert]::ToString(
             [timespan]::FromHours([int]$TaskSettings.RepeatEveryHours)
         )
@@ -944,7 +944,7 @@ function New-BRAVOTaskDefinition {
 
 function Format-BRAVOInstalledTaskSummaryNextRun {
     param(
-        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat")]
+        [ValidateSet("Backup", "Maintenance", "Health", "Recovery", "BAZASync", "RestoreVerify", "BackupCatchUp", "ServiceRecovery", "OperationsHeartbeat", "BHubReport")]
         [string]$TaskType,
         $TaskSettings,
         $NextRunTime
@@ -979,6 +979,17 @@ function Get-BRAVOOperationsHeartbeatTaskSettings {
         $schedulerSettings.Contains('OperationsHeartbeat') -and
         $schedulerSettings.OperationsHeartbeat -is [System.Collections.IDictionary]) {
         return $schedulerSettings.OperationsHeartbeat
+    }
+    return $null
+}
+
+function Get-BRAVOBHubReportTaskSettings {
+    # Вузол schedulerSettings.BHubReport (увімкнений лише разом із
+    # bhubSettings.Enabled) або $null, якщо його немає.
+    if ($schedulerSettings -is [System.Collections.IDictionary] -and
+        $schedulerSettings.Contains('BHubReport') -and
+        $schedulerSettings.BHubReport -is [System.Collections.IDictionary]) {
+        return $schedulerSettings.BHubReport
     }
     return $null
 }
@@ -1103,6 +1114,10 @@ function Test-SchedulerConfiguration {
     if ($null -ne $operationsHeartbeatSettings) {
         Test-TaskName -TaskName $operationsHeartbeatSettings.TaskName -SettingName "OperationsHeartbeat.TaskName"
     }
+    $bhubReportSettings = Get-BRAVOBHubReportTaskSettings
+    if ($null -ne $bhubReportSettings) {
+        Test-TaskName -TaskName $bhubReportSettings.TaskName -SettingName "BHubReport.TaskName"
+    }
     $taskNames = @(
         [string]$schedulerSettings.Backup.TaskName,
         [string]$schedulerSettings.Maintenance.TaskName,
@@ -1120,8 +1135,11 @@ function Test-SchedulerConfiguration {
     if ($null -ne $operationsHeartbeatSettings) {
         $taskNames += [string]$operationsHeartbeatSettings.TaskName
     }
+    if ($null -ne $bhubReportSettings) {
+        $taskNames += [string]$bhubReportSettings.TaskName
+    }
     if (@($taskNames | Select-Object -Unique).Count -ne $taskNames.Count) {
-        throw "Імена Backup, Maintenance, Health, Recovery, BAZASync, RestoreVerify, BackupCatchUp, ServiceRecovery і OperationsHeartbeat завдань повинні відрізнятися"
+        throw "Імена Backup, Maintenance, Health, Recovery, BAZASync, RestoreVerify, BackupCatchUp, ServiceRecovery, OperationsHeartbeat і BHubReport завдань повинні відрізнятися"
     }
 
     foreach ($taskSettings in @(
@@ -1133,7 +1151,8 @@ function Test-SchedulerConfiguration {
         $schedulerSettings.RestoreVerify,
         $backupCatchUpSettings,
         $serviceRecoverySettings,
-        $operationsHeartbeatSettings
+        $operationsHeartbeatSettings,
+        $bhubReportSettings
     )) {
         if ($null -eq $taskSettings) { continue }
         if ($taskSettings.Enabled -and -not (Test-Path -Path $taskSettings.ScriptPath -PathType Leaf)) {
@@ -1363,6 +1382,10 @@ try {
     if ($null -ne $operationsHeartbeatSettings) {
         $taskPlans += [pscustomobject]@{ Type = "OperationsHeartbeat"; Settings = $operationsHeartbeatSettings }
     }
+    $bhubReportSettings = Get-BRAVOBHubReportTaskSettings
+    if ($null -ne $bhubReportSettings) {
+        $taskPlans += [pscustomobject]@{ Type = "BHubReport"; Settings = $bhubReportSettings }
+    }
 
     $requireProtectedRuntime = (
         $schedulerSettings.Contains("RequireProtectedRuntime") -and
@@ -1586,7 +1609,7 @@ try {
                 "після старту сервера (затримка $($taskSettings.StartupDelayMinutes) хв.), лише якщо нічну копію пропущено"
             } elseif ($taskPlan.Type -eq "ServiceRecovery") {
                 "за подією падіння служби (затримка 1 хв.), після старту сервера (затримка 5 хв.) і кожні 15 хв."
-            } elseif ($taskPlan.Type -eq "BAZASync") {
+            } elseif ($taskPlan.Type -eq "BAZASync" -or $taskPlan.Type -eq "BHubReport") {
                 "кожні $($taskSettings.RepeatEveryHours) год., починаючи з $($taskSettings.StartAt)"
             } elseif ($taskPlan.Type -eq "RestoreVerify") {
                 "щотижня ($($taskSettings.WeeklyOn)) о $($taskSettings.At)"

@@ -60,7 +60,9 @@ $script:CapturedGlobalNames = @(
     # Effective-значення без цих двох структур. Захоплюємо canonical
     # результат напряму (включно з DisabledReason), а не переобчислюємо
     # master AND child самостійно.
-    'storageEffective', 'bazaSyncEffective'
+    'storageEffective', 'bazaSyncEffective',
+    # Без цього блока вікно показувало б звіт у BHub з порожніми значеннями.
+    'bhubSettings'
 )
 
 function New-BRAVOConfiguratorIsolatedConfigRoot {
