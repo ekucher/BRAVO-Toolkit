@@ -505,6 +505,8 @@
     # BRAVO_CREDENTIALS_SETUP.ps1 -Action Set -Component BHub -StoreFor Both
     # 'bhubSettings.Enabled' = $true
     # 'bhubSettings.BaseUrl' = 'https://bhub.example.com'
+    # Скільки секунд чекати відповіді BHub:
+    # 'bhubSettings.RequestTimeoutSeconds' = 60
     # Лише якщо UPGRADE лежить не в каталозі інсталяції:
     # 'bhubSettings.UpgradeDirectories' = @('D:\LIMS\UPGRADE')
     # Завдання BRAVO_BHUB_REPORT створює BRAVO_TASKS_INSTALL.ps1 лише при

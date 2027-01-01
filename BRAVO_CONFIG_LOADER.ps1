@@ -1184,6 +1184,12 @@ function Complete-BRAVOConfigurationLoad {
     if ($LocalOverrides.Count -gt 0) {
         $canonicalSchemaForLocalOverrides = Get-BRAVOConfigurationSchema -ReferenceConfiguration $defaultConfiguration
 
+        $bhubOverrides = Remove-BRAVOBHubInvalidOverride -DotPathOverrides $LocalOverrides -Schema $canonicalSchemaForLocalOverrides
+        $LocalOverrides = $bhubOverrides.Overrides
+        foreach ($bhubInvalidPath in $bhubOverrides.InvalidPaths) {
+            Write-Warning "BRAVO.local.config: $bhubInvalidPath має недійсний тип значення — ключ пропущено. Решта скриптів працює; виправте його, щоб звіт у BHub працював."
+        }
+
         $localSchemaResult = Test-BRAVOConfigurationOverrideSchema `
             -DotPathOverrides $LocalOverrides `
             -Schema $canonicalSchemaForLocalOverrides

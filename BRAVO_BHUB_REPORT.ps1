@@ -132,6 +132,7 @@ try {
         -DiscoveryResult $global:bravoDiscoveryResult `
         -TokenTarget (Get-BRAVOCredentialTargetName -CredentialSettings $global:credentialSettings -Key 'BHubToken') `
         -ToolkitVersion ([string]$global:ScriptVersion) `
+        -OperationLockPath ([string]$global:operationLockSettings.Path) `
         -PreviewOnly:$PreviewOnly
 } catch {
     Write-Host "ПОМИЛКА: $($_.Exception.Message)" -ForegroundColor Red

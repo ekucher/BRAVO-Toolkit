@@ -12,7 +12,7 @@
 Set-StrictMode -Version 2.0
 
 $modulesRoot = Split-Path $PSScriptRoot -Parent
-foreach ($dependencyName in @('BRAVO.Compatibility', 'BRAVO.Credentials', 'BRAVO.ExitCodes')) {
+foreach ($dependencyName in @('BRAVO.Compatibility', 'BRAVO.Credentials', 'BRAVO.ExitCodes', 'BRAVO.System')) {
     Import-Module -Name (Join-Path $modulesRoot "$dependencyName\$dependencyName.psd1") -ErrorAction Stop
 }
 
@@ -442,6 +442,38 @@ function Set-BRAVOBHubModelState {
     }
 }
 
+function Get-BRAVOBHubField {
+    # Під StrictMode звернення до відсутнього поля відповіді BHub зупинило б
+    # увесь звіт; тут відсутнє поле — $null.
+    [CmdletBinding()]
+    param($InputObject, [Parameter(Mandatory = $true)][string]$Name)
+
+    if ($null -eq $InputObject) { return $null }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Test-BRAVOBHubRestoreActive {
+    # Відновлення на місці перейменовує каталог моделі, а відкритий звітом файл
+    # цьому завадив би. Копії й обслуговування читанню не заважають, тому
+    # рахується лише DataRestore. Метадані лишаються у файлі й після операції:
+    # операція триває доти, доки власник тримає файл відкритим для запису.
+    [CmdletBinding()]
+    param([string]$LockPath)
+
+    if ([string]::IsNullOrWhiteSpace($LockPath) -or -not (Test-Path -LiteralPath $LockPath -PathType Leaf)) { return $false }
+    $holder = Read-BRAVOOperationLockHolder -Path $LockPath
+    if ($null -eq $holder -or [string]$holder.Operation -ne 'DataRestore') { return $false }
+    try {
+        $stream = [IO.File]::Open($LockPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        $stream.Dispose()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
 function Get-BRAVOBHubFileStates {
     [CmdletBinding()]
     param(
@@ -450,16 +482,18 @@ function Get-BRAVOBHubFileStates {
     )
 
     $files = @(foreach ($release in $Releases) {
-        foreach ($releaseFile in @($release.files | Where-Object { $null -ne $_ })) {
+        foreach ($releaseFile in @(Get-BRAVOBHubField $release 'files' | Where-Object { $null -ne $_ })) {
+            $size = 0L
+            $sizeKnown = [long]::TryParse([string](Get-BRAVOBHubField $releaseFile 'size'), [ref]$size)
             $file = [pscustomobject]@{
-                ReleaseId = $release.id
-                Version = [string]$release.version
-                FileId = $releaseFile.id
-                Name = [string]$releaseFile.name
-                Path = $releaseFile.path
-                RelDir = $releaseFile.relDir
-                Size = [long]$releaseFile.size
-                Sha256 = ([string]$releaseFile.sha256).ToUpperInvariant()
+                ReleaseId = Get-BRAVOBHubField $release 'id'
+                Version = [string](Get-BRAVOBHubField $release 'version')
+                FileId = Get-BRAVOBHubField $releaseFile 'id'
+                Name = [string](Get-BRAVOBHubField $releaseFile 'name')
+                Path = Get-BRAVOBHubField $releaseFile 'path'
+                RelDir = Get-BRAVOBHubField $releaseFile 'relDir'
+                Size = $size
+                Sha256 = ([string](Get-BRAVOBHubField $releaseFile 'sha256')).ToUpperInvariant()
                 Candidates = @()
                 State = $null
                 AppliedAt = $null
@@ -467,6 +501,8 @@ function Get-BRAVOBHubFileStates {
             }
             if (-not (Test-BRAVOBHubPathSegment -Name $file.Name) -or $file.Sha256 -notmatch '^[0-9A-F]{64}$') {
                 $file.Problem = 'BHub передав некоректне ім''я або SHA-256 файлу'
+            } elseif (-not $sizeKnown -or $null -eq $file.ReleaseId -or $null -eq $file.FileId) {
+                $file.Problem = 'BHub не передав розміру файлу або номера файлу чи релізу'
             }
             $file
         }
@@ -507,6 +543,9 @@ function Invoke-BRAVOBHubReport {
         [Parameter(Mandatory = $true)]$DiscoveryResult,
         [Parameter(Mandatory = $true)][string]$TokenTarget,
         [string]$ToolkitVersion,
+
+        # Спільний файл блокування операцій (operationLockSettings.Path).
+        [string]$OperationLockPath,
 
         # Показати стан файлів, але звіт не надсилати.
         [switch]$PreviewOnly
@@ -549,6 +588,10 @@ function Invoke-BRAVOBHubReport {
         $releases = @($response.releases | Where-Object { $null -ne $_ })
         Write-Host "BHub: сервер $(Get-BRAVOBHubServerLabel -Response $response), релізів із незастосованими файлами: $($releases.Count)"
 
+        if (Test-BRAVOBHubRestoreActive -LockPath $OperationLockPath) {
+            Write-Host 'Триває відновлення даних (BRAVO_DATA_RESTORE): файли не перевіряються, звіт надішле наступний запуск.' -ForegroundColor Yellow
+            return (Resolve-BRAVOExitCode -LockBusy)
+        }
         $searchRoots = Resolve-BRAVOBHubSearchRoots -DiscoveryResult $DiscoveryResult `
             -UpgradeDirectories $Settings['UpgradeDirectories']
         Write-Host "Модель: $($searchRoots.ModelRoot)"
@@ -586,8 +629,8 @@ function Invoke-BRAVOBHubReport {
                     $batchSize = [int][Math]::Ceiling($batch.Count / 2)
                     continue
                 }
-                $accepted += [int]$answer.accepted
-                $ignored += [int]$answer.ignored
+                $accepted += [int](Get-BRAVOBHubField $answer 'accepted')
+                $ignored += [int](Get-BRAVOBHubField $answer 'ignored')
                 $offset += $batch.Count
             } while ($offset -lt $known.Count)
             Write-Host "Звіт надіслано: файлів $($known.Count), прийнято $accepted, не зараховано $ignored." -ForegroundColor Green

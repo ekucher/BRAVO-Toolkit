@@ -8,6 +8,8 @@
 # New-BRAVOSelfTestSchedulerFixtureConfig,
 # Invoke-BRAVOSelfTestTaskInstallValidateOnly.
 
+# Дочірня область: змінні фрагмента не займають спільного ліміту self-test.
+& {
 $bhubModulePath = Join-Path $root 'modules\BRAVO.BHub\BRAVO.BHub.psd1'
 $bhubScenarioRoot = Join-Path ([IO.Path]::GetTempPath()) ('BRAVO_BHUB_SELF_TEST_' + [guid]::NewGuid().ToString('N'))
 $bhubFixturesToClean = @()
@@ -249,6 +251,7 @@ try {
 
     # ===== Звіт і коди завершення =====
     & $bhubModule {
+        $script:bhubTestAnswer = [pscustomobject]@{ accepted = 1; ignored = 0 }
         function script:Get-BRAVOCredentialSecureSecret {
             param([string]$Target)
             $secret = New-Object Security.SecureString
@@ -261,7 +264,7 @@ try {
             if ($null -ne $script:bhubTestError) { throw $script:bhubTestError }
             if ($Method -eq 'Get') { return $script:bhubTestReleases }
             if ([regex]::Matches($Body, '"fileId"').Count -gt $script:bhubTestMaxRows) { throw $script:bhubTestTooLarge }
-            return [pscustomobject]@{ accepted = 1; ignored = 0 }
+            return $script:bhubTestAnswer
         }
     }
     function Invoke-BRAVOSelfTestBHubReport {
@@ -275,6 +278,7 @@ try {
             [Exception]$RequestError,
             [int]$MaxRows = 1000,
             $Server = [pscustomobject]@{ code = 'LAB-01'; name = 'test' },
+            [string]$OperationLockPath,
             [switch]$PreviewOnly
         )
         $answer = [pscustomobject]@{
@@ -283,20 +287,20 @@ try {
         }
         $settings = @{ Enabled = $Enabled; BaseUrl = $BaseUrl; RequestTimeoutSeconds = $TimeoutSeconds; UpgradeDirectories = @() }
         return (& $bhubModule {
-            param($Answer, $RequestError, $Settings, $Discovery, $TokenTarget, $PreviewOnly, $MaxRows, $TooLarge)
+            param($Answer, $RequestError, $Settings, $Discovery, $TokenTarget, $PreviewOnly, $MaxRows, $TooLarge, $LockPath)
             $script:bhubTestMaxRows = $MaxRows
             $script:bhubTestTooLarge = $TooLarge
             $script:bhubTestCalls = @()
             $script:bhubTestReleases = $Answer
             $script:bhubTestError = $RequestError
             $code = Invoke-BRAVOBHubReport -Settings $Settings -DiscoveryResult $Discovery `
-                -TokenTarget $TokenTarget -ToolkitVersion '9.9' -PreviewOnly:$PreviewOnly
+                -TokenTarget $TokenTarget -ToolkitVersion '9.9' -OperationLockPath $LockPath -PreviewOnly:$PreviewOnly
             [pscustomobject]@{
                 Code = $code
                 Calls = $script:bhubTestCalls
                 Posts = @($script:bhubTestCalls | Where-Object { $_.Method -eq 'Post' } | ForEach-Object { $_.Body })
             }
-        } $answer $RequestError $settings $bhubDiscovery $TokenTarget ([bool]$PreviewOnly) $MaxRows (New-BRAVOSelfTestBHubHttpError 413))
+        } $answer $RequestError $settings $bhubDiscovery $TokenTarget ([bool]$PreviewOnly) $MaxRows (New-BRAVOSelfTestBHubHttpError 413) $OperationLockPath)
     }
 
     $bhubReport = Invoke-BRAVOSelfTestBHubReport -Files $bhubDefinitionFiles
@@ -361,6 +365,46 @@ try {
         -Condition ($bhubReport.Code -eq 0 -and $bhubReport.Calls.Count -eq 1 -and $bhubReport.Posts.Count -eq 0) `
         -Name 'BHub/PreviewDoesNotSend' `
         -Failure '-PreviewOnly має запитати релізи, але не надсилати звіт'
+
+    # Відповідь BHub без частини полів: такий файл не перевірено, решта йде у звіт.
+    $bhubPartial = @(foreach ($bhubField in @('id', 'name', 'path', 'relDir', 'size', 'sha256')) {
+        $bhubPartialFile = New-BRAVOSelfTestBHubReleaseFile 90 'nowhere.def' 'nowhere'
+        $bhubPartialFile.PSObject.Properties.Remove($bhubField)
+        $bhubReport = Invoke-BRAVOSelfTestBHubReport -Files (@($bhubPartialFile) + $bhubDefinitionFiles)
+        '{0}:{1}:{2}' -f $bhubField, $bhubReport.Code, [regex]::Matches($bhubReport.Posts[0], '"fileId"').Count
+    })
+    & $bhubModule { $script:bhubTestAnswer = [pscustomobject]@{ status = 'ok' } }
+    $bhubNoCounts = Invoke-BRAVOSelfTestBHubReport -Files $bhubDefinitionFiles
+    & $bhubModule { $script:bhubTestAnswer = [pscustomobject]@{ accepted = 1; ignored = 0 } }
+    Test-BRAVOCondition `
+        -Condition (
+            ($bhubPartial -join ' ') -ceq 'id:10:4 name:10:4 path:0:5 relDir:0:5 size:10:4 sha256:10:4' -and
+            $bhubNoCounts.Code -eq 0 -and $bhubNoCounts.Posts.Count -eq 1
+        ) `
+        -Name 'BHub/MissingResponseFieldsDoNotStopReport' `
+        -Failure "відсутнє поле файлу чи лічильників не має зривати звіт; отримано (поле:код:рядків): $($bhubPartial -join ' '), без лічильників код $($bhubNoCounts.Code)"
+
+    # Під час відновлення на місці файли моделі не відкриваються; копії й
+    # залишені у вільному файлі метадані звіту не зупиняють.
+    $bhubLockPath = Join-Path $bhubScenarioRoot 'BRAVO_OPERATION.lock'
+    $bhubLockResults = @(foreach ($bhubLockCase in @('DataRestore/held', 'Archive/held', 'DataRestore/free')) {
+        $bhubLockOperation, $bhubLockState = $bhubLockCase -split '/'
+        [IO.File]::WriteAllText($bhubLockPath, ('{"pid":1,"operation":"' + $bhubLockOperation + '"}'))
+        $bhubLockStream = $null
+        try {
+            if ($bhubLockState -eq 'held') {
+                $bhubLockStream = [IO.File]::Open($bhubLockPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+            }
+            $bhubReport = Invoke-BRAVOSelfTestBHubReport -Files $bhubDefinitionFiles -OperationLockPath $bhubLockPath
+            '{0}:{1}:{2}' -f $bhubLockCase, $bhubReport.Code, $bhubReport.Posts.Count
+        } finally {
+            if ($null -ne $bhubLockStream) { $bhubLockStream.Dispose() }
+        }
+    })
+    Test-BRAVOCondition `
+        -Condition (($bhubLockResults -join ' ') -ceq 'DataRestore/held:20:0 Archive/held:0:1 DataRestore/free:0:1') `
+        -Name 'BHub/WaitsForActiveDataRestoreOnly' `
+        -Failure "лише активне відновлення відкладає звіт (код 20); отримано: $($bhubLockResults -join ' ')"
 
     # Код сервера в журналі; старіша відповідь без нього не є помилкою.
     $bhubLogs = @(
@@ -444,4 +488,5 @@ try {
     foreach ($bhubPathToClean in @($bhubScenarioRoot) + $bhubFixturesToClean) {
         Remove-Item -LiteralPath $bhubPathToClean -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
 }

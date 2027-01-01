@@ -892,6 +892,8 @@ if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/BHubReportSchedule') { try {
 # bhubSettings і schedulerSettings.BHubReport: конфігурація попередньої версії
 # чи з хибними значеннями не зриває завантаження; завдання увімкнене лише
 # разом із bhubSettings.Enabled, інтервал 1..24 год, дефолт 4.
+# Дочірня область: змінні блока не займають спільного ліміту self-test.
+& {
 $bhubScenarioRoot = Join-Path ([IO.Path]::GetTempPath()) `
     ("BRAVO_BHUB_CONFIG_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
 try {
@@ -952,6 +954,11 @@ try {
         @{ Name = 'TokenInsteadOfBaseUrl'; Line = "'bhubSettings.BaseUrl' = 'SELFTEST-BHUB-VALUE'" },
         @{ Name = 'HttpBaseUrl'; Line = "'bhubSettings.BaseUrl' = 'http://SELFTEST-BHUB-VALUE'" },
         @{ Name = 'ZeroTimeout'; Line = "'bhubSettings.RequestTimeoutSeconds' = 0" }
+        @{ Name = 'EnabledAsText'; Warns = 'bhubSettings.Enabled'; Line = "'bhubSettings.Enabled' = 'true'" }
+        @{ Name = 'BaseUrlNull'; Warns = 'bhubSettings.BaseUrl'; Line = "'bhubSettings.BaseUrl' = `$null" }
+        @{ Name = 'TimeoutAsText'; Warns = 'bhubSettings.RequestTimeoutSeconds'; Line = "'bhubSettings.RequestTimeoutSeconds' = 'SELFTEST-BHUB-VALUE'" }
+        @{ Name = 'UpgradeDirectoriesAsText'; Warns = 'bhubSettings.UpgradeDirectories'; Line = "'bhubSettings.UpgradeDirectories' = 'SELFTEST-BHUB-VALUE'" }
+        @{ Name = 'RepeatAsText'; Warns = 'schedulerSettings.BHubReport.RepeatEveryHours'; Line = "'schedulerSettings.BHubReport.RepeatEveryHours' = 'SELFTEST-BHUB-VALUE'" }
     )
     foreach ($bhubCase in $bhubInvalidCases) {
         [IO.File]::WriteAllText(
@@ -960,12 +967,47 @@ try {
             (New-Object System.Text.UTF8Encoding $false))
         $bhubProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $bhubInvalidProbeCommand)
         Test-BRAVOCondition `
-            -Condition ($bhubProbe.Contains('VALUE=False/False/4' + $bhubSuffix) -and $bhubProbe -notmatch 'SELFTEST-BHUB-VALUE') `
+            -Condition (
+                $bhubProbe.Contains('VALUE=False/False/4' + $bhubSuffix) -and $bhubProbe -notmatch 'SELFTEST-BHUB-VALUE' -and
+                (-not $bhubCase.ContainsKey('Warns') -or $bhubProbe.Contains([string]$bhubCase.Warns + ' має недійсний тип'))
+            ) `
             -Name ('ConfigLoader/BHubReportInvalidIsNotFatal' + [string]$bhubCase.Name) `
             -Failure "хибне налаштування вимкненого звіту у BHub не має зривати завантаження чи друкуватися; отримано: $($bhubProbe.Replace('SELFTEST-BHUB-VALUE', '<значення надруковано>'))"
     }
+    # Поступка діє лише для ключів BHub; увімкнений звіт із хибним ключем
+    # лишається без адреси (код 30), а не працює за типовими налаштуваннями.
+    $bhubTypeSchema = Get-BRAVOConfigurationSchema -ReferenceConfiguration (Get-BRAVODefaultConfiguration)
+    $bhubTypeInput = @{
+        'bhubSettings.Enabled' = $true; 'bhubSettings.BaseUrl' = 'https://bhub.example'
+        'bhubSettings.UpgradeDirectories' = 'D:\LIMS\UPGRADE'; 'pathSettings.BackupRoot' = @('x')
+    }
+    $bhubTypeResult = Remove-BRAVOBHubInvalidOverride -DotPathOverrides $bhubTypeInput -Schema $bhubTypeSchema
+    $bhubTypeClean = Remove-BRAVOBHubInvalidOverride -DotPathOverrides @{ 'bhubSettings.BaseUrl' = 'https://bhub.example' } -Schema $bhubTypeSchema
+    Test-BRAVOCondition `
+        -Condition (
+            ($bhubTypeResult.InvalidPaths -join ',') -eq 'bhubSettings.UpgradeDirectories' -and
+            $bhubTypeResult.Overrides['bhubSettings.Enabled'] -eq $true -and
+            $bhubTypeResult.Overrides['bhubSettings.BaseUrl'] -ceq '' -and
+            -not $bhubTypeResult.Overrides.ContainsKey('bhubSettings.UpgradeDirectories') -and
+            ($bhubTypeResult.Overrides['pathSettings.BackupRoot'] -join ',') -ceq 'x' -and
+            $bhubTypeInput.Count -eq 4 -and $bhubTypeInput['bhubSettings.BaseUrl'] -ceq 'https://bhub.example' -and
+            @($bhubTypeClean.InvalidPaths).Count -eq 0 -and
+            $bhubTypeClean.Overrides['bhubSettings.BaseUrl'] -ceq 'https://bhub.example'
+        ) `
+        -Name 'ConfigLoader/BHubReportInvalidTypeDropsOnlyBHubKeys' `
+        -Failure "відкидаються лише хибні ключі BHub: $($bhubTypeResult.InvalidPaths -join ',')"
+    [IO.File]::WriteAllText(
+        (Join-Path $bhubScenarioRoot 'BRAVO.local.config'),
+        ("@{`r`n    'pathSettings.BackupRoot' = @('x')`r`n    'bhubSettings.Enabled' = 'true'`r`n}`r`n"),
+        (New-Object System.Text.UTF8Encoding $false))
+    $bhubProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $bhubInvalidProbeCommand)
+    Test-BRAVOCondition `
+        -Condition (-not $bhubProbe.Contains('VALUE=') -and $bhubProbe.Contains('pathSettings.BackupRoot')) `
+        -Name 'ConfigLoader/OtherInvalidTypeStaysFatalNextToBHub' `
+        -Failure "хибний тип іншого ключа має й далі зупиняти завантаження; отримано: $bhubProbe"
 } finally {
     Remove-Item -LiteralPath $bhubScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/BHubReportSchedule' } }
 if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/NoConfigAutoDerivedPathSucceedsAsSynthetic') { try {

@@ -425,6 +425,38 @@ function Add-BRAVOConfigurationSchemaViolation {
     }
 }
 
+function Remove-BRAVOBHubInvalidOverride {
+    # Звіт у BHub необов'язковий: хибний ТИП його ключа в BRAVO.local.config не
+    # має зупиняти резервні копії. Решта ключів лишається fail-closed.
+    # Повертає { Overrides; InvalidPaths }; вхідний шар не змінюється. Після
+    # хибного bhubSettings.* адреса порожня, тож увімкнений звіт завершиться
+    # кодом 30 і не надішле стану, з'ясованого за чужими налаштуваннями.
+    # Значень не повертає: замість адреси міг бути вставлений токен.
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$DotPathOverrides,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][hashtable]$Schema
+    )
+
+    $invalidPaths = @(
+        foreach ($path in @($DotPathOverrides.Keys)) {
+            if ($path -notmatch '^(bhubSettings|schedulerSettings\.BHubReport)(\.|$)') { continue }
+            $single = @{ $path = $DotPathOverrides[$path] }
+            if (-not (Test-BRAVOConfigurationOverrideSchema -DotPathOverrides $single -Schema $Schema).IsValid) { $path }
+        }
+    )
+    $overrides = $DotPathOverrides.Clone()
+    foreach ($path in $invalidPaths) { $overrides.Remove($path) }
+    if (@($invalidPaths | Where-Object { $_ -match '^bhubSettings(\.|$)' }).Count -gt 0) {
+        foreach ($path in @($overrides.Keys)) {
+            if ($path -match '^bhubSettings(\.|$)' -and $path -ne 'bhubSettings.Enabled') { $overrides.Remove($path) }
+        }
+        $overrides['bhubSettings.BaseUrl'] = ''
+    }
+    return [pscustomobject]@{ Overrides = $overrides; InvalidPaths = @($invalidPaths | Sort-Object) }
+}
+
 function Test-BRAVOConfigurationOverrideSchema {
     <#
     .SYNOPSIS
@@ -2087,6 +2119,7 @@ Export-ModuleMember -Function @(
     'Test-BRAVOExclusionPattern',
     'Test-BRAVOSyncExclusionPattern',
     'Test-BRAVOConfigurationOverrideSchema',
+    'Remove-BRAVOBHubInvalidOverride',
     'Get-BRAVOConfigurationSchemaVersionContract',
     'Resolve-BRAVOConfigurationSchemaVersion',
     'Get-BRAVOConfigurationSchemaVersionDeclarationLine'
