@@ -567,6 +567,21 @@ $knownIntentionalDiffPrefixes = @(
     'schedulerSettings.OperationsHeartbeat.ScriptPath',
     'schedulerSettings.OperationsHeartbeat.StartAt',
     'schedulerSettings.OperationsHeartbeat.TaskName',
+    # Звіт у BHub — новий top-level блок, ім'я запису токена (і його дзеркало
+    # в backupMonitoring) та вузол планувальника. У BEFORE їх не існує.
+    'bhubSettings.BaseUrl',
+    'bhubSettings.Enabled',
+    'bhubSettings.RequestTimeoutSeconds',
+    'bhubSettings.UpgradeDirectories',
+    'credentialSettings.Targets.BHubToken',
+    'backupMonitoring.NotificationCredentialTargets.BHubToken',
+    'schedulerSettings.BHubReport.Description',
+    'schedulerSettings.BHubReport.Enabled',
+    'schedulerSettings.BHubReport.ExecutionTimeLimitHours',
+    'schedulerSettings.BHubReport.RepeatEveryHours',
+    'schedulerSettings.BHubReport.ScriptPath',
+    'schedulerSettings.BHubReport.StartAt',
+    'schedulerSettings.BHubReport.TaskName',
     # Секція 5, задокументований canonical-default фікс (перевірено
     # окремим self-test ConfigLoader/CommittedBravoConfigMatchesCanonicalDefaults):
     # "E:\Archiv" (застарілий placeholder BRAVO.config) -> "" (canonical).

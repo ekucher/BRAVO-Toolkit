@@ -120,6 +120,7 @@ function Get-BRAVODefaultConfiguration {
                 ArchivePrefix = "BRAVO_ARCHIVE_PREFIX"
                 OperationsBootstrapSecret = "BRAVO_OPERATIONS_BOOTSTRAP_SECRET"
                 OperationsApiKey = "BRAVO_OPERATIONS_API_KEY"
+                BHubToken = "BRAVO_BHUB_TOKEN"
             }
         }
 
@@ -526,6 +527,11 @@ function Get-BRAVODefaultConfiguration {
             OperationsHeartbeat = @{
                 RepeatEveryMinutes = 30
             }
+            # Звіт у BHub: так само лише інтервал, решта — у завантажувачі
+            # (Enabled з bhubSettings.Enabled).
+            BHubReport = @{
+                RepeatEveryHours = 4
+            }
         }
 
         restoreVerifySettings = @{
@@ -546,6 +552,18 @@ function Get-BRAVODefaultConfiguration {
             # thread 7) — ключ ніколи не читався жодним рантайм-споживачем;
             # див. коментар у канонічному BRAVO.config.
             ProductType = "LIMS"
+        }
+
+        # Звіт у BHub про застосовані файли релізів (BRAVO_BHUB_REPORT.ps1).
+        # Токен цього сервера — лише в Credential Manager
+        # (credentialSettings.Targets.BHubToken).
+        bhubSettings = @{
+            Enabled = $false
+            BaseUrl = ""
+            RequestTimeoutSeconds = 60
+            # Порожньо = UPGRADE у каталозі інсталяції (поруч із каталогом моделі
+            # з bravo.ini) і в каталозі служби BRAVO; непорожнє = точні шляхи.
+            UpgradeDirectories = @()
         }
 
         # #158 (етап 4): discoverySettings — повноцінний raw-блок, а не

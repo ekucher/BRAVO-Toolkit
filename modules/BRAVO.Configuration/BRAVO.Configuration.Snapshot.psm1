@@ -42,12 +42,13 @@ function Get-BRAVOEffectiveConfigurationVariableName {
         ApiBaseUrl, ProductType, таймаут), і без нього
         Compare-BRAVOConfigEffectiveSnapshot звітував би про еквівалентність
         міграції, яка насправді загубила або змінила всю Operations-
-        конфігурацію — знімок просто не дивився б на неї.
+        конфігурацію — знімок просто не дивився б на неї. Так само й
+        bhubSettings (звіт у BHub).
     #>
     return @(
         'BravoConfigurationMetadata', 'BravoLocalConfigOverrideState',
         'ScriptVersion', 'ScriptDate', 'ScriptBuildId', 'archivePrefix',
-        'backupConsistency', 'backupMonitoring', 'bravoSettings',
+        'backupConsistency', 'backupMonitoring', 'bhubSettings', 'bravoSettings',
         'componentSettings', 'credentialSettings', 'discoverySettings',
         'maintenanceSettings', 'operationsReportingSettings',
         'pathSettings', 'restoreVerifySettings',

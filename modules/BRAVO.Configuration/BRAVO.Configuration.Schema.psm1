@@ -120,6 +120,9 @@ $script:BRAVOConfigurationSchemaUndeterminedLeaf = @{
     'componentSettings.Archive.Exclusions.BRAVOEXCH'         = @{ Kind = 'Array'; ElementKind = 'String' }
     'componentSettings.Synchronization.Exclusions.BAZA_APP'  = @{ Kind = 'Array'; ElementKind = 'String' }
     'componentSettings.Synchronization.Exclusions.BAZA_WWW'  = @{ Kind = 'Array'; ElementKind = 'String' }
+
+    # Каталоги UPGRADE для звіту в BHub — дефолт @() (автоматично).
+    'bhubSettings.UpgradeDirectories' = @{ Kind = 'Array'; ElementKind = 'String' }
 }
 
 function Get-BRAVOConfigurationSchemaValueKind {
@@ -713,6 +716,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     # що таргети — імена, а не креденшели).
     'credentialSettings.Targets.OperationsApiKey' = @{ Class = 'ALLOW_SITE' }
     'credentialSettings.Targets.OperationsBootstrapSecret' = @{ Class = 'ALLOW_SITE' }
+    'credentialSettings.Targets.BHubToken' = @{ Class = 'ALLOW_SITE' }
     # PR #224 review (P2, "Preserve trimming for defaultLogLevel"):
     # EnumTrimmed (не Enum) — той самий доведений pre-Wave-2 tolerance, що
     # ConsoleLevel/FileLevel вище: Write-Log (BRAVO.Archive.Runtime.ps1)
@@ -866,6 +870,12 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'operationsReportingSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
     'operationsReportingSettings.ProductType' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:LIMS,VETOFFICE' }
     'operationsReportingSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'IntegerRange:1,600' }
+    # Звіт у BHub: порожня адреса — канонічний дефолт, непорожня — лише https
+    # (той самий контракт, що в Resolve-BRAVOBHubBaseUrl).
+    'bhubSettings.BaseUrl' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'OptionalUrl:https' }
+    'bhubSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
+    'bhubSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'IntegerRange:1,600' }
+    'bhubSettings.UpgradeDirectories' = @{ Class = 'ALLOW_SITE' }
     'orphanTempRetentionHours' = @{ Class = 'ALLOW_SITE' }
     'pathSettings.BackupRoot' = @{ Class = 'ALLOW_SITE' }
     'pathSettings.LIMSRoot' = @{ Class = 'ALLOW_SITE' }
@@ -898,6 +908,7 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'schedulerSettings.BAZASync.RepeatEveryHours' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.BAZASync.StartAt' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.BAZASync.TaskName' = @{ Class = 'DENY_EXECUTION_CONTROL' }
+    'schedulerSettings.BHubReport.RepeatEveryHours' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.DontStopIfGoingOnBatteries' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Health.BusyWaitMinutes' = @{ Class = 'ALLOW_SITE' }
     'schedulerSettings.Health.Description' = @{ Class = 'ALLOW_SITE' }

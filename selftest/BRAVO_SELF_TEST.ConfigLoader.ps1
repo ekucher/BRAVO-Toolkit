@@ -888,6 +888,65 @@ try {
     Remove-Item -LiteralPath $heartbeatScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 } catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/OperationsHeartbeatSchedule' } }
+if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/BHubReportSchedule') { try {
+# bhubSettings і schedulerSettings.BHubReport: конфігурація попередньої версії
+# чи з хибними значеннями не зриває завантаження; завдання увімкнене лише
+# разом із bhubSettings.Enabled, інтервал 1..24 год, дефолт 4.
+$bhubScenarioRoot = Join-Path ([IO.Path]::GetTempPath()) `
+    ("BRAVO_BHUB_CONFIG_SELF_TEST_{0}" -f [guid]::NewGuid().ToString("N"))
+try {
+    $bhubBackupDir = Join-Path $bhubScenarioRoot 'SITE_DEFAULT'
+    [void][IO.Directory]::CreateDirectory($bhubBackupDir)
+    $bhubProbeCommand = (
+        "try { " +
+        "Set-StrictMode -Version 2.0; " +
+        ". '$root\BRAVO_CONFIG_LOADER.ps1'; " +
+        "[void](Import-BravoConfiguration -ConfigRoot '$bhubScenarioRoot' -RuntimeRoot '$root' 3>`$null); " +
+        "`$node = `$global:schedulerSettings.BHubReport; " +
+        "'VALUE=' + [string]`$global:bhubSettings.Enabled + '/' + [string]`$node.Enabled + '/' + [string]`$node.RepeatEveryHours + '/' + `$node.TaskName + '/' + (Split-Path `$node.ScriptPath -Leaf) " +
+        "} catch { 'CHILD-ERROR: ' + `$_.Exception.Message }"
+    )
+    $bhubKitText = (Get-BRAVOSelfTestLegacyConfigText).Replace(
+        '    BackupRoot    = ""', "    BackupRoot    = '$($bhubBackupDir.Replace("'", "''"))'")
+    $bhubSuffix = '/BRAVO_BHUB_REPORT/BRAVO_BHUB_REPORT.ps1'
+    $bhubCases = @(
+        @{ Name = 'LegacyConfigWithoutKeysStaysDisabled'; Append = '$global:bhubSettings = $null'; Expected = 'VALUE=False/False/4' },
+        @{ Name = 'NotATableStaysDisabled'; Append = '$global:bhubSettings = ''yes'''; Expected = 'VALUE=False/False/4' },
+        @{ Name = 'Enabled'; Append = '$global:bhubSettings = @{ Enabled = $true }'; Expected = 'VALUE=True/True/4' },
+        @{ Name = 'StringFalseStaysDisabled'; Append = '$global:bhubSettings = @{ Enabled = ''false'' }'; Expected = 'VALUE=False/False/4' },
+        @{ Name = 'ValidInterval'; Append = '$global:schedulerSettings.BHubReport = @{ RepeatEveryHours = 12 }'; Expected = 'VALUE=False/False/12' },
+        @{ Name = 'InvalidInterval'; Append = '$global:schedulerSettings.BHubReport = @{ RepeatEveryHours = 25 }'; Expected = 'VALUE=False/False/4' }
+    )
+    foreach ($bhubCase in $bhubCases) {
+        [IO.File]::WriteAllText(
+            (Join-Path $bhubScenarioRoot 'BRAVO.config'),
+            ($bhubKitText + "`r`n" + [string]$bhubCase.Append + "`r`n"),
+            (New-Object System.Text.UTF8Encoding $false))
+        $bhubProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $bhubProbeCommand)
+        Test-BRAVOCondition `
+            -Condition ($bhubProbe.Contains([string]$bhubCase.Expected + $bhubSuffix)) `
+            -Name ('ConfigLoader/BHubReport' + [string]$bhubCase.Name) `
+            -Failure "очікувалося $($bhubCase.Expected); отримано: $bhubProbe"
+    }
+    # Без BRAVO.config: усі ключі з BRAVO.local.config.
+    Remove-Item -LiteralPath (Join-Path $bhubScenarioRoot 'BRAVO.config') -Force
+    [IO.File]::WriteAllText(
+        (Join-Path $bhubScenarioRoot 'BRAVO.local.config'),
+        ("@{`r`n    'pathSettings.BackupRoot' = '$($bhubBackupDir.Replace("'", "''"))'`r`n" +
+            "    'bhubSettings.Enabled' = `$true`r`n" +
+            "    'bhubSettings.BaseUrl' = 'https://bhub.example'`r`n" +
+            "    'bhubSettings.UpgradeDirectories' = @('D:\LIMS\UPGRADE')`r`n" +
+            "    'schedulerSettings.BHubReport.RepeatEveryHours' = 6`r`n}`r`n"),
+        (New-Object System.Text.UTF8Encoding $false))
+    $bhubProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $bhubProbeCommand)
+    Test-BRAVOCondition `
+        -Condition ($bhubProbe.Contains('VALUE=True/True/6' + $bhubSuffix)) `
+        -Name 'ConfigLoader/BHubReportLocalOverride' `
+        -Failure "BRAVO.local.config мусить вмикати звіт у BHub і задавати його інтервал; отримано: $bhubProbe"
+} finally {
+    Remove-Item -LiteralPath $bhubScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+} catch { Register-BRAVOSelfTestSectionFault -ErrorRecord $_ } finally { Complete-BRAVOSelfTestSection -Name 'ConfigLoader/BHubReportSchedule' } }
 if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/NoConfigAutoDerivedPathSucceedsAsSynthetic') { try {
 
 # ============================================================
@@ -2411,7 +2470,12 @@ try {
         # бекапу — новий канонічний лист після заморожування фікстури.
         'backupConsistency.CloudPlaceholderPolicy',
         # Heartbeat в Operations: новий вузол планувальника (інтервал).
-        'schedulerSettings.OperationsHeartbeat'
+        'schedulerSettings.OperationsHeartbeat',
+        # Звіт у BHub: новий top-level блок, вузол планувальника й ім'я
+        # запису токена.
+        'bhubSettings',
+        'schedulerSettings.BHubReport',
+        'credentialSettings.Targets.BHubToken'
     )
     $parityAdditiveAbsenceSuffix = ' : відсутнє в BRAVO.config'
     $parityDiffs = @(@($parityDiffsList.ToArray()) | Where-Object {
@@ -3757,6 +3821,7 @@ if (Enter-BRAVOSelfTestSection -Name 'ConfigLoader/ConfigV2RegressionMatrix' -De
             'HealthRuntime'       = 'modules\BRAVO.Health\BRAVO.Health.Runtime.ps1'
             'DataRestoreRuntime'  = 'modules\BRAVO.DataRestore\BRAVO.DataRestore.Runtime.ps1'
             'OperationsHeartbeat' = 'BRAVO_OPERATIONS_HEARTBEAT.ps1'
+            'BHubReport'          = 'BRAVO_BHUB_REPORT.ps1'
         }
         $b7ProofBProvenancePaths = @(
             'BravoConfigurationMetadata.LoadedAt',

@@ -1,5 +1,15 @@
 # Changelog
 
+## Не випущено (developer)
+
+- **Change: звіт у BHub про застосовані файли релізів.** При `bhubSettings.Enabled = $true` завдання
+  `BRAVO_BHUB_REPORT` (кожні 4 год., `schedulerSettings.BHubReport.RepeatEveryHours`, 1..24) звіряє файли випущених
+  релізів із каталогом `UPGRADE` та моделлю і надсилає їхній стан у BHub; на сервері нічого не змінює. Типово вимкнено.
+  Новий код завершення — `52`. Токен сервера — запис Credential Manager `BRAVO_BHUB_TOKEN`. Увімкнення й перевірка —
+  `OPERATIONS.md`, «Звіт про оновлення у BHub». Self-test: `BHub/*`, `ConfigLoader/BHubReport*`.
+- **Fix: меню `BRAVO_CREDENTIALS_SETUP.ps1` приймає номери 21 і 22** (bootstrap-секрет BSYSTEM Operations): пункти
+  показувалися, але вибрати їх було не можна.
+
 ## 5.3.0-rc.10 — 2026-12-28
 
 Порядок оновлення не змінився, головне про `5.3.0` — у записі `5.3.0-rc.2` нижче. `configSchemaVersion` і

@@ -297,6 +297,7 @@ presets, керуванням Credential Manager, попереднім пере�
 | SFTP | `sftpHostTemplate`, порт, fingerprint `sftpHostKey` (формат `ssh-ed25519 255 <43 символи base64>` (префікс `SHA256:` з WinSCP GUI приймається й відсікається) або `ssh-rsa 2048 aa:bb:…` (16 hex-пар); `*`/`acceptnew` заборонені, невалідне значення → код `30`), віддалені каталоги |
 | `smbSettings` | реальний UNC-шлях і підкаталоги, якщо `ArchiveCopy = $true` |
 | `backupMonitoring` | `CheckManagedServices`, допустимий вік копій, SHA512-перевірки і частота повторних alert |
+| `bhubSettings` | звіт про застосовані оновлення у BHub (типово вимкнено; `OPERATIONS.md`, «Звіт про оновлення у BHub») |
 | `schedulerSettings` | час запуску, імена завдань, таймаути і task account |
 
 Початково ввімкнено:
@@ -313,7 +314,8 @@ presets, керуванням Credential Manager, попереднім пере�
 
 - локальну копію `BAZA_APP` (`BAZA_APP_LOCAL`);
 - локальну копію `BAZA_WWW` (`BAZA_WWW_LOCAL`);
-- копіювання архівів на SMB/NAS.
+- копіювання архівів на SMB/NAS;
+- звіт про застосовані оновлення у BHub (`bhubSettings.Enabled`).
 
 ### 3.1. Глобальні вимикачі зовнішніх сховищ (5.2.2)
 
@@ -706,6 +708,7 @@ runtime бере кожне значення і що буває, коли йог
 | `BRAVO_DISCORD_ALERTS_URL` | Discord webhook — попередження й помилки (WARNING/ERROR/CRITICAL) |
 | `BRAVO_OPERATIONS_BOOTSTRAP_SECRET` | bootstrap-секрет enrollment BSYSTEM Operations |
 | `BRAVO_OPERATIONS_API_KEY` | API-ключ BSYSTEM Operations (записує сам runtime після enrollment) |
+| `BRAVO_BHUB_TOKEN` | токен цього сервера у BHub — лише коли `bhubSettings.Enabled = $true` |
 
 ### Джерела конфігурації та секретів у 5.3
 
@@ -748,7 +751,7 @@ runtime бере кожне значення і що буває, коли йог
 #### Runtime 5.3 — секрети
 
 Пароль архівів, SFTP- і SMB-логін/пароль, webhook-и Slack/Discord,
-bootstrap-секрет BSYSTEM Operations мають **єдине** джерело — Windows
+bootstrap-секрет BSYSTEM Operations і токен BHub мають **єдине** джерело — Windows
 Credential Manager того облікового запису, від якого запущено процес:
 адміністратора для ручних запусків, `SYSTEM` для завдань Планувальника
 (тому `-StoreFor Both`). Змінні середовища, аргументи командного рядка,
@@ -823,6 +826,7 @@ Manager зупиняють запуск. Placeholder формально валі
 | `BRAVO_RESTORE_TEST` | webhook потрібного каналу | сповіщення не надсилається, причина — у консолі та журналі `LOGS\HELPERS` (з `-AsJson` — лише в журналі); результат drill не змінюється | — |
 | `BRAVO_BAZA_RECONCILE` | SFTP-логін/пароль | перегляд мутацій (`-ListOnly` або запуск без `-Accept`/`-AcceptAll`) облікових даних не читає й завершується `0`; не виконується лише прийняття мутацій (`-Accept`/`-AcceptAll`) | `31` (лише в режимі прийняття) |
 | `BRAVO_NOTIFICATION_TEST` | webhook | тест не пройдено | `31` |
+| `BRAVO_BHUB_REPORT` | токен BHub | звіт не надсилається, запитів до BHub немає | `31` |
 | BSYSTEM Operations (усі runtime) | API-ключ і bootstrap-секрет | `WARNING` у журналі; події буферизуються в локальному outbox (`%ProgramData%\BRAVO\State\Outbox`) до enrollment, але не більше 500: найстаріші витісняються в `Outbox\DeadLetter` (зберігаються 200 найновіших), звідки після enrollment автоматично не доставляються | — |
 
 «—» означає, що відсутній секрет не має власного коду завершення: код
@@ -1281,6 +1285,7 @@ Maintenance, окреме Recovery-завдання не реєструєтьс�
 | `BRAVO_ARCHIV_CATCHUP` | після старту Windows, затримка 7 хв. | пропущена нічна копія (сервер був вимкнений о `23:00`) |
 | `BRAVO_SERVICE_RECOVERY` | падіння служби (подія SCM, +1 хв.), старт Windows (+5 хв.), кожні 15 хв. | автоматичне відновлення впалих служб BRAVO (`BRAVO_MAINTENANCE.ps1 -RecoverServices`); ставиться разом із Maintenance |
 | `BRAVO_OPERATIONS_HEARTBEAT` | кожні 30 хв. | heartbeat у BSYSTEM Operations; лише при `operationsReportingSettings.Enabled = $true` (OPERATIONS.md, «BSYSTEM Operations») |
+| `BRAVO_BHUB_REPORT` | кожні 4 год. від `01:10` | звіт у BHub про застосовані файли релізів; лише при `bhubSettings.Enabled = $true` (OPERATIONS.md, «Звіт про оновлення у BHub») |
 
 `BRAVO_ARCHIV_CATCHUP` запускає `BRAVO_ARCHIV.ps1 -CatchUpMissedBackup`.
 Копія робиться, лише якщо після останнього слоту `Backup.DailyAt` немає
@@ -1829,13 +1834,14 @@ code. Це дозволяє окремо бачити батьківський s
 | `42` | не вдалося створити або фактично звірити SHA512 |
 | `50` | помилка SFTP |
 | `51` | помилка SMB |
+| `52` | (лише `BRAVO_BHUB_REPORT.ps1`) BHub недоступний або відмовив |
 | `60` | інша критична помилка обслуговування (Maintenance) |
 | `70` | health-check критичний |
 | `90` | непередбачена внутрішня помилка |
 
 При одночасних відмовах перемагає найвищий пріоритет: lock > конфігурація >
-credentials > локальна архівація > 7-Zip integrity > SHA512 > SFTP > SMB > maintenance >
-health > лише попередження. Код `90` має найвищий пріоритет за все — він
+credentials > локальна архівація > 7-Zip integrity > SHA512 > SFTP > SMB > BHub >
+maintenance > health > лише попередження. Код `90` має найвищий пріоритет за все — він
 означає, що runtime не встиг сам категоризувати відмову.
 
 Сам код `70` (health-check критичний) — лише один агрегований показник;
@@ -1866,6 +1872,7 @@ health > лише попередження. Код `90` має найвищий 
 | `42` | SHA512 generation/verification failed після успішного `7z t` | Компонент `HASH`; тимчасові артефакти поточної generation прибираються, попередній valid backup лишається незмінним |
 | `50` | SFTP: з'єднання, автентифікація або передача файлу | Секція `ЗАВАНТАЖЕННЯ АРХІВІВ НА SFTP` / `СИНХРОНІЗАЦІЯ BAZA НА SFTP`; перевірте `sftpHostKey` fingerprint (невалідний формат або `*`/`acceptnew` дають `30`, а не `50`) і мережевий доступ до TCP 22 |
 | `51` | SMB/NAS: недоступний UNC-шлях або облікові дані | Секція `КОПІЮВАННЯ АРХІВІВ НА NAS/SMB`; перевірте доступність UNC-шляху від `SYSTEM` через `BRAVO_TASKS_DIAGNOSE.ps1 -TestAccess` |
+| `52` | BHub: немає мережі, хибна адреса або помилка сервера | Рядок `ПОМИЛКА звіту у BHub` у журналі `LOGS\HELPERS\BRAVO_BHUB_REPORT_*`; `OPERATIONS.md`, розділ `52` |
 | `60` | Maintenance: служби, диск, файлове господарство — усе, що не потрапляє під `40`/`41` | Секція, де `Результат: ПОМИЛКА` вперше з'являється в `BRAVO_MAINTENANCE_*.log`; часто — недостатньо вільного місця на томі `LIMSRoot` (`BelowFallbackFloorNoEstimate`: точної вимоги в Maintenance немає, тому `Limits.MinimumFreeSpaceGB` там діє як гейт — розділ 3.3) або служба не в стані `Running` |
 | `70` | Health-check: локальні/SFTP/SMB копії застаріли, або керована служба не працює | `BRAVO_ARCHIV_HEALTH_*.log`, рядки `[ERROR] Проблема ...`; дивіться `LocalVerified`/`SftpVerified`/`SmbVerified`, якщо результат читається програмно |
 | `90` | Непередбачений виняток, якого runtime не встиг категоризувати | `Write-Error`/останній `[ERROR]` перед аварійним завершенням; часто вказує на прогалину в конфігурації, яку варто завести як окремий issue, а не лише перезапустити завдання |
@@ -1889,6 +1896,7 @@ health > лише попередження. Код `90` має найвищий 
 | `BRAVO_HEALTH.ps1` | контроль резервних копій і служб |
 | `BRAVO_CONFIGURATOR.ps1` | інтерактивний GUI-редактор `BRAVO.local.config` (schema-driven, presets, credentials, preview, atomic apply з rollback) — альтернатива ручному редагуванню файлу |
 | `BRAVO_TASKS_DIAGNOSE.ps1` | діагностика Планувальника і запуск від `SYSTEM` |
+| `BRAVO_BHUB_REPORT.ps1` | звіт у BHub про застосовані файли релізів; `-PreviewOnly` показує стан без надсилання |
 | `BRAVO_RESTORE_TEST.ps1` | restore drill — розпакування останнього verified backup в ізольований каталог (розділ 6.1) |
 | `BRAVO_DATA_RESTORE.ps1` | реальне відновлення даних із verified generation: out-of-place або in-place з move-aside і rollback (розділ 6.2) |
 | `BRAVO_BAZA_RECONCILE.ps1` | розв'язання append-only mutation violation у BAZA_APP/BAZA_WWW — свідоме прийняття оператором (`OPERATIONS.md`, "Розв'язання мутацій"); опційний per-cycle поріг авто-архівування `backupMonitoring.SFTP.BAZA.AutoArchiveMutationThreshold` (типово `25`; `0` = вимкнено) описаний там само |
@@ -1907,6 +1915,7 @@ health > лише попередження. Код `90` має найвищий 
 | `modules\BRAVO.Archive` | runtime-модуль архівації; `BRAVO_ARCHIV.ps1` є тонким wrapper |
 | `modules\BRAVO.Health` | runtime-модуль health-check; `BRAVO_HEALTH.ps1` є тонким wrapper |
 | `modules\BRAVO.Maintenance` | runtime-модуль maintenance; `BRAVO_MAINTENANCE.ps1` є тонким wrapper |
+| `modules\BRAVO.BHub` | перевірка файлів релізів і звіт у BHub; `BRAVO_BHUB_REPORT.ps1` є тонким wrapper |
 | `BRAVO_SELF_TEST.ps1` | автоматичні регресійні тести |
 
 Детальні параметри комплексного setup наведені у

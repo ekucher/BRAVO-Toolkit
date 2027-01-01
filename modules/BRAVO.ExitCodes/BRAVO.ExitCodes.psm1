@@ -37,6 +37,7 @@ $script:BRAVOExitCodeNames = @{
     43 = "RestoreFailed"
     50 = "SftpFailed"
     51 = "SmbFailed"
+    52 = "BHubFailed"
     60 = "MaintenanceFailed"
     70 = "HealthCritical"
     90 = "InternalError"
@@ -60,6 +61,7 @@ function Resolve-BRAVOExitCode {
         [switch]$RestoreFailed,
         [switch]$SftpFailed,
         [switch]$SmbFailed,
+        [switch]$BHubFailed,
         [switch]$MaintenanceFailed,
         [switch]$HealthCritical,
         [switch]$InternalError,
@@ -116,6 +118,7 @@ function Resolve-BRAVOExitCode {
     if ($RestoreFailed) { return 43 }
     if ($SftpFailed) { return 50 }
     if ($SmbFailed) { return 51 }
+    if ($BHubFailed) { return 52 }
     if ($MaintenanceFailed) { return 60 }
     if ($HealthCritical) { return 70 }
     if ($HasWarnings) { return 10 }

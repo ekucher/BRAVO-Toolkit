@@ -21,7 +21,7 @@
 # ============================================================
 
 $script:BRAVOSelfTestSuiteCatalog = @(
-    'Archive', 'ArchiveDiskSpace', 'BackupDestinations', 'BackupScope', 'BazaSync', 'ClientGate', 'ConfigIntent', 'ConfigLoader',
+    'Archive', 'ArchiveDiskSpace', 'BackupDestinations', 'BackupScope', 'BazaSync', 'BHub', 'ClientGate', 'ConfigIntent', 'ConfigLoader',
     'Configuration', 'Configurator', 'ConfiguratorUI', 'ConsoleUX', 'DataRestore',
     'DeployRollback', 'DiskSpace', 'Governance', 'LogRotation', 'LogSync', 'MaintenanceDiskSpace',
     'MaintenanceOwnLog', 'MaintenanceRepair', 'ManifestStorage', 'Operations', 'Paths',
@@ -95,6 +95,7 @@ function Get-BRAVOSelfTestSuiteForChangedPath {
     $moduleSuiteTable = @{
         'Archive'                = 'Archive'
         'BazaSync'               = 'BazaSync'
+        'BHub'                   = 'BHub'
         'Configuration'          = 'Configuration'
         'Configurator'           = 'Configurator'
         'DataRestore'            = 'DataRestore'

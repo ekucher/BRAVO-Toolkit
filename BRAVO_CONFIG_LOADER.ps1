@@ -739,6 +739,37 @@ function Assert-BravoLoadedConfiguration {
         }
     }
 
+    # Звіт у BHub — так само. Він необов'язковий: конфігурація без bhubSettings
+    # лишає його вимкненим і не заважає архівації.
+    $bhubValue = Get-Variable -Name 'bhubSettings' -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if (-not ($bhubValue -is [hashtable])) { $global:bhubSettings = @{} }
+    $global:bhubSettings.Enabled = ([string]$global:bhubSettings['Enabled']).Trim() -match '^(?i:true|1|yes|on)$'
+    if ($global:schedulerSettings -is [hashtable]) {
+        if (-not ($global:schedulerSettings['BHubReport'] -is [hashtable])) {
+            $global:schedulerSettings.BHubReport = @{}
+        }
+        $bhubSchedule = $global:schedulerSettings.BHubReport
+        $bhubSchedule.Enabled = $global:bhubSettings.Enabled
+        $bhubHours = 4
+        if ($bhubSchedule.Contains('RepeatEveryHours')) {
+            $bhubParsed = 0
+            if ([int]::TryParse([string]$bhubSchedule.RepeatEveryHours, [ref]$bhubParsed) -and
+                $bhubParsed -ge 1 -and $bhubParsed -le 24) {
+                $bhubHours = $bhubParsed
+            } else {
+                Write-Warning "schedulerSettings.BHubReport.RepeatEveryHours = '$($bhubSchedule.RepeatEveryHours)' не є цілим числом у межах 1..24 — застосовується дефолт 4 год."
+            }
+        }
+        $bhubSchedule.RepeatEveryHours = $bhubHours
+        $bhubSchedule.TaskName = 'BRAVO_BHUB_REPORT'
+        $bhubSchedule.Description = 'Звіт у BHub про застосовані файли релізів'
+        $bhubSchedule.StartAt = '01:10'
+        $bhubSchedule.ExecutionTimeLimitHours = 1
+        if (-not [string]::IsNullOrWhiteSpace($RuntimeRoot)) {
+            $bhubSchedule.ScriptPath = Join-Path $RuntimeRoot 'BRAVO_BHUB_REPORT.ps1'
+        }
+    }
+
     if ($global:schedulerSettings -is [hashtable] -and
         $global:schedulerSettings.Contains('Health') -and
         $global:schedulerSettings.Health -is [hashtable]) {
