@@ -519,8 +519,11 @@ function Invoke-BRAVOBHubReport {
 
     try {
         $baseUrl = Resolve-BRAVOBHubBaseUrl -BaseUrl ([string]$Settings['BaseUrl'])
-        $timeoutSeconds = [int]$Settings['RequestTimeoutSeconds']
-        if ($timeoutSeconds -lt 1) { throw 'bhubSettings.RequestTimeoutSeconds має бути більшим за 0' }
+        $timeoutSeconds = 0
+        if (-not [int]::TryParse([string]$Settings['RequestTimeoutSeconds'], [ref]$timeoutSeconds) -or
+            $timeoutSeconds -lt 1 -or $timeoutSeconds -gt 600) {
+            throw 'bhubSettings.RequestTimeoutSeconds має бути цілим числом у межах 1..600'
+        }
     } catch {
         Write-Host "ПОМИЛКА конфігурації: $($_.Exception.Message)" -ForegroundColor Red
         return (Resolve-BRAVOExitCode -InvalidConfiguration)

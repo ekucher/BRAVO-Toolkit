@@ -1725,11 +1725,10 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # рівно +3 ALLOW_SITE і +3 ALLOW_WITH_VALIDATOR, а не перерозподіл.
     # 290 -> 291: schedulerSettings.OperationsHeartbeat.RepeatEveryMinutes
     # (інтервал heartbeat, ALLOW_SITE з нормалізацією в loader).
-    # 291 -> 297 (звіт у BHub): bhubSettings.{Enabled,UpgradeDirectories},
+    # 291 -> 297 (звіт у BHub): bhubSettings.{Enabled,BaseUrl,
+    # RequestTimeoutSeconds,UpgradeDirectories},
     # credentialSettings.Targets.BHubToken і
-    # schedulerSettings.BHubReport.RepeatEveryHours — ALLOW_SITE;
-    # bhubSettings.BaseUrl (OptionalUrl:https) і bhubSettings.
-    # RequestTimeoutSeconds (IntegerRange:1,600) — ALLOW_WITH_VALIDATOR.
+    # schedulerSettings.BHubReport.RepeatEveryHours — усі ALLOW_SITE.
     Test-BRAVOCondition `
         -Condition ($authLeaves.Count -eq 297) `
         -Name "Authorization/Exactly297CanonicalLeaves" `
@@ -1786,17 +1785,16 @@ if (Enter-BRAVOSelfTestSection -Name 'Configuration/Authorization') { try {
     # Files): +1 ALLOW_WITH_VALIDATOR — backupConsistency.CloudPlaceholderPolicy.
     # Разом 28->34, TOTAL 284->290.
     # Heartbeat: +1 ALLOW_SITE (212->213), TOTAL 290->291.
-    # Звіт у BHub: +4 ALLOW_SITE (213->217), +2 ALLOW_WITH_VALIDATOR (34->36),
-    # TOTAL 291->297.
+    # Звіт у BHub: +6 ALLOW_SITE (213->219), TOTAL 291->297.
     Test-BRAVOCondition `
         -Condition (
-            $authAllowSiteCount -eq 217 -and $authAllowValidatorCount -eq 36 -and
+            $authAllowSiteCount -eq 219 -and $authAllowValidatorCount -eq 34 -and
             $authDenyDerivedCount -eq 0 -and $authDenyCredentialCount -eq 0 -and
             $authDenySecurityCount -eq 6 -and $authDenyExecutionCount -eq 21 -and
             $authDenyInternalCount -eq 17
         ) `
         -Name "Authorization/ClassCountsMatchContract" `
-        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(217) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(36) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
+        -Failure "class counts мусять точно збігатись з WAVE2-CONTRACT.md (з урахуванням N3-корекції sftpDirectories.BAZA/BAZAWWW, #316 ClientClose і #364 LogSync): ALLOW_SITE=$authAllowSiteCount(219) ALLOW_WITH_VALIDATOR=$authAllowValidatorCount(34) DENY_DERIVED=$authDenyDerivedCount(0) DENY_CREDENTIAL_BACKED=$authDenyCredentialCount(0) DENY_SECURITY_CONTROL=$authDenySecurityCount(6) DENY_EXECUTION_CONTROL=$authDenyExecutionCount(21) DENY_INTERNAL_METADATA=$authDenyInternalCount(17)"
 
     # --- Authorization/EveryValidatorIdentifierResolves ---
     # Кожен ALLOW_WITH_VALIDATOR-запис мусить посилатись на валідатор,

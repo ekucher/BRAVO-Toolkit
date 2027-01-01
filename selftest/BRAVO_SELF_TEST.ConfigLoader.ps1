@@ -943,6 +943,27 @@ try {
         -Condition ($bhubProbe.Contains('VALUE=True/True/6' + $bhubSuffix)) `
         -Name 'ConfigLoader/BHubReportLocalOverride' `
         -Failure "BRAVO.local.config мусить вмикати звіт у BHub і задавати його інтервал; отримано: $bhubProbe"
+    # Хибні адреса чи таймаут вимкненого звіту не зупиняють решту скриптів
+    # (їх відхиляє сам BRAVO_BHUB_REPORT, код 30). Значення не друкується:
+    # замість адреси міг бути вставлений токен.
+    $bhubInvalidProbeCommand = $bhubProbeCommand.Replace('[void](Import-BravoConfiguration', '(Import-BravoConfiguration').Replace(
+        "3>`$null);", '*>&1 | Out-String -Width 4096);')
+    $bhubInvalidCases = @(
+        @{ Name = 'TokenInsteadOfBaseUrl'; Line = "'bhubSettings.BaseUrl' = 'SELFTEST-BHUB-VALUE'" },
+        @{ Name = 'HttpBaseUrl'; Line = "'bhubSettings.BaseUrl' = 'http://SELFTEST-BHUB-VALUE'" },
+        @{ Name = 'ZeroTimeout'; Line = "'bhubSettings.RequestTimeoutSeconds' = 0" }
+    )
+    foreach ($bhubCase in $bhubInvalidCases) {
+        [IO.File]::WriteAllText(
+            (Join-Path $bhubScenarioRoot 'BRAVO.local.config'),
+            ("@{`r`n    'pathSettings.BackupRoot' = '$($bhubBackupDir.Replace("'", "''"))'`r`n    $($bhubCase.Line)`r`n}`r`n"),
+            (New-Object System.Text.UTF8Encoding $false))
+        $bhubProbe = [string](Invoke-BRAVOConfigLoaderProbe -Command $bhubInvalidProbeCommand)
+        Test-BRAVOCondition `
+            -Condition ($bhubProbe.Contains('VALUE=False/False/4' + $bhubSuffix) -and $bhubProbe -notmatch 'SELFTEST-BHUB-VALUE') `
+            -Name ('ConfigLoader/BHubReportInvalidIsNotFatal' + [string]$bhubCase.Name) `
+            -Failure "хибне налаштування вимкненого звіту у BHub не має зривати завантаження чи друкуватися; отримано: $($bhubProbe.Replace('SELFTEST-BHUB-VALUE', '<значення надруковано>'))"
+    }
 } finally {
     Remove-Item -LiteralPath $bhubScenarioRoot -Recurse -Force -ErrorAction SilentlyContinue
 }

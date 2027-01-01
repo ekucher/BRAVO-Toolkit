@@ -270,6 +270,7 @@ try {
             [object[]]$Files = @(),
             [string]$BaseUrl = 'https://bhub.example/',
             [bool]$Enabled = $true,
+            $TimeoutSeconds = 5,
             [string]$TokenTarget = 'TOKEN',
             [Exception]$RequestError,
             [int]$MaxRows = 1000,
@@ -280,7 +281,7 @@ try {
             server = $Server
             releases = @(if ($Files.Count -gt 0) { [pscustomobject]@{ id = 7; version = '1.0'; files = $Files } })
         }
-        $settings = @{ Enabled = $Enabled; BaseUrl = $BaseUrl; RequestTimeoutSeconds = 5; UpgradeDirectories = @() }
+        $settings = @{ Enabled = $Enabled; BaseUrl = $BaseUrl; RequestTimeoutSeconds = $TimeoutSeconds; UpgradeDirectories = @() }
         return (& $bhubModule {
             param($Answer, $RequestError, $Settings, $Discovery, $TokenTarget, $PreviewOnly, $MaxRows, $TooLarge)
             $script:bhubTestMaxRows = $MaxRows
@@ -388,6 +389,22 @@ try {
         ) `
         -Name 'BHub/NoRequestWhenDisabledOrMisconfigured' `
         -Failure "вимкнено=0, http-адреса=30, немає токена=31, і жодного запиту; отримано: $($bhubDisabled.Code), $($bhubHttp.Code), $($bhubNoToken.Code)"
+
+    # Завантажувач ці два значення не перевіряє: це робить сам звіт.
+    $bhubInvalid = @(
+        @{ BaseUrl = 'SELFTEST-BHUB-VALUE' }, @{ TimeoutSeconds = 0 }, @{ TimeoutSeconds = 601 },
+        @{ TimeoutSeconds = 'SELFTEST-BHUB-VALUE' }
+    ) | ForEach-Object {
+        $bhubInvalidArguments = $_
+        $bhubInvalidOutput = @(Invoke-BRAVOSelfTestBHubReport @bhubInvalidArguments 6>&1)
+        $bhubInvalidResult = $bhubInvalidOutput | Where-Object { $null -ne $_.PSObject.Properties['Code'] }
+        '{0}/{1}/{2}' -f $bhubInvalidResult.Code, @($bhubInvalidResult.Calls).Count,
+            ($bhubInvalidOutput | Out-String -Width 4096).Contains('SELFTEST-BHUB-VALUE')
+    }
+    Test-BRAVOCondition `
+        -Condition (($bhubInvalid -join ' ') -ceq '30/0/False 30/0/False 30/0/False 30/0/False') `
+        -Name 'BHub/InvalidSettingsRejectedWithoutPrintingValue' `
+        -Failure "хибні адреса й таймаут: код 30, без запитів і без значення в журналі; отримано (код/запити/надруковано): $($bhubInvalid -join ' ')"
 
     # Другий виняток не має властивості Response: під StrictMode 2.0 (його
     # вмикає сам модуль) звернення до неї напряму дало б код 90.

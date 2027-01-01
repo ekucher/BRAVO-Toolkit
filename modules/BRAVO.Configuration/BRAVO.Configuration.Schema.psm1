@@ -870,11 +870,13 @@ $script:BRAVOConfigurationSchemaAuthorizationClass = @{
     'operationsReportingSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
     'operationsReportingSettings.ProductType' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'Enum:LIMS,VETOFFICE' }
     'operationsReportingSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'IntegerRange:1,600' }
-    # Звіт у BHub: порожня адреса — канонічний дефолт, непорожня — лише https
-    # (той самий контракт, що в Resolve-BRAVOBHubBaseUrl).
-    'bhubSettings.BaseUrl' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'OptionalUrl:https' }
+    # Звіт у BHub необов'язковий, тож валідаторів тут немає: хибне значення
+    # зупинило б завантаження конфігурації для архівації, обслуговування й
+    # health-check, а текст відмови надрукував би його. Адресу й таймаут
+    # перевіряє Invoke-BRAVOBHubReport (код 30).
+    'bhubSettings.BaseUrl' = @{ Class = 'ALLOW_SITE' }
     'bhubSettings.Enabled' = @{ Class = 'ALLOW_SITE' }
-    'bhubSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_WITH_VALIDATOR'; Validator = 'IntegerRange:1,600' }
+    'bhubSettings.RequestTimeoutSeconds' = @{ Class = 'ALLOW_SITE' }
     'bhubSettings.UpgradeDirectories' = @{ Class = 'ALLOW_SITE' }
     'orphanTempRetentionHours' = @{ Class = 'ALLOW_SITE' }
     'pathSettings.BackupRoot' = @{ Class = 'ALLOW_SITE' }
