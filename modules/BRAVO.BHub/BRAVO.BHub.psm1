@@ -407,7 +407,9 @@ function Set-BRAVOBHubModelState {
     foreach ($file in $Files) {
         try {
             $folder = Resolve-BRAVOBHubFileFolder -Path $file.Path -RelDir $file.RelDir
-            if ($null -eq $folder) {
+            # Сама Model без підпапки: підпапку в BHub могли не уточнити, тож
+            # файл у корені моделі ще не доводить, що інших копій немає.
+            if ($null -eq $folder -or $folder -eq 'Model') {
                 $byName.Add($file)
                 continue
             }
@@ -421,9 +423,6 @@ function Set-BRAVOBHubModelState {
             }
             $file.Candidates = @($directories | ForEach-Object { Join-Path $_ $file.Name } |
                 Where-Object { Test-BRAVOBHubFileExists -Path $_ })
-            # Сама Model без підпапки — це й типове місце, коли підпапку в
-            # BHub не уточнили, тож файл може лежати глибше.
-            if ($file.Candidates.Count -eq 0 -and $folder -eq 'Model') { $byName.Add($file) }
         } catch {
             $file.Problem = $_.Exception.Message
         }

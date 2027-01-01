@@ -164,6 +164,19 @@ try {
         -Name 'BHub/UnknownFolderIsSearchedByName' `
         -Failure "без визначеної папки файл шукається за іменем, а стара однойменна копія не дає applied; отримано: $bhubStates"
 
+    Write-BRAVOSelfTestBHubFile $bhubModel 'rooted.frm' 'new'
+    Write-BRAVOSelfTestBHubFile $bhubForms 'rooted.frm' 'old'
+    $bhubTwice = New-BRAVOSelfTestBHubReleaseFile 1 'rooted.frm' 'new' -RelDir 'Model'
+    $bhubTwiceStates = @(Get-BRAVOSelfTestBHubStates -Files @($bhubTwice))
+    Write-BRAVOSelfTestBHubFile $bhubForms 'rooted.frm' 'new'
+    $bhubTwiceStates += Get-BRAVOSelfTestBHubStates -Files @($bhubTwice)
+    [IO.File]::Delete((Join-Path $bhubModel 'rooted.frm'))
+    [IO.File]::Delete((Join-Path $bhubForms 'rooted.frm'))
+    Test-BRAVOCondition `
+        -Condition (($bhubTwiceStates -join ' ') -ceq 'differs applied') `
+        -Name 'BHub/ModelWithoutSubfolderChecksEveryCopy' `
+        -Failure "папка Model без підпапки: applied, лише коли всі однойменні файли нові; отримано: $($bhubTwiceStates -join ' ')"
+
     # Заборона читання діє і на адміністратора, тож тест не залежить від прав.
     Write-BRAVOSelfTestBHubFile $bhubUpgrade 'locked.def' 'locked'
     $bhubLockedStates = foreach ($bhubLockedDirectory in @($bhubForms, $bhubUpgrade)) {
