@@ -164,6 +164,35 @@ try {
         -Name 'BHub/UnknownFolderIsSearchedByName' `
         -Failure "без визначеної папки файл шукається за іменем, а стара однойменна копія не дає applied; отримано: $bhubStates"
 
+    # Заборона читання діє і на адміністратора, тож тест не залежить від прав.
+    Write-BRAVOSelfTestBHubFile $bhubUpgrade 'locked.def' 'locked'
+    $bhubLockedStates = foreach ($bhubLockedDirectory in @($bhubForms, $bhubUpgrade)) {
+        $bhubLockedInfo = New-Object IO.DirectoryInfo($bhubLockedDirectory)
+        $bhubDenyRule = New-Object Security.AccessControl.FileSystemAccessRule(
+            (New-Object Security.Principal.SecurityIdentifier('S-1-1-0')),
+            [Security.AccessControl.FileSystemRights]'ListDirectory, ReadAttributes',
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Deny)
+        $bhubLockedAcl = $bhubLockedInfo.GetAccessControl('Access')
+        $bhubLockedAcl.AddAccessRule($bhubDenyRule)
+        $bhubLockedInfo.SetAccessControl($bhubLockedAcl)
+        try {
+            Get-BRAVOSelfTestBHubStates -Files @(
+                New-BRAVOSelfTestBHubReleaseFile 1 'print.frm' 'print' -RelDir 'Model/#/Form'
+                New-BRAVOSelfTestBHubReleaseFile 2 'locked.def' 'locked' -RelDir 'upd'
+            )
+        } finally {
+            [void]$bhubLockedAcl.RemoveAccessRule($bhubDenyRule)
+            $bhubLockedInfo.SetAccessControl($bhubLockedAcl)
+        }
+    }
+    [IO.File]::Delete((Join-Path $bhubUpgrade 'locked.def'))
+    Test-BRAVOCondition `
+        -Condition (($bhubLockedStates -join ' ') -eq '?,pending applied,?') `
+        -Name 'BHub/InaccessibleFileIsNotAbsent' `
+        -Failure "файл без доступу — нез'ясований, а не absent; отримано: $($bhubLockedStates -join ' ')"
+
     # Файли поза каталогом інсталяції існують і збігаються: без перевірки
     # шляху вони були б applied.
     Write-BRAVOSelfTestBHubFile $bhubScenarioRoot 'outside.txt' 'outside'

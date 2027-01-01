@@ -242,6 +242,20 @@ function Get-BRAVOBHubStreamHash {
     }
 }
 
+function Test-BRAVOBHubFileExists {
+    # [IO.File]::Exists повертає $false і тоді, коли до файлу немає доступу, а
+    # такий файл не можна назвати відсутнім. Тут $false — файлу справді немає,
+    # решта помилок іде викликачу.
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        return (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::Directory) -eq 0)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        return $false
+    }
+}
+
 function Test-BRAVOBHubFileContent {
     [CmdletBinding()]
     param(
@@ -329,7 +343,7 @@ function Set-BRAVOBHubUpgradeState {
         try {
             foreach ($directory in $Directories) {
                 $path = Join-Path $directory $file.Name
-                if (-not [IO.File]::Exists($path)) { continue }
+                if (-not (Test-BRAVOBHubFileExists -Path $path)) { continue }
                 if (Test-BRAVOBHubFileContent -Path $path -File $file) {
                     $file.State = 'pending'
                     break
@@ -371,7 +385,7 @@ function Find-BRAVOBHubFilesByName {
     foreach ($root in $SearchRoots.InstallationRoots) {
         foreach ($name in @($found.Keys)) {
             $path = Join-Path $root $name
-            if ([IO.File]::Exists($path)) { $found[$name].Add($path) }
+            if (Test-BRAVOBHubFileExists -Path $path) { $found[$name].Add($path) }
         }
     }
     Get-ChildItem -LiteralPath $SearchRoots.ModelRoot -Recurse -File -Force -ErrorAction Stop | ForEach-Object {
@@ -406,7 +420,7 @@ function Set-BRAVOBHubModelState {
                 $SearchRoots.InstallationRoots | ForEach-Object { Join-Path $_ $folder }
             }
             $file.Candidates = @($directories | ForEach-Object { Join-Path $_ $file.Name } |
-                Where-Object { [IO.File]::Exists($_) })
+                Where-Object { Test-BRAVOBHubFileExists -Path $_ })
             # Сама Model без підпапки — це й типове місце, коли підпапку в
             # BHub не уточнили, тож файл може лежати глибше.
             if ($file.Candidates.Count -eq 0 -and $folder -eq 'Model') { $byName.Add($file) }
